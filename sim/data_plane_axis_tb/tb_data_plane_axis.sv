@@ -16,6 +16,7 @@
 
 import pw_axis_pkg::*;
 import pw_classifier_pkg::*;
+import pw_flow_sim_pkg::*;
 
 module tb_data_plane_axis;
 
@@ -152,8 +153,8 @@ module tb_data_plane_axis;
     logic                      hash_wr_valid   = 1'b0;
     logic [351:0]              hash_wr_key     = '0;
     logic [$clog2(FLOWS)-1:0]  hash_wr_lfid    = '0;
-    localparam logic [15:0] FBASE   = 16'h6000;          // FLOW_WIN_BASE
-    localparam logic [15:0] FCOMMIT = FBASE + 16'h3FFC;
+    localparam logic [15:0] FBASE   = 16'h5000;          // FLOW_WIN_BASE
+    localparam logic [15:0] FCOMMIT = FBASE + 16'h4FFC;
 
     // tb-side shadow arrays, filled by snap_all() from the BRAM read port.
     logic [63:0] flow_rx        [FLOWS];
@@ -385,57 +386,42 @@ module tb_data_plane_axis;
         @(posedge clk); flow_wr_en = 1'b1; flow_wr_addr = a; flow_wr_data = d;
         @(posedge clk); flow_wr_en = 1'b0; flow_wr_addr = 16'h0; flow_wr_data = 32'h0;
     endtask
+    // One wire row = the host builder's output (DPI) for this structured row.
+    function automatic logic [PW_FLOW_WROW_WORDS*32-1:0] wire_row(input int idx, input bit en);
+        pw_flow_row_t r;
+        logic ok;
+        r = flow_rows[idx];
+        r.valid = en;                            // enable = the on/off toggle
+        return pw_sim_flow_wire_row(r, ok);
+    endfunction
     task automatic prog_row(input int idx);
-        logic [7:0] rb [256];
+        logic [PW_FLOW_WROW_WORDS*32-1:0] wr;
         logic [15:0] base;
-        for (int i = 0; i < 256; i++) rb[i] = 8'h0;
-        rb[0]  = flow_rows[idx].valid;          // enable = the on/off toggle
-        rb[90] = 8'd1;                           // tx_enable always on (valid = enable & tx_enable)
-        rb[1]  = {4'h0, flow_rows[idx].egress};
-        rb[2]=flow_rows[idx].flow_id[7:0];   rb[3]=flow_rows[idx].flow_id[15:8];
-        rb[4]=flow_rows[idx].flow_id[23:16]; rb[5]=flow_rows[idx].flow_id[31:24];
-        rb[14]=flow_rows[idx].dst_mac[47:40]; rb[15]=flow_rows[idx].dst_mac[39:32];
-        rb[16]=flow_rows[idx].dst_mac[31:24]; rb[17]=flow_rows[idx].dst_mac[23:16];
-        rb[18]=flow_rows[idx].dst_mac[15:8];  rb[19]=flow_rows[idx].dst_mac[7:0];
-        rb[20]=flow_rows[idx].src_mac[47:40]; rb[21]=flow_rows[idx].src_mac[39:32];
-        rb[22]=flow_rows[idx].src_mac[31:24]; rb[23]=flow_rows[idx].src_mac[23:16];
-        rb[24]=flow_rows[idx].src_mac[15:8];  rb[25]=flow_rows[idx].src_mac[7:0];
-        rb[26]={7'h0, flow_rows[idx].vlan_en};
-        rb[27]=flow_rows[idx].vlan_id[7:0];  rb[28]={4'h0, flow_rows[idx].vlan_id[11:8]};
-        rb[30]= flow_rows[idx].is_v6 ? 8'd6 : 8'd4;
-        rb[31]=flow_rows[idx].src_ipv4[7:0];  rb[32]=flow_rows[idx].src_ipv4[15:8];
-        rb[33]=flow_rows[idx].src_ipv4[23:16];rb[34]=flow_rows[idx].src_ipv4[31:24];
-        rb[35]=flow_rows[idx].dst_ipv4[7:0];  rb[36]=flow_rows[idx].dst_ipv4[15:8];
-        rb[37]=flow_rows[idx].dst_ipv4[23:16];rb[38]=flow_rows[idx].dst_ipv4[31:24];
-        rb[41]=flow_rows[idx].udp_sp[7:0];   rb[42]=flow_rows[idx].udp_sp[15:8];
-        rb[43]=flow_rows[idx].udp_dp[7:0];   rb[44]=flow_rows[idx].udp_dp[15:8];
-        rb[75]=flow_rows[idx].tokens_fp[7:0];   rb[76]=flow_rows[idx].tokens_fp[15:8];
-        rb[77]=flow_rows[idx].tokens_fp[23:16]; rb[78]=flow_rows[idx].tokens_fp[31:24];
-        rb[79]=flow_rows[idx].burst[7:0];    rb[80]=flow_rows[idx].burst[15:8];
-        base = FBASE + 16'(idx*256);
-        for (int w = 0; w < 64; w++)
-            csr_w(base + 16'(w*4), {rb[w*4+3], rb[w*4+2], rb[w*4+1], rb[w*4+0]});
+        wr   = wire_row(idx, flow_rows[idx].valid);
+        base = FBASE + 16'(idx * PW_FLOW_WROW_BYTES);
+        // (the host writes only the used words: descriptor + template beats)
+        for (int w = 0; w < PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS * PW_FLOW_BEAT_WORDS; w++)
+            csr_w(base + 16'(w*4), wr[w*32 +: 32]);
     endtask
     // Re-stage slots 0/1 (the only ones this tb uses) and commit; wait for walk.
     task automatic commit_flows();
         prog_row(0); prog_row(1);
         csr_w(FCOMMIT, 32'h1);
         // BRAM-staged flow table: the commit walk reads the staging one 32-bit
-        // word per cycle, so it takes FLOWS*ROW_DW (=64) cycles, not FLOWS.
-        repeat (FLOWS*64 + 16) @(posedge clk);
+        // word per cycle, so it takes FLOWS*PW_FLOW_WROW_WORDS cycles.
+        repeat (FLOWS*PW_FLOW_WROW_WORDS + 16) @(posedge clk);
     endtask
-    // Fast enable/disable: rewrite only word 0 (enable byte, preserving
-    // egress/flow_id) + commit. Used where the generation window must end
-    // promptly (a full commit_flows() write phase would keep the live table
-    // valid for ~128 extra cycles, inflating rate measurements).
+    // Fast enable/disable: rewrite only word 0 (the control word carrying the
+    // valid bit) + commit. Used where the generation window must end promptly
+    // (a full commit_flows() write phase would keep the live table valid for
+    // hundreds of extra cycles, inflating rate measurements). The row itself
+    // must already be staged (commit_flows) so its template is in place.
     task automatic set_enable(input int idx, input bit en);
-        csr_w(FBASE + 16'(idx*256),
-              {flow_rows[idx].flow_id[15:8], flow_rows[idx].flow_id[7:0],
-               {4'h0, flow_rows[idx].egress}, {7'h0, en}});
+        logic [PW_FLOW_WROW_WORDS*32-1:0] wr;
+        wr = wire_row(idx, en);
+        csr_w(FBASE + 16'(idx * PW_FLOW_WROW_BYTES), wr[31:0]);
         csr_w(FCOMMIT, 32'h1);
-        // BRAM-staged flow table: the commit walk reads the staging one 32-bit
-        // word per cycle, so it takes FLOWS*ROW_DW (=64) cycles, not FLOWS.
-        repeat (FLOWS*64 + 16) @(posedge clk);
+        repeat (FLOWS*PW_FLOW_WROW_WORDS + 16) @(posedge clk);
     endtask
 
     // ----- frame builder: Ethernet [/VLAN] / IPv4 / UDP / 32B test hdr
