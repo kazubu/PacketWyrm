@@ -183,7 +183,7 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
 0x3000..0x4fff  hash_table        HASH_DEPTH(128) x 64 B: key word w @+w*4
                                   (w=0..10), control {[31]valid,[lfw-1:0]lfid}
                                   @+0x2C (commit). Indexed by the SW bucket.
-0x6000..0x9fff  flow_table_window         (rows @256 B; commit @+0x3FFC)
+0x5000..0x9fff  flow_table_window         (32 rows @640 B; commit @+0x4FFC = 0x9FFC)
 0xa000..0xbfff  histogram_window          (per-flow @128 B = 16 bins; live read)
 0xc000..0xffff  stats_snapshot_window     (trigger @+0x3FFC, clear @+0x3FF8,
                                            data-plane soft-reset @+0x3FF4)
@@ -211,9 +211,10 @@ The former SLOW_RX/TX placeholders (0x8000 / 0x9000) were reclaimed.
 |   4 | CAP_HAS_TIMESTAMP_SYNC| cross-card timestamp sync available      |
 |   5 | CAP_HAS_MIRROR        | classifier `MIRROR_TO_HOST` implemented  |
 |   6 | CAP_HAS_PUNT          | (retired) CSR-window punt RX + TX-inject |
+|   7 | CAP_FLOW_TEMPLATE     | flow window uses the template + patch row format |
 
 > **Note:** the Phase 3 board top advertises `PW_PHASE3_CAPABILITIES`
-> = `0x0000_002D` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR). `CAP_HAS_DMA`
+> = `0x0000_00AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE). `CAP_HAS_DMA`
 > replaces the retired `CAP_HAS_PUNT`: the slow path is now the PCIe-DMA
 > engine `pw_dma_slowpath` (XDMA AXI-Stream), not the CSR-window punt/inject
 > pair. MSI-X / cross-card timestamp sync stay clear. Software selects the
@@ -308,50 +309,101 @@ plane classifies according to the committed table.
 
 ## Flow table window
 
-Each row is a packed `struct pwfpga_flow_config` at:
+The flow window carries **template + patch rows**: the host compiles each flow
+into a finished header image plus a short list of per-frame patches, and the
+generator only streams that image and overlays the patches. The FPGA no longer
+knows any protocol layout; `sw/libpacketwyrm/src/flow_template.c`
+(`pwfpga_flow_row_build`) is the single place that does, and `flow preview` is
+built on the same builder, so there is one implementation.
+
+A bitstream that speaks this format sets `CAP_FLOW_TEMPLATE` (bit 7). The two
+formats are **not** wire compatible; `pw_program_card()` refuses to program TX
+flows into a card that does not advertise the bit (and an older daemon's rows are
+inert on a new bitstream: the row magic below is absent).
+
+Each row is `struct pwfpga_flow_row` -- 160 little-endian 32-bit words -- at:
 
 ```
-PWFPGA_WIN_FLOW_TABLE + row_index * PWFPGA_FLOW_STRIDE  (256 bytes)
+PWFPGA_WIN_FLOW_TABLE (0x5000) + row_index * PWFPGA_FLOW_STRIDE  (640 bytes)
 ```
 
-The row stride grew from 128 B to **256 B** so each row can carry two
-16-byte IPv6 addresses alongside the IPv4 fields (the packed struct occupies the
-first **244 B**). The generator picks the L3 family from the row's `ip_version`
-(4 → 20-byte IPv4 header, ethertype 0x0800; 6 → 40-byte IPv6 header, ethertype
-0x86DD with a mandatory, non-zero L4 checksum). The **L4 protocol** is selected by
-`l4_proto` (**byte 238**: 17 = UDP, 6 = TCP) with `tcp_flags` (**byte 239**: the
-fixed TCP flags byte, default 0x02 SYN) — for TCP the generator emits a stateless
-20-byte TCP header (the 32-byte test header rides in the TCP payload, so
-loss/latency/seq measurement is identical to UDP). The **frame template**
-(`frame_template`, **byte 240**: 0 TEST / 1 L4RAW / 2 L3RAW / 3 L2RAW) selects
-which layers the generator emits — the raw templates drop the 32-byte test header
-so a true 64-byte frame is possible — with `l2_ethertype` (**bytes 242..243**) as
-the L2RAW ethertype override. The row also carries per-field
-**modifier** descriptors (mode + mask for `src/dst_ipv4` (or full 128-bit IPv6),
-`udp_src/dst`, `src/dst_mac` (48-bit) and `vlan`) and, optionally, an
-**encapsulation** block (bytes 157..213): `encap_type` (IPIP/GRE/EtherIP),
-`outer_ip_version` + outer L3 addresses / TTL / DSCP, `rx_expect`, and an EtherIP
-inner-Ethernet MAC. The exact byte offsets are the packed `struct
-pwfpga_flow_config` in `csr.h` (authoritative); the FPGA decodes a row with
-`pw_decode_flow_row` (`pw_axis_pkg.sv`) during the commit walk in
-`pw_flow_table_bram`.
+The window holds `PWFPGA_FLOW_TABLE_ROWS` = 32 rows (0x5000..0x9FFF); 152 words of
+each row are used. `csr.h` is authoritative for the layout; `pw_axis_pkg.sv`
+(`pw_flow_desc_unpack` / `pw_flow_sched_unpack`) is the RTL mirror, and
+`sim/wire_vectors_tb` fails if the two drift.
+
+**Descriptor (words 0..31)**
+
+| Word | Field | Contents |
+|-----:|-------|----------|
+| 0 | CTRL | `[0]` valid, `[7:4]` egress port, `[9:8]` frame template (0 TEST / 1 L4RAW / 2 L3RAW / 3 L2RAW), `[27:16]` `ovh` = header bytes ahead of the L4 payload |
+| 1 | TOKENS | token-bucket refill per tick, Q16.16 |
+| 2 | BUCKET | `[15:0]` burst bytes (bucket cap), `[31:16]` cost = clamped minimum frame bytes |
+| 3 | LEN | `[15:0]` frame_len_min, `[31:16]` frame_len_max (both already clamped to the template's minimum legal frame) |
+| 4 | STEP | `[15:0]` frame_len_step, `[31:16]` L4 checksum base |
+| 5 | LENBASE01 | length-field bases 0 and 1 (`field = base + payload_len`) |
+| 6 | LENBASE2 | length-field base 2 |
+| 7 | CSUMBASE | IPv4 header-checksum bases 0 (outer / plain) and 1 (inner, modifier-dependent) |
+| 8 | PMASK | L4 port modifier masks for the checksum (`[15:0]` src, `[31:16]` dst) |
+| 9 | FLAGS | `[7:0]` per-lane "random" select, `[23:8]` per-lane increment offset (2 bits each), `[25:24]` per-port "random", `[27:26]` L4-length multiplier (pseudo-header + header length count), `[28]` add seq[63:0] and `[29]` add seq[31:0] to the L4 checksum (test header / TCP sequence number) |
+| 15 | MAGIC | `0x50575431` ("PWT1") |
+| 16..23 | LANEMASK | 8 address lanes x 32-bit modifier mask (L4 checksum contribution) |
+| 24..31 | LANEK | 8 address lanes x 32-bit salt XORed into the random value |
+
+Words 10..14 are reserved (zero).
+
+**Template (words 32..151): 24 beats x 5 words**
+
+Each 64-bit AXI-Stream beat of the first 192 bytes of the frame has
+`{T[31:0], T[63:32], M[31:0], M[63:32], SEL}`: `T` is the finished template data
+(byte 0 of the beat in bits 7:0), `M` a bit mask, and `SEL` four 5-bit patch
+source selectors, one per 16-bit lane (`SEL[5k +: 5]` for lane k, i.e. beat bytes
+2k and 2k+1). The generator emits
+
+```
+tdata = T ^ (M & D)        D[16k +: 16] = byte-swapped source selected for lane k
+```
+
+so a patch can touch any subset of bits of any 16-bit-aligned field in the first
+192 bytes, at no cost in variable-offset muxing: the offset is the template BRAM
+address. Beats past the template (the payload) are zero. Patch sources:
+
+| Code | Source |
+|-----:|--------|
+| 0 | none (static template bytes) |
+| 1..4 | `seq[15:0]` .. `seq[63:48]` (increment modifiers, test header, TCP seq) |
+| 5..7 | `(seq[31:0] + n<<28)[31:16]`, n = 1..3 (per-lane-salted IPv6 increment) |
+| 8, 9 | `xorshift32(seq[31:0])` low / high half (random modifiers) |
+| 10 | `xorshift32(seq[63:32])[15:0]` (random upper MAC bits) |
+| 11 | `xorshift32(seq[31:0])[18:3]` (random L4 dst port, decorrelated from src) |
+| 12..15 | launch timestamp, 16 bits each |
+| 16..18 | `len_base[n] + payload_len` (IP total/payload length, UDP length) |
+| 19, 20 | IPv4 header checksum: `~fold(csum_base[n] + payload_len [+ modified address])` |
+| 21 | partial L4 checksum (TCP, UDP over IPv6; finished by `pw_ts_insert`) |
+
+Per-lane salts that the old generator XORed into a random value are folded into
+`T` by the host (XOR distributes over the mask), which is why one random source
+serves every IPv6 lane.
 
 Commit register at:
 
 ```
-PWFPGA_REG_FLOW_COMMIT = PWFPGA_WIN_FLOW_TABLE + 0x3FFC
+PWFPGA_REG_FLOW_COMMIT = PWFPGA_WIN_FLOW_TABLE + 0x4FFC   (= 0x9FFC)
 ```
 
-The flow-table staging is a block RAM (the host writes one 32-bit word per CSR
-write). Unwritten words read back as zero so unconfigured rows decode inert
-(`valid=0`): the staging is zero-initialised at power-on, and after a *logic*
-reset (which does not re-zero block RAM) a per-word `word_written` guard makes the
-commit walk substitute 0 for any word not (re)written since reset — so a single-row
-or partial write after a reset never pulls in stale bytes from a prior session.
-On commit, a
-**word-serial walk** reads the staging one 32-bit word per cycle and decodes each
-row into the per-egress-port live row BRAM — so the commit takes `DEPTH*ROW_DW`
-(= flows × 64) cycles, ≈ 13 µs for 32 rows at 156.25 MHz, not one cycle.
+The staging is a block RAM (one 32-bit word per CSR write). On commit a
+**word-serial walk** reads it one word per cycle and routes descriptor words to
+the per-slot scheduling registers / descriptor RAM and template beats to the
+per-egress-port template RAM -- `DEPTH*160` cycles, ≈ 33 µs for 32 rows at
+156.25 MHz.
+
+A row is taken as live only if its `valid` bit is set, its magic matches **and
+every used word of it was written, in ascending order, since the last reset**
+(the host always writes a row whole). Anything else -- a never-written row, a
+row left over in block RAM from before a logic reset, a partially rewritten row,
+a row in the old format -- commits as inert (`valid = 0`). This replaces the
+former per-word "substitute zero" guard.
+
 **The host must NOT write flow rows until the walk completes** (the staging is both
 the write target and the walk source, so a mid-walk write tears the in-flight
 commit). The software library enforces this: `bar_flow_commit()` blocks ~200 µs

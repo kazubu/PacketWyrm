@@ -8,6 +8,51 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator: host-built template + FPGA patch engine)
+
+- **`pw_flow_gen_multi` no longer builds headers.** The host compiles each flow
+  into a finished header image (24 × 64-bit beats) plus per-16-bit-lane patch
+  selectors and checksum bases (`flow_template.c`, `pwfpga_flow_row_build`); the
+  generator streams the image from block RAM and emits `T ^ (M & D)` with `D`
+  chosen per lane from 22 per-frame sources (sequence number, its xorshift32
+  scrambles, launch timestamp, length fields, IPv4 header checksums, partial L4
+  checksum). No header byte buffer, no variable-offset muxing. Scheduling
+  (round-robin, token bucket, pipeline priming, seq commit at launch) and the
+  `pw_ts_insert` checksum contract are unchanged. All generator features are
+  kept and are bit-identical to the previous generator.
+- **One frame-layout implementation.** `flow preview` runs the same row builder
+  and a C model of the patch engine (`pwfpga_flow_row_emit`), replacing its
+  separate layout code.
+- **Flow window wire format changed (not backward compatible).** The window
+  moved `0x6000 → 0x5000` (commit register stays at `0x9FFC`), the row stride is
+  640 B (160 words, 152 used) and the window holds 32 rows. A new capability bit
+  `CAP_FLOW_TEMPLATE` (0x80; Phase 3 capabilities `0x2D → 0xAD`) marks the
+  format; `pw_program_card()` refuses to program TX flows into a card without it
+  ("bitstream ... FLOW_TEMPLATE"), and rows carry a magic word so old-format
+  rows are inert on a new bitstream. **Daemon and bitstream must be updated
+  together.**
+- **Commit walk** is now 160 words per row: ≈ 33 µs for 32 rows (was ≈ 13 µs);
+  `bar_flow_commit()`'s 200 µs wait still covers it.
+- **Row liveness guard.** A row is live only if valid, magic-tagged and written
+  whole, in ascending word order, since reset. Previously unwritten *words* were
+  substituted with zero; now a partially rewritten row is inert.
+- **Raw L2/L3 template + encapsulation** is rejected with `PW_E_INVAL` at
+  compile / `flow_write` (the validator already forbade it; the old RTL would
+  have emitted a frame for a hand-built row).
+- **`flow preview` now shows exactly the generator's bytes** (except that it
+  still fills in the UDP/IPv4 checksum the wire carries as 0). Visible
+  differences from the old preview: VLAN PCP is 0 (the generator never emitted
+  the configured PCP), an `ip`-template frame carries the flow's L4 protocol
+  number, and an explicit `ttl: 0` / `tcp_flags: 0` is shown as 0 rather than
+  a default.
+- **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
+  compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
+  simulation only) with the new one cycle by cycle over a directed feature
+  matrix and random configurations, driving the new one from rows built by the
+  real host code over DPI-C. `sim/wire_vectors_tb` now replays the BAR image
+  into the real table + generator and compares the generated frames with the
+  host model's. `sim_ftb` (flow table unit test) joined `sim_all`.
+
 ### Fixed (code-review sweep)
 
 - **Frame preview: clamp too-short TEST frames instead of overrunning the
