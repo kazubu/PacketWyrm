@@ -66,6 +66,9 @@ module tb_flow_gen_equiv;
     always_comb for (int s = 0; s < SLOTS; s++) f_sched[s] = legacy_sched(f_rows[s]);
 
     logic        tready;
+    // stats_clear: random pulses, plus pulses aimed at the cycle a frame's last
+    // beat leaves (clear and counter increment in the same cycle: clear wins).
+    logic        clr_q, clr_on_last_q;
     logic        stats_clear;
 
     // ---- reference (old) generator ------------------------------------------
@@ -94,14 +97,22 @@ module tb_flow_gen_equiv;
         .rd_addr_i(dut_rd_addr), .rd_desc_o(dut_desc),
         .tmpl_addr_i(dut_taddr), .tmpl_en_i(dut_ten), .tmpl_o(dut_tmpl)
     );
-    logic [47:0] dut_txc [SLOTS];
-    logic [63:0] dut_txb [SLOTS];
+    // The new generator's TX counters are read one slot at a time. Walk the
+    // read address over every slot (full-period LCG, so not in step with the
+    // round-robin) and compare the addressed slot every cycle; a counter that
+    // ever diverges stays different until the next clear, so it is seen.
+    logic [SW-1:0] stat_addr;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) stat_addr <= '0; else stat_addr <= SW'(stat_addr * 5 + 3);
+    logic [47:0] dut_txc;
+    logic [63:0] dut_txb;
     logic [63:0] dut_td; logic [7:0] dut_tk; logic dut_tv, dut_tl, dut_tu;
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) u_dut (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
         .flow_sched_i(f_sched), .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
         .tmpl_addr_o(dut_taddr), .tmpl_en_o(dut_ten), .tmpl_i(dut_tmpl),
-        .stats_clear_i(stats_clear), .tx_count_o(dut_txc), .tx_bytes_o(dut_txb),
+        .stats_clear_i(stats_clear), .stats_rd_addr_i(stat_addr),
+        .tx_count_o(dut_txc), .tx_bytes_o(dut_txb),
         .m_tdata(dut_td), .m_tkeep(dut_tk), .m_tvalid(dut_tv), .m_tready(tready),
         .m_tlast(dut_tl), .m_tstampable(dut_tu)
     );
@@ -126,12 +137,15 @@ module tb_flow_gen_equiv;
         endcase
     endfunction
 
+    assign stats_clear = clr_q | (clr_on_last_q && ref_tv && ref_tl && tready);
+
     int          bp_mode;         // 0 always ready, 1 ~50%, 2 ~87%, 3 long stalls
     int unsigned bp_rng = 32'hC0FFEE11;
     int          stall;
     always_ff @(posedge clk) begin
         bp_rng ^= bp_rng << 13; bp_rng ^= bp_rng >> 17; bp_rng ^= bp_rng << 5;
-        stats_clear <= rst_n && ((bp_rng[27:16] == 12'h5A5) && (bp_mode != 0));
+        clr_q         <= rst_n && ((bp_rng[27:16] == 12'h5A5) && (bp_mode != 0));
+        clr_on_last_q <= rst_n && ((bp_rng[15:10] == 6'h2B) && (bp_mode != 0));
         case (bp_mode)
             0:       tready <= 1'b1;
             1:       tready <= bp_rng[3];
@@ -163,10 +177,9 @@ module tb_flow_gen_equiv;
             else if (ref_tu !== dut_tu) begin bad = 1'b1; why = "tstampable"; end
         end
         if (!bad && ref_rd_addr !== dut_rd_addr) begin bad = 1'b1; why = "rd_addr"; end
-        if (!bad) for (int s = 0; s < SLOTS; s++)
-            if (ref_txc[s] !== dut_txc[s] || ref_txb[s] !== dut_txb[s]) begin
-                bad = 1'b1; why = $sformatf("tx counters slot %0d", s);
-            end
+        if (!bad && (ref_txc[stat_addr] !== dut_txc || ref_txb[stat_addr] !== dut_txb)) begin
+            bad = 1'b1; why = $sformatf("tx counters slot %0d", stat_addr);
+        end
         if (bad) begin
             if (scen_mism == 0) first_mism <= $sformatf("%s @%0t", why, $time);
             scen_mism <= scen_mism + 1;
@@ -435,7 +448,7 @@ module tb_flow_gen_equiv;
         void'($value$plusargs("scenarios=%d", n_random));
         void'($value$plusargs("seed=%d", seed));
         rng = (seed == 0) ? 32'h1 : seed;
-        tready = 1'b1; stats_clear = 1'b0; stall = 0; bp_mode = 0;
+        tready = 1'b1; clr_q = 1'b0; clr_on_last_q = 1'b0; stall = 0; bp_mode = 0;
         for (int s = 0; s < SLOTS; s++) begin f_rows[s] = '0; stage[s] = '0; seq_preset[s] = '0; end
 
         // ---- directed matrix ----------------------------------------------------

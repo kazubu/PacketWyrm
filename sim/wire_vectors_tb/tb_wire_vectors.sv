@@ -101,7 +101,7 @@ module tb_wire_vectors;
                 .flow_sched_i(ft_sched),
                 .rd_addr_o(ft_rd_addr[g]), .rd_desc_i(ft_rd_desc[g]),
                 .tmpl_addr_o(ft_taddr[g]), .tmpl_en_o(ft_ten[g]), .tmpl_i(ft_tmpl[g]),
-                .stats_clear_i(1'b0), .tx_count_o(), .tx_bytes_o(),
+                .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),
                 .m_tdata(g_td[g]), .m_tkeep(g_tk[g]), .m_tvalid(g_tv[g]),
                 .m_tready(1'b1), .m_tlast(g_tl[g]), .m_tstampable(g_tu[g])
             );

@@ -59,11 +59,15 @@ module pw_flow_gen_multi #(
     // Per-slot TX frame counter for true loss (tx - rx). Separate from the
     // on-wire sequence number (which must never be cleared); this one is
     // re-baselined by stats_clear_i alongside the RX checkers.
+    // The counters live in a small RAM and are read one slot at a time:
+    // tx_count_o / tx_bytes_o are the (combinational) counters of slot
+    // stats_rd_addr_i.
     input  wire            stats_clear_i,
-    output logic [47:0]    tx_count_o [NUM_SLOTS],
+    input  wire [$clog2(NUM_SLOTS)-1:0] stats_rd_addr_i,
+    output logic [47:0]    tx_count_o,
     // Per-slot TX byte counter (emitted L2 frame bytes), same clear semantics as
     // tx_count_o. Feeds per-flow tx_bytes so a client can compute tx bps.
-    output logic [63:0]    tx_bytes_o [NUM_SLOTS],
+    output logic [63:0]    tx_bytes_o,
 
     // 64-bit AXIS egress
     output logic [63:0]   m_tdata,
@@ -90,12 +94,8 @@ module pw_flow_gen_multi #(
     // Per-slot state.
     logic [63:0] sequence_q [NUM_SLOTS];
     logic [31:0] tokens_q   [NUM_SLOTS];   // Q16.16
-    logic [47:0] tx_count   [NUM_SLOTS];   // emitted frames (clearable, for tx-rx loss)
-    logic [63:0] tx_bytes_count [NUM_SLOTS]; // emitted L2 bytes (clearable, for tx bps)
     logic [15:0] cur_len    [NUM_SLOTS];   // current swept total frame length (0 -> use min)
 
-    always_comb for (int s = 0; s < NUM_SLOTS; s++) tx_count_o[s] = tx_count[s];
-    always_comb for (int s = 0; s < NUM_SLOTS; s++) tx_bytes_o[s] = tx_bytes_count[s];
 
     // In-flight frame: the per-frame patch context latched at frame start.
     logic [63:0]       seq_f;          // sequence number this frame carries
@@ -214,6 +214,36 @@ module pw_flow_gen_multi #(
 
     wire [11:0] rem  = frame_len - byte_off;
     wire        last = active && (rem <= 12'd8);
+
+    // Per-slot TX counters {bytes[63:0], frames[47:0]}: emitted frames (for
+    // tx-rx loss) and emitted L2 bytes (for tx bps). Only one slot changes at a
+    // time (the frame that just ended) and only one is read at a time (the
+    // stats walk), so they sit in a distributed RAM -- written in a reset-less
+    // block, read asynchronously -- instead of NUM_SLOTS x 112 flip-flops with
+    // a NUM_SLOTS:1 read mux. A RAM cannot be cleared in one cycle, so a
+    // per-slot `stat_zero` flag stands in for the clear: set for every slot by
+    // reset and by stats_clear_i, it makes the slot read as 0 until its next
+    // increment rewrites the RAM word from 0. Externally this is the same as
+    // clearing every counter in the cycle of the clear.
+    localparam int STATW = 64 + 48;
+    logic [STATW-1:0]     stat_mem [NUM_SLOTS];
+    logic [NUM_SLOTS-1:0] stat_zero;
+    wire                  stat_we = last && m_tready;   // the frame's last beat is leaving
+    logic [STATW-1:0]     stat_cur, stat_rd;
+    always_comb begin
+        stat_cur   = stat_zero[sel] ? '0 : stat_mem[sel];
+        stat_rd    = stat_zero[stats_rd_addr_i] ? '0 : stat_mem[stats_rd_addr_i];
+        tx_count_o = stat_rd[47:0];
+        tx_bytes_o = stat_rd[STATW-1:48];
+    end
+    always_ff @(posedge clk)
+        if (stat_we)
+            stat_mem[sel] <= {stat_cur[STATW-1:48] + 64'(frame_len), stat_cur[47:0] + 48'd1};
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)             stat_zero <= '1;
+        else if (stats_clear_i) stat_zero <= '1;       // clear wins over an increment
+        else if (stat_we)       stat_zero[sel] <= 1'b0;
+    end
 
     // --- emit: template beat from block RAM, patched per 16-bit lane ---------
     // The template RAM's registered output holds the CURRENT beat. While idle
@@ -454,18 +484,12 @@ module pw_flow_gen_multi #(
             for (int s = 0; s < NUM_SLOTS; s++) begin
                 sequence_q[s] <= '0;
                 tokens_q[s]   <= '0;
-                tx_count[s]   <= '0;
-                tx_bytes_count[s] <= '0;
                 cur_len[s]    <= '0;
             end
         end else begin
-            // Re-baseline the TX frame counters on a stats clear (the on-wire
-            // sequence_q is NOT cleared -- that would break RX sequence tracking).
-            if (stats_clear_i)
-                for (int s = 0; s < NUM_SLOTS; s++) begin
-                    tx_count[s]       <= '0;
-                    tx_bytes_count[s] <= '0;
-                end
+            // (A stats clear re-baselines the TX counters -- stat_zero above --
+            // but NOT the on-wire sequence_q: that would break RX sequence
+            // tracking.)
             // Token buckets: accumulate per active slot, clamp to cap.
             for (int s = 0; s < NUM_SLOTS; s++) begin
                 automatic logic [32:0] sum;
@@ -546,12 +570,8 @@ module pw_flow_gen_multi #(
                     // seq/cur_len for this slot were already committed at launch
                     // (see above) -- only the emit bookkeeping happens here.
                     active          <= 1'b0;
-                    // TX frame + byte count for tx-rx loss / tx bps (clear wins
-                    // over increment). frame_len = this frame's emitted L2 bytes.
-                    if (!stats_clear_i) begin
-                        tx_count[sel]       <= tx_count[sel] + 48'd1;
-                        tx_bytes_count[sel] <= tx_bytes_count[sel] + 64'(frame_len);
-                    end
+                    // (The TX frame + byte counters of slot `sel` advance here:
+                    // stat_we.)
                 end else begin
                     byte_off <= byte_off + 12'd8;
                     nbeat    <= nbeat + 1'b1;
