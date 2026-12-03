@@ -126,8 +126,18 @@ The first template beat is read while the slot is being picked
 (`tmpl_addr = {pick, 0}`), later beats as the frame advances; the template RAM's
 output register is enabled by `!active || m_tready`, so a stalled beat holds.
 Beats past the image are zero pad. The **scheduling half** (round-robin, Q16.16
-token bucket, primed pick pipeline, seq/length-sweep commit at launch, per-flow
-counters) is unchanged from the previous generator.
+token bucket, primed pick pipeline, seq/length-sweep commit at launch) is
+unchanged from the previous generator.
+
+The **per-slot TX counters** (frames, L2 bytes) are a distributed RAM read one
+slot at a time (`stats_rd_addr_i` → `tx_count_o` / `tx_bytes_o`, combinational;
+the data plane drives the address with the stats walk's `flow_rd_addr_d1` and
+registers the sum over the generators, the same timing the former per-slot
+register array had). Only the frame that just ended writes it. A RAM cannot be
+cleared in one cycle, so a per-slot flag set by reset and `stats_clear_i` makes
+a slot read as 0 until its next increment rewrites the word from 0 -- from
+outside, identical to clearing every counter in the cycle of the clear (clear
+still wins over a coincident increment).
 
 **Variable frame length:** each slot emits a total L2 frame length that sweeps
 `frame_len_min → frame_len_max` by `frame_len_step` (wrapping); `min == max`
@@ -209,6 +219,42 @@ the wire row the real host builder produces (linked in over DPI-C) -- under the
 same random backpressure and `stats_clear`, and requires `tdata` / `tkeep` /
 `tlast` / `tvalid` / `tstampable` and the TX counters to be identical every
 cycle, across a directed feature matrix and random configurations.
+**Measured cost (AS02MC04, xcku3p-ffvb676-1-e).** Full builds of the commit
+before the template generator (`1599772`) and of the template generator
+(`f6bb75c`, i.e. *before* the TX-counter RAM above), both with Vivado v2025.2,
+`make project` → `make impl` (default synthesis / implementation strategies,
+one place-and-route run each), post-route:
+
+| | before | after |
+|---|---:|---:|
+| `pw_flow_gen_multi` port 0 LUT / FF | 19,548 / 11,109 | 11,230 / 9,125 |
+| `pw_flow_gen_multi` port 1 LUT / FF | 18,585 / 10,069 | 9,530 / 8,097 |
+| `pw_flow_table_bram` LUT / FF | 4,982 / 7,669 | 3,319 / 5,438 |
+| `pw_flow_table_bram` block RAM | 44 RAMB36 | 34 RAMB36 + 3 RAMB18 |
+| `pw_csr_full` (own logic) LUT | 2,741 | 684 |
+| total LUT | 153,149 (94.12%) | 132,000 (81.12%) |
+| total FF | 125,845 (38.67%) | 119,590 (36.75%) |
+| total block RAM tiles | 200.5 (55.69%) | 192 (53.33%) |
+| WNS / WHS | +0.045 / +0.011 ns | +0.054 / +0.007 ns |
+
+Both builds meet timing with no failing endpoints; with one run each, the WNS
+difference is not significant ("both close, barely"). After the change the worst
+path is in the RX field classifier, not the generator. Inside the generator the
+tightest path is descriptor RAM output → `psa_qq` (the pseudo-header sum in the
+precompute stage; +0.056 ns on port 1), comparable to the former row RAM →
+`csum_q` path (+0.045 ns); `m_tready` → template RAM enable has +1.76 ns. All
+three flow-table memories infer as block RAM (descriptor 32 × 704: 10 RAMB36 per
+port; template 1K × 148: 4 RAMB36 + 1 RAMB18 per port; staging 5K × 32:
+6 RAMB36 + 1 RAMB18). Parser, classifier, checker, PCIe and MAC are unchanged.
+
+What was left in a generator after the change, from a cell-name breakdown of
+port 0 (FF counts exact, LUT cells approximate): token buckets ≈ 5,900 LUT
+cells / 2,080 FF; the TX counters and their read mux ≈ 5,800 LUT cells /
+3,584 FF; `sequence_q` + its select ≈ 600 / 2,112; the whole patch / checksum
+data path under 1,000. The TX counters have since moved to the RAM described
+above; **that step has not been synthesized yet**, so its saving, whether the
+RAM infers as LUT RAM, and its timing are unmeasured.
+
 `pw_csr_window` itself is untouched and still backs the legacy flow window + the
 classifier window. The legacy
 per-port `gen_*_o` single-flow selection was also removed (dead in the

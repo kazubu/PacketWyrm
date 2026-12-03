@@ -45,6 +45,20 @@ For where work is going next, see `NEXT-STEPS.md`.
   the configured PCP), an `ip`-template frame carries the flow's L4 protocol
   number, and an explicit `ttl: 0` / `tcp_flags: 0` is shown as 0 rather than
   a default.
+- **Measured (AS02MC04, Vivado v2025.2, default strategies, post-route, one
+  run each; `1599772` → `f6bb75c`):** total LUT 153,149 (94.12%) → 132,000
+  (81.12%); generator 19,548 / 18,585 → 11,230 / 9,530 LUT per port; flow table
+  4,982 → 3,319 LUT and 44 → 35.5 block RAM tiles; total FF 125,845 → 119,590.
+  Timing met in both (WNS +0.045 → +0.054 ns, not a significant difference).
+  Details in `docs/design/rtl-modules.md`.
+- **Generator TX counters moved to a distributed RAM.** The per-slot frame /
+  byte counters (3,584 FF and a 32:1 read mux per generator) are now a RAM read
+  one slot at a time by the stats walk; a per-slot flag emulates the one-cycle
+  `stats_clear`. Counter values and read timing are unchanged (the equivalence
+  testbench compares them every cycle, including a clear landing on a frame's
+  last beat). Generator ports changed: `stats_rd_addr_i` in, scalar
+  `tx_count_o` / `tx_bytes_o` out. **Not synthesized yet** -- the numbers above
+  predate it.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
