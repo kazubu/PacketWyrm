@@ -4,6 +4,7 @@
  * aggregation can be exercised end to end on a laptop. */
 
 #include "packetwyrm/backend.h"
+#include "packetwyrm/flow_template.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -107,7 +108,7 @@ static pw_status fake_read32(void *vctx, uint32_t off, uint32_t *out) {
     case PWFPGA_REG_VERSION:        *out = 0x00010000; return PW_OK;
     case PWFPGA_REG_BUILD_ID:       *out = 0xFACE0000; return PW_OK;
     case PWFPGA_REG_GIT_HASH:       *out = 0xDEADBEEF; return PW_OK;
-    case PWFPGA_REG_CAPABILITIES:   *out = PWFPGA_CAP_HAS_HISTOGRAM; return PW_OK;
+    case PWFPGA_REG_CAPABILITIES:   *out = PWFPGA_CAP_HAS_HISTOGRAM | PWFPGA_CAP_FLOW_TEMPLATE; return PW_OK;
     case PWFPGA_REG_NUM_LOCAL_PORTS:    *out = PW_PORTS_PER_CARD; return PW_OK;
     case PWFPGA_REG_NUM_LOCAL_FLOWS:    *out = FAKE_NUM_FLOWS; return PW_OK;
     case PWFPGA_REG_NUM_LOGICAL_IFS:    *out = 256; return PW_OK;
@@ -191,7 +192,7 @@ static pw_status fake_card_info(void *vctx, struct pw_card_info *out) {
     out->version   = 0x00010000;
     out->build_id  = 0xFACE0000;
     out->git_hash  = 0xDEADBEEF;
-    out->capabilities = PWFPGA_CAP_HAS_HISTOGRAM;
+    out->capabilities = PWFPGA_CAP_HAS_HISTOGRAM | PWFPGA_CAP_FLOW_TEMPLATE;
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = FAKE_NUM_FLOWS;
     out->num_logical_interfaces = 256;
@@ -205,6 +206,10 @@ static pw_status fake_flow_write(void *vctx, uint32_t row,
     struct fake_ctx *c = vctx;
     if (!f) return PW_E_INVAL;                 /* match bar_flow_write's contract */
     if (row >= FAKE_NUM_FLOWS) return PW_E_OUT_OF_RANGE;
+    /* Same acceptance as the real card: the spec must compile to a wire row. */
+    struct pwfpga_flow_row wire;
+    pw_status r = pwfpga_flow_row_build(f, &wire);
+    if (r != PW_OK) return r;
     c->flow_staged[row] = *f;
     return PW_OK;
 }
