@@ -91,7 +91,32 @@ beat-number capture is identical for any stream whose non-final beats are full
 (`sim/parser_equiv_tb`, `make sim_pequiv`, compares it with the frozen
 `sim/ref/pw_parser_axis_ref.sv` every cycle); a stream with a partial beat
 mid-frame, which the MAC RX path never produces, would capture differently.
-**The rewritten capture has not been synthesized yet.**
+
+Measured after the rewrite (`d4be153`, same tool and flows, one run each):
+
+| | before | after |
+|---|---:|---:|
+| parser alone, out of context: LUT cells | 21,908 | 12,347 |
+| -- capture | 11,176 | 215 |
+| -- stage A / A2 / B | 583 / 6,591 / 3,557 | 594 / 7,833 / 3,704 |
+| parser alone: CLB LUTs / FF | 18,916 / 7,261 | 11,563 / 7,207 |
+| full build: parser port 0 / port 1 LUT | 21,180 / 21,318 | 15,672 / 15,680 |
+| full build: data plane LUT | 84,490 | 73,322 |
+| full build: total LUT | 124,350 (76.42%) | 110,935 (68.18%) |
+| full build: total FF | 112,292 | 112,295 |
+| full build: WNS / WHS | +0.059 / +0.010 ns | +0.021 / +0.011 ns |
+
+Stage A2 grew by about 1,240 cells although its RTL did not change (the mapper
+chose a different mux structure; cause not investigated). In the full build each
+parser is reported larger than the stand-alone result, presumably logic
+attributed across the hierarchy boundary with the classifier (not confirmed).
+Timing is met; the eight worst paths are all in `pw_field_classifier`
+(`g_udf[0].cmatch_q` → `result_o[local_flow_id]`), not the parser. Utilization
+fell to 68% without the margin improving, so the limit is that path's logic
+depth rather than congestion; with one place-and-route run per build the WNS
+change itself is not significant. Cumulative from `1599772`: total LUT 153,149 →
+110,935 (94.12% → 68.18%). What remains of a parser is stages A2 and B, both
+reading bytes at a variable offset out of the held header.
 `pw_field_classifier` (latency-2, parallel priority winner) replaced the legacy
 `pw_classifier`; `pw_lat_histogram` replaced the FF histogram; `pw_frame_saf`
 is BRAM-backed (reset-less write + registered read-ahead drain) — freed

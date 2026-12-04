@@ -67,7 +67,11 @@ For where work is going next, see `NEXT-STEPS.md`.
   b%8 during beat b/8. Parser outputs are unchanged for streams whose non-final
   beats are full (always true from the MAC RX path); new `sim/parser_equiv_tb`
   (`make -C sim sim_pequiv`) compares it with the previous parser
-  (`sim/ref/pw_parser_axis_ref.sv`) every cycle. **Not synthesized yet.**
+  (`sim/ref/pw_parser_axis_ref.sv`) every cycle. **Measured (`d4be153`):**
+  parser alone 21,908 → 12,347 LUT cells (capture 11,176 → 215); full build
+  total LUT 124,350 → 110,935 (68.18%), each parser 21.2k → 15.7k; timing met
+  (WNS +0.021 ns, worst paths in the field classifier). Cumulative from
+  `1599772`: 153,149 → 110,935 LUT.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
