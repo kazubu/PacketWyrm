@@ -127,9 +127,35 @@ pairs combinationally next to the per-frame logic. The winner then is
 `rhit[i] && !|(rhit & r_beats[i])`. Results are identical
 (`sim/fclass_equiv_tb`, `make sim_fcequiv`, against the frozen
 `sim/ref/pw_field_classifier_ref.sv`, with rule writes interleaved with
-traffic). **Not synthesized yet**: its LUT saving and its effect on the
-`cmatch_q` → `result_o` path -- the design's worst path as of `d4be153` -- are
-unmeasured.
+traffic).
+
+Measured (`06633f1`, same tool and flows, one run each):
+
+| | before | after |
+|---|---:|---:|
+| classifier alone, out of context: LUT cells | 19,298 | 9,951 |
+| -- `result_o` cone | 13,301 | 2,155 |
+| -- `r_beats` maintenance | -- | 1,919 |
+| -- field comparators (12) / UDF comparators (2) | 2,364 / 3,586 | 2,292 / 3,538 |
+| classifier alone: FF / CARRY8 | 4,087 / 1,000 | 5,079 / 72 |
+| full build: both classifiers LUT / FF | 16,985 / 4,630 | 6,599 / 6,202 |
+| full build: data plane LUT | 73,322 | 63,287 |
+| full build: total LUT | 110,935 (68.18%) | 103,345 (63.51%) |
+| full build: total FF | 112,295 | 113,878 |
+| full build: WNS / WHS | +0.021 / +0.011 ns | +0.256 / +0.011 ns |
+
+Before the change, 10,255 of the cells feeding `result_o` started at `r_prio`
+alone (the pairwise compares). The former worst path (`cmatch_q` → `result_o`)
+went from 14 logic levels at +0.021 ns to 9 levels at +0.485 ns, and the
+classifier left the top of the timing report; the worst path is now the flow
+table's staging RAM read (+0.256 ns, 2 logic levels, RAM clock-to-out and
+routing). The WNS gain is well outside the spread of the earlier builds
+(+0.021..+0.059 ns). The two classifiers receive identical programming, and
+synthesis shares their configuration registers, so per-instance figures are
+skewed; read the pair together. A UDF comparator costs about 1,770 cells against
+about 190 for a field comparator (the 32-bit × 176:1 window mux). Cumulative
+from `1599772`: total LUT 153,149 → 103,345 (94.12% → 63.51%), FF 125,845 →
+113,878.
 
 `pw_field_classifier` (latency-2, parallel priority winner) replaced the legacy
 `pw_classifier`; `pw_lat_histogram` replaced the FF histogram; `pw_frame_saf`

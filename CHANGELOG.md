@@ -78,7 +78,10 @@ For where work is going next, see `NEXT-STEPS.md`.
   maintained when a rule is written. Classification results are unchanged; new
   `sim/fclass_equiv_tb` (`make -C sim sim_fcequiv`) compares against the
   previous classifier (`sim/ref/pw_field_classifier_ref.sv`) every cycle.
-  **Not synthesized yet.**
+  **Measured (`06633f1`):** classifier alone 19,298 → 9,951 LUT cells; full
+  build total LUT 110,935 → 103,345 (63.51%), FF +1,583; WNS +0.021 → +0.256 ns
+  (the former worst path, `cmatch_q` → `result_o`, 14 → 9 logic levels).
+  Cumulative from `1599772`: 153,149 → 103,345 LUT.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
