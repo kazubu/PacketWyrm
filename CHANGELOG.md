@@ -88,7 +88,11 @@ For where work is going next, see `NEXT-STEPS.md`.
   a RAM (asynchronous read, per-flow valid bit in place of the reset). Snapshot
   contents and read timing are unchanged; new `sim/stats_equiv_tb`
   (`make -C sim sim_sequiv`) compares against the previous module
-  (`sim/ref/pw_stats_snapshot_ref.sv`) every cycle. **Not synthesized yet.**
+  (`sim/ref/pw_stats_snapshot_ref.sv`) every cycle. **Measured (`0c978e3`):**
+  the module 8,137 LUT / 27,057 FF → 1,292 / 977; total LUT 103,345 → 96,372
+  (59.23%), total FF 113,878 → 87,802; timing met (WNS +0.212 ns, now set by the
+  data-plane reset net, which lost its automatically inserted global buffer).
+  Cumulative from `1599772`: 153,149 → 96,372 LUT, 125,845 → 87,802 FF.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature

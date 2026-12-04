@@ -378,7 +378,27 @@ when the walk writes the row, stands in for the reset of the old flip-flops.
 The per-port block is still flip-flops, latched atomically on the trigger.
 Read data is identical (`sim/stats_equiv_tb`, `make sim_sequiv`, against the
 frozen `sim/ref/pw_stats_snapshot_ref.sv`, with triggers and resets landing
-mid-walk). **Not synthesized yet.**
+mid-walk).
+
+Measured (`0c978e3`, same tool and flows, one run each):
+
+| | before | after |
+|---|---:|---:|
+| `pw_stats_snapshot` LUT (of which LUT RAM) | 8,137 (0) | 1,292 (468) |
+| `pw_stats_snapshot` FF | 27,057 | 977 |
+| `pw_csr_full` LUT / FF | 14,034 / 37,380 | 7,152 / 11,304 |
+| total LUT | 103,345 (63.51%) | 96,372 (59.23%) |
+| total FF | 113,878 (34.99%) | 87,802 (26.98%) |
+| WNS / WHS | +0.256 / +0.010 ns | +0.212 / +0.010 ns |
+
+`flow_mem` infers as distributed RAM (32 × 832: 58 RAM32M16 + 1 RAM32M after
+implementation). The read path to `s_axi_rdata` improved from +0.355 to
++1.090 ns. Timing is met, but the worst paths are now the data-plane reset
+`dp_rstn_sync[1]` (recovery +0.212 ns; as a clock-enable source +0.316 ns):
+with about 26,000 fewer flip-flops on it, the tool no longer inserts a global
+buffer on that net automatically (`Opt 31-129` appears in the `06633f1` log and
+not in this one). Cumulative from `1599772`: total LUT 153,149 → 96,372
+(94.12% → 59.23%), FF 125,845 → 87,802.
 
 `pw_ts_insert` (per egress port, on the MAC TX clock) overwrites each
 generator test frame's tx_timestamp with the true departure time, so
