@@ -108,7 +108,38 @@ module pw_stats_snapshot #(
     // Packed byte arrays so the read mux can use byte-aligned indexing
     // without unpacked-array gotchas.
     logic [PORTS-1:0]    [PORT_STRIDE*8-1:0] shadow_port;
-    logic [NUM_FLOWS-1:0][FLOW_STRIDE*8-1:0] shadow_flow;
+
+    // Per-flow shadow: a distributed RAM, one row per flow, instead of
+    // NUM_FLOWS x FLOW_STRIDE bytes of flip-flops behind a NUM_FLOWS:1 read mux.
+    // The walk writes one whole row per cycle and the host reads one dword at a
+    // time, which is exactly a RAM's access pattern; the read stays
+    // combinational, so rd_data_o timing is unchanged. Only the dwords that
+    // carry a field are stored (FLOW_DW_USED); the rest read as 0, as before.
+    // A RAM cannot be reset, so flow_valid[f] (cleared by reset, set when the
+    // walk writes row f) makes a row read as 0 until it is first captured.
+    localparam int FLOW_DWORDS = FLOW_STRIDE / 4;
+    // pw_flow_stats fields: bytes 0..39, 48..71, 80..119.
+    function automatic logic flow_dw_used(input int d);
+        return (d < 10) || (d >= 12 && d < 18) || (d >= 20 && d < 30);
+    endfunction
+    function automatic int flow_dw_slot(input int d);   // packed position of dword d
+        int n; n = 0;
+        for (int i = 0; i < d; i++) if (flow_dw_used(i)) n++;
+        return n;
+    endfunction
+    localparam int FLOW_SLOTS = flow_dw_slot(FLOW_DWORDS);
+    (* ram_style = "distributed" *)
+    logic [FLOW_SLOTS*32-1:0] flow_mem [NUM_FLOWS];
+    logic [NUM_FLOWS-1:0]     flow_valid;
+    logic                     flow_we;
+    logic [AW-1:0]            flow_waddr;
+    logic [FLOW_STRIDE*8-1:0] flow_wrow;
+    logic [FLOW_SLOTS*32-1:0] flow_wpack;
+    always_comb
+        for (int d = 0; d < FLOW_DWORDS; d++)
+            if (flow_dw_used(d)) flow_wpack[flow_dw_slot(d)*32 +: 32] = flow_wrow[d*32 +: 32];
+    always_ff @(posedge clk)
+        if (flow_we) flow_mem[flow_waddr] <= flow_wpack;
 
     // Helper functions: write little-endian fields into a row.
     function automatic logic [FLOW_STRIDE*8-1:0]
@@ -148,10 +179,41 @@ module pw_stats_snapshot #(
         flow_rd_addr_o = (walking && wcnt < NUM_FLOWS) ? wcnt[AW-1:0] : '0;
     end
 
+    // The row captured this cycle (the record for the address issued
+    // FLOW_RD_LAT cycles ago). A trigger restarts the walk and wins the cycle.
+    always_comb begin
+        logic [FLOW_STRIDE*8-1:0] fr;
+        logic [15:0]              widx;
+        fr = '0;
+        fr = put_u64(fr,   0, {16'h0, flow_tx_i});    // tx_frames (emitted)
+        fr = put_u64(fr,   8, flow_tx_bytes_i);       // tx_bytes (emitted)
+        fr = put_u64(fr,  16, flow_rx_i);             // rx_frames
+        fr = put_u64(fr,  24, flow_rx_bytes_i);       // rx_bytes
+        fr = put_u64(fr,  32, flow_last_seq_i);       // last_sequence (last received)
+        fr = put_u64(fr,  48, flow_lost_i);           // lost_packets_estimated
+        fr = put_u64(fr,  56, flow_dup_i);            // duplicate_count
+        fr = put_u64(fr,  64, flow_ooo_i);            // out_of_order_count
+        fr = put_u32(fr,  80, flow_min_lat_i[31:0]);  // min_latency
+        fr = put_u32(fr,  84, flow_max_lat_i[31:0]);  // max_latency
+        fr = put_u64(fr,  88, flow_sum_lat_i);        // sum_latency
+        fr = put_u64(fr,  96, flow_samples_i);        // sample_count
+        fr = put_u32(fr, 104, flow_jit_min_i);        // jitter_min
+        fr = put_u32(fr, 108, flow_jit_max_i);        // jitter_max
+        fr = put_u64(fr, 112, flow_jit_sum_i);        // jitter_sum
+        flow_wrow  = fr;
+        widx       = wcnt - 16'(FLOW_RD_LAT);
+        flow_waddr = widx[AW-1:0];
+        flow_we    = rst_n && !trigger_i && walking && (wcnt >= 16'(FLOW_RD_LAT));
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)       flow_valid <= '0;
+        else if (flow_we) flow_valid[flow_waddr] <= 1'b1;
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             shadow_port <= '0;
-            shadow_flow <= '0;
             walking <= 1'b0;
             wcnt    <= '0;
         end else if (trigger_i) begin
@@ -179,29 +241,17 @@ module pw_stats_snapshot #(
             walking <= 1'b1;
             wcnt    <= '0;
         end else if (walking) begin
-            if (wcnt >= FLOW_RD_LAT) begin
-                logic [FLOW_STRIDE*8-1:0] fr;
-                fr = '0;
-                fr = put_u64(fr,   0, {16'h0, flow_tx_i});    // tx_frames (emitted)
-                fr = put_u64(fr,   8, flow_tx_bytes_i);       // tx_bytes (emitted)
-                fr = put_u64(fr,  16, flow_rx_i);             // rx_frames
-                fr = put_u64(fr,  24, flow_rx_bytes_i);       // rx_bytes
-                fr = put_u64(fr,  32, flow_last_seq_i);       // last_sequence (last received)
-                fr = put_u64(fr,  48, flow_lost_i);           // lost_packets_estimated
-                fr = put_u64(fr,  56, flow_dup_i);            // duplicate_count
-                fr = put_u64(fr,  64, flow_ooo_i);            // out_of_order_count
-                fr = put_u32(fr,  80, flow_min_lat_i[31:0]);  // min_latency
-                fr = put_u32(fr,  84, flow_max_lat_i[31:0]);  // max_latency
-                fr = put_u64(fr,  88, flow_sum_lat_i);        // sum_latency
-                fr = put_u64(fr,  96, flow_samples_i);        // sample_count
-                fr = put_u32(fr, 104, flow_jit_min_i);        // jitter_min
-                fr = put_u32(fr, 108, flow_jit_max_i);        // jitter_max
-                fr = put_u64(fr, 112, flow_jit_sum_i);        // jitter_sum
-                shadow_flow[(wcnt - FLOW_RD_LAT)] <= fr;
-            end
             if (wcnt == 16'(NUM_FLOWS - 1 + FLOW_RD_LAT)) walking <= 1'b0;
             wcnt <= wcnt + 16'd1;
         end
+    end
+
+    // Asynchronous read of the addressed flow's row.
+    logic [FLOW_SLOTS*32-1:0] flow_rrow;
+    logic [15:0]              flow_ridx;
+    always_comb begin
+        flow_ridx = ((rd_addr_i & 16'hFFFC) - 16'(FLOW_BASE)) / 16'(FLOW_STRIDE);
+        flow_rrow = flow_mem[flow_ridx[AW-1:0]];
     end
 
     // Read mux. Returns the dword starting at the requested byte
@@ -227,8 +277,10 @@ module pw_stats_snapshot #(
         end else begin
             flow_idx = (off - FLOW_BASE) / FLOW_STRIDE;
             flow_off = (off - FLOW_BASE) - flow_idx * FLOW_STRIDE;
-            if (flow_idx < NUM_FLOWS && flow_off + 4 <= FLOW_STRIDE) begin
-                rd_data_o = shadow_flow[flow_idx][flow_off*8 +: 32];
+            if (flow_idx < NUM_FLOWS && flow_off + 4 <= FLOW_STRIDE && flow_valid[flow_idx[AW-1:0]]) begin
+                for (int d = 0; d < FLOW_DWORDS; d++)
+                    if (flow_dw_used(d) && flow_off[15:2] == 14'(d))
+                        rd_data_o = flow_rrow[flow_dw_slot(d)*32 +: 32];
             end
         end
     end

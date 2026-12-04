@@ -367,6 +367,19 @@ multi-flow data plane). The wide-bus `pw_data_plane` / `pw_parser` /
 `pw_flow_gen` and `pw_flow_window` remain only for the legacy sim
 (`tb_data_plane`, `tb_flow_window`).
 
+`pw_stats_snapshot` keeps the **per-flow shadow in a distributed RAM**. The
+snapshot walk already captured one flow per cycle and the host reads one dword
+at a time, so the shadow -- formerly NUM_FLOWS × 128 bytes of flip-flops behind
+a NUM_FLOWS:1 read mux (about 27 k FF / 8 k LUT at 32 flows) -- is a RAM with one
+row per flow, written a whole row at a time and read asynchronously (`rd_data_o`
+stays combinational). Only the 26 dwords of a row that carry a field are stored;
+the others read as 0 as before. A per-flow valid bit, cleared by reset and set
+when the walk writes the row, stands in for the reset of the old flip-flops.
+The per-port block is still flip-flops, latched atomically on the trigger.
+Read data is identical (`sim/stats_equiv_tb`, `make sim_sequiv`, against the
+frozen `sim/ref/pw_stats_snapshot_ref.sv`, with triggers and resets landing
+mid-walk). **Not synthesized yet.**
+
 `pw_ts_insert` (per egress port, on the MAC TX clock) overwrites each
 generator test frame's tx_timestamp with the true departure time, so
 latency measures the DUT, not the tester's TX-FIFO queuing. It detects the

@@ -82,6 +82,13 @@ For where work is going next, see `NEXT-STEPS.md`.
   build total LUT 110,935 → 103,345 (63.51%), FF +1,583; WNS +0.021 → +0.256 ns
   (the former worst path, `cmatch_q` → `result_o`, 14 → 9 logic levels).
   Cumulative from `1599772`: 153,149 → 103,345 LUT.
+- **Stats snapshot: per-flow shadow moved to a distributed RAM.** The shadow
+  was NUM_FLOWS × 128 bytes of flip-flops with a NUM_FLOWS:1 read mux; the walk
+  writes one row per cycle and the host reads one dword at a time, so it is now
+  a RAM (asynchronous read, per-flow valid bit in place of the reset). Snapshot
+  contents and read timing are unchanged; new `sim/stats_equiv_tb`
+  (`make -C sim sim_sequiv`) compares against the previous module
+  (`sim/ref/pw_stats_snapshot_ref.sv`) every cycle. **Not synthesized yet.**
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
