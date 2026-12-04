@@ -154,11 +154,33 @@ module pw_field_classifier #(
     logic [31:0]       r_lif    [NRULE];
     logic [7:0]        r_prio   [NRULE];
     logic              r_enable [NRULE];
+    // Priority order, precomputed. r_beats[i][j] = "rule j outranks rule i"
+    // (lower priority_ value, ties to the lower index). It depends only on the
+    // programmed priorities, so it is maintained when a rule is written -- the
+    // new priority against the NRULE stored ones -- instead of comparing all
+    // NRULE*(NRULE-1) pairs combinationally in the winner logic. The entries
+    // change at the same clock edge as r_prio, so the winner sees exactly what
+    // the pairwise compare would have. (The initial contents are never observed:
+    // a rule can only hit after it has been written, and writing it sets its
+    // order against every other rule.)
+    logic [NRULE-1:0]  r_beats  [NRULE];
     initial begin
         for (int i = 0; i < NRULE; i++) begin
             r_care[i]='0; r_action[i]=PW_ACT_DROP; r_egress[i]='0;
             r_lfid[i]='0; r_lif[i]='0; r_prio[i]='0; r_enable[i]=1'b0;
+            for (int j = 0; j < NRULE; j++) r_beats[i][j] = (j < i);   // all priorities 0
         end
+    end
+    always_ff @(posedge clk) begin
+        if (rule_wr_en)
+            for (int k = 0; k < NRULE; k++)
+                if (k != int'(rule_wr_idx)) begin
+                    // stored rule k vs the rule being written
+                    r_beats[rule_wr_idx][k] <= (r_prio[k] < rule_wr_prio) ||
+                                               (r_prio[k] == rule_wr_prio && k < int'(rule_wr_idx));
+                    r_beats[k][rule_wr_idx] <= (rule_wr_prio < r_prio[k]) ||
+                                               (rule_wr_prio == r_prio[k] && int'(rule_wr_idx) < k);
+                end
     end
     always_ff @(posedge clk) begin
         if (rule_wr_en) begin
@@ -212,11 +234,8 @@ module pw_field_classifier #(
         result_c = '0;
         result_c.action = PW_ACT_DROP;
         for (int i = 0; i < NRULE; i++) begin
-            automatic logic beaten = 1'b0;
-            for (int j = 0; j < NRULE; j++)
-                if (j != i && rhit[j] &&
-                    (r_prio[j] < r_prio[i] || (r_prio[j] == r_prio[i] && j < i)))
-                    beaten = 1'b1;
+            // (r_beats[i][i] is never set, so no j != i term is needed.)
+            automatic logic beaten = |(rhit & r_beats[i]);
             if (rhit[i] && !beaten) begin
                 result_c.hit           = 1'b1;
                 result_c.action        = r_action[i];

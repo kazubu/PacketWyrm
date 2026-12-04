@@ -72,6 +72,13 @@ For where work is going next, see `NEXT-STEPS.md`.
   total LUT 124,350 → 110,935 (68.18%), each parser 21.2k → 15.7k; timing met
   (WNS +0.021 ns, worst paths in the field classifier). Cumulative from
   `1599772`: 153,149 → 110,935 LUT.
+- **Field classifier: rule priority order precomputed at rule-write time.**
+  The priority winner compared every pair of rule priorities combinationally
+  (32 × 31 eight-bit compares); the pairwise order is now a register matrix
+  maintained when a rule is written. Classification results are unchanged; new
+  `sim/fclass_equiv_tb` (`make -C sim sim_fcequiv`) compares against the
+  previous classifier (`sim/ref/pw_field_classifier_ref.sv`) every cycle.
+  **Not synthesized yet.**
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature

@@ -117,6 +117,20 @@ depth rather than congestion; with one place-and-route run per build the WNS
 change itself is not significant. Cumulative from `1599772`: total LUT 153,149 →
 110,935 (94.12% → 68.18%). What remains of a parser is stages A2 and B, both
 reading bytes at a variable offset out of the held header.
+**Rule priority order is precomputed.** The classifier's winner is the hitting
+rule with the lowest `priority_` (ties to the lowest index). The order between
+any two rules depends only on the programmed priorities, so it is kept in a
+register matrix (`r_beats[i][j]` = rule j outranks rule i) that is updated when
+a rule is written -- the new priority against the stored ones, 2 × NRULE 8-bit
+compares on the programming path -- instead of comparing all NRULE × (NRULE−1)
+pairs combinationally next to the per-frame logic. The winner then is
+`rhit[i] && !|(rhit & r_beats[i])`. Results are identical
+(`sim/fclass_equiv_tb`, `make sim_fcequiv`, against the frozen
+`sim/ref/pw_field_classifier_ref.sv`, with rule writes interleaved with
+traffic). **Not synthesized yet**: its LUT saving and its effect on the
+`cmatch_q` → `result_o` path -- the design's worst path as of `d4be153` -- are
+unmeasured.
+
 `pw_field_classifier` (latency-2, parallel priority winner) replaced the legacy
 `pw_classifier`; `pw_lat_histogram` replaced the FF histogram; `pw_frame_saf`
 is BRAM-backed (reset-less write + registered read-ahead drain) — freed
