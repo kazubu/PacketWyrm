@@ -111,8 +111,17 @@ For where work is going next, see `NEXT-STEPS.md`.
   and scheduling entry, and the generator stages the bank with the descriptor
   and keeps it for the frame. New `sim/flow_recommit_tb` (`make -C sim sim_recommit`)
   re-commits a running flow between two configurations and requires every frame
-  to equal the host model of one of them. Template RAM depth doubles. **Not in
-  the validated bitstream (`2581ef7`); not synthesized yet.**
+  to equal the host model of one of them. Template RAM depth doubles.
+  **Measured and validated (`9e557f4`, build_id `0x6b13093b`):** total LUT
+  96,512 (59.31%), FF 87,793, block RAM 192 → 200 tiles (template RAM 2K × 148:
+  8 RAMB36 + 1 RAMB18 per port), timing met (WNS +0.169 ns; the new bank paths
+  have > +3.8 ns). On hardware, 4 flows at 8 Gbit/s with all four rows
+  re-committed between two different configurations: the previous image
+  (`2581ef7`) shows 1,485 unmatched frames and loss / duplicate / reorder
+  counts over 2,000 commits; this image shows none over 20,000 commits
+  (about 24.6 M frames). Starting / stopping other flows 21,316 times while four
+  flows transmit: no loss, duplicate or reorder, and a 1 Mbit/s flow keeps its
+  rate (commits do not disturb token buckets).
 - **Hardware validation of `2581ef7`** (AS02MC04, flashed, build_id
   `0x6b12d275`): identity / capabilities `0xAD`; loopback loss 0 with latency
   31-32 ticks as before; RFC 2544 128-1518 B at 100.0 % with loss 0; 64 B single
@@ -120,9 +129,11 @@ For where work is going next, see `NEXT-STEPS.md`.
   modifiers, IPv6, VLAN, encapsulation matrix, header classification with 4 /
   24 / 32 flows through the daemon; forward and punt; per-flow statistics
   (tx = rx after stop, clear, monotonic over 294 reads); 6-minute 32-flow soak
-  with no loss / reorder / duplicate; data-plane reset recovery. Not run: the
-  bitstream / daemon mismatch refusal (would need the old image re-flashed), a
-  multi-rule priority configuration, and re-committing a transmitting flow.
+  with no loss / reorder / duplicate; data-plane reset recovery. The same set
+  was repeated on `9e557f4` with the same results, plus rule priority (17
+  cases: lowest priority value wins, ties to the lowest index, re-prioritising
+  one rule, all 32 rules enabled). Not run: the bitstream / daemon mismatch
+  refusal (would need the old image re-flashed).
   `pw_phase3_inject` fails only its timestamp check (the DMA receive path
   returns `rx_ts = 0`; unchanged code).
 - **Known issue found during validation (not introduced here): a data-plane

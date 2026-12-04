@@ -297,6 +297,12 @@ both). The template RAM is twice as deep for this (2 × DEPTH × 24 entries per
 generator). An in-flight frame keeps the old bank valid only until the *next*
 commit of that row starts writing it -- the host's 200 µs wait after a commit
 is far longer than any frame.
+Measured (`9e557f4`): flow table 3,637 LUT / 5,448 FF, 42 RAMB36 + 3 RAMB18
+(+8 RAMB36 for the second bank); total LUT 96,512 (59.31%), block RAM 200 tiles;
+WNS +0.169 ns with the worst path still staging RAM → `desc_acc`; the bank paths
+have more than +3.8 ns. Hardware: re-committing four transmitting flows between
+two configurations corrupts frames on the previous image and none over 20,000
+commits on this one.
 
 The staging RAM is BOTH the host write target and the commit-walk read source,
 so a `flow_write` landing DURING the walk would tear the in-flight commit.
