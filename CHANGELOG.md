@@ -96,8 +96,12 @@ For where work is going next, see `NEXT-STEPS.md`.
 - **Board top: explicit global buffer on the data-plane reset.** After the
   reductions above, Vivado no longer inserted a BUFG on `dp_rstn_sync[1]` by
   itself and the fabric-routed reset became the worst timing path (`0c978e3`).
-  The buffer is now instantiated in `pwfpga_top_phase3_board.sv`. **Not built
-  yet.**
+  The buffer is now instantiated in `pwfpga_top_phase3_board.sv`. **Measured
+  (`2581ef7`):** WNS +0.212 → +0.354 ns; reset recovery +0.212 → +1.273 ns; no
+  new warnings; LUT / FF unchanged (96,367 / 87,799). The worst path is now in
+  the MAC TX clock domain (TX CDC FIFO → MAC CRC), outside this work.
+  Cumulative from `1599772`: LUT 153,149 → 96,367 (94.12% → 59.22%), FF
+  125,845 → 87,799, WNS +0.045 → +0.354 ns.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature

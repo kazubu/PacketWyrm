@@ -397,8 +397,16 @@ implementation). The read path to `s_axi_rdata` improved from +0.355 to
 `dp_rstn_sync[1]` (recovery +0.212 ns; as a clock-enable source +0.316 ns):
 with about 26,000 fewer flip-flops on it, the tool no longer inserts a global
 buffer on that net automatically (`Opt 31-129` appears in the `06633f1` log and
-not in this one). Cumulative from `1599772`: total LUT 153,149 → 96,372
-(94.12% → 59.23%), FF 125,845 → 87,802.
+not in this one). The board top now instantiates that buffer
+(`u_dp_rst_bufg`, `2581ef7`): WNS +0.354 ns, reset recovery +1.273 ns, and the
+worst path moved out of dp_clk to the MAC TX domain (TX CDC FIFO RAM → MAC CRC
+register, +0.354 ns, a path that has ranged +0.33..+0.93 ns across these
+builds). Within dp_clk the tightest paths are the two RAM reads without an
+output register: staging RAM → `desc_acc` (+0.370 ns, 2 levels) and descriptor
+RAM → `csum_qq` (+0.389 ns, 13 levels). Path-group slacks move by about
+±0.2 ns between builds (one place-and-route run each). Cumulative from
+`1599772`: total LUT 153,149 → 96,367 (94.12% → 59.22%), FF 125,845 → 87,799,
+WNS +0.045 → +0.354 ns.
 
 `pw_ts_insert` (per egress port, on the MAC TX clock) overwrites each
 generator test frame's tx_timestamp with the true departure time, so
