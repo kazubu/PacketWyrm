@@ -93,6 +93,11 @@ For where work is going next, see `NEXT-STEPS.md`.
   (59.23%), total FF 113,878 → 87,802; timing met (WNS +0.212 ns, now set by the
   data-plane reset net, which lost its automatically inserted global buffer).
   Cumulative from `1599772`: 153,149 → 96,372 LUT, 125,845 → 87,802 FF.
+- **Board top: explicit global buffer on the data-plane reset.** After the
+  reductions above, Vivado no longer inserted a BUFG on `dp_rstn_sync[1]` by
+  itself and the fabric-routed reset became the worst timing path (`0c978e3`).
+  The buffer is now instantiated in `pwfpga_top_phase3_board.sv`. **Not built
+  yet.**
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
