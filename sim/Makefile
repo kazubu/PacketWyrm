@@ -175,7 +175,7 @@ VFLAGS := --binary -j 0 \
           --timing
 
 # (sim_ftb = flow table unit test; sim_equiv = old-vs-new generator equivalence)
-.PHONY: sim_ftb sim_equiv
+.PHONY: sim_ftb sim_equiv sim_pequiv
 .PHONY: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_spi sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_all wave clean vectors
 
 sim: sim_build/data_plane
@@ -293,7 +293,7 @@ vectors_clean:
 sim_vec: sim_build/wire_vectors $(VECTORS)
 	./sim_build/wire_vectors
 
-sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv
+sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv
 
 wave: VFLAGS += --trace-fst
 wave: clean sim_build/data_plane
@@ -418,6 +418,13 @@ $(CURDIR)/sim_build/pw_flow_template.o: $(REPO)/sw/libpacketwyrm/src/flow_templa
 $(CURDIR)/sim_build/pw_flow_dpi.o: $(REPO)/sim/common/pw_flow_dpi.c $(wildcard $(SW_INC)/packetwyrm/*.h)
 	mkdir -p sim_build
 	$(CC) -std=c11 -O2 -fPIC -Wall -I$(SW_INC) -c -o $@ $<
+
+# Reference parser (sim/ref, frozen) vs production parser, cycle by cycle.
+PARSER_EQUIV_SRC = $(REPO)/rtl/phase3/pw_classifier_pkg.sv ref/pw_parser_axis_ref.sv $(REPO)/rtl/phase3/pw_parser_axis.sv parser_equiv_tb/tb_parser_equiv.sv
+sim_build/parser_equiv: $(PARSER_EQUIV_SRC)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_parser_equiv -o parser_equiv $(PARSER_EQUIV_SRC)
+sim_pequiv: sim_build/parser_equiv
+	./sim_build/parser_equiv $(PEQUIV_ARGS)
 
 # Old generator (sim/ref, frozen) vs new generator, cycle by cycle.
 sim_build/flow_gen_equiv: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(FLOW_GEN_REF) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_EQUIV) $(FLOW_DPI_OBJ)
