@@ -254,10 +254,17 @@ H2C/C2H streams DOWN into the core as new ports; DMA drives `inj_*_w`, sinks
 3. `pwfpga_top_phase3.sv` (core): **DONE** — added ports {axi_clk, axi_rst,
    s_h2c_*, m_c2h_*}; instantiated `pw_dma_slowpath u_dma` (axi side ← new ports;
    dp side: `m_inj*`→`inj_*_w` incl. `inj_eg_w`, `s_punt*`←`punt_*_w`; dp_clk=clk,
-   dp_rst=`~rst_n | dp_soft_rst` — the bridge flushes with the arbiters/SAFs it
-   feeds on the CSR data-plane soft reset; safe one-sided because the taxi async
-   FIFO synchronizes each side's reset into the other domain and drops partial
-   frames; `PORT_COUNT=NUM_PORTS` for the invalid-egress swallow, §5 above).
+   dp_rst=`~rst_n | dp_soft_rst`). The bridge's inject side flushes with the
+   arbiters/SAFs it feeds on the CSR data-plane soft reset. **The punt FIFO does
+   not take the soft reset** (`dp_fifo_rst` = `~rst_n`): a dp-side-only reset of
+   the frame-mode taxi async FIFO zeroes its read pointer in the XDMA domain but
+   not the synchronized commit pointer (`wr_ptr_commit_sync_reg`, reset by
+   `m_rst` only), so frames already delivered were read out of its RAM again
+   (seen on hardware after `DP_RESET`). Instead the punt store-and-forward
+   stage handles the soft reset: a frame still being received is dropped, a
+   frame being handed to the FIFO is completed, and complete frames already
+   queued are delivered to the host rather than flushed.
+   `PORT_COUNT=NUM_PORTS` for the invalid-egress swallow (§5 above).
    `inj_*_w` now driven by `u_dma.m_inj` — the `pw_csr_full`
    inject window outputs are left open and its `inj_m_tready` held low (the window
    stays instantiated inside csr_full; a later cleanup can delete it to recover

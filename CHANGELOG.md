@@ -136,15 +136,28 @@ For where work is going next, see `NEXT-STEPS.md`.
   refusal (would need the old image re-flashed).
   `pw_phase3_inject` fails only its timestamp check (the DMA receive path
   returns `rx_ts = 0`; unchanged code).
-- **Known issue found during validation (not introduced here): a data-plane
-  soft reset replays stale punt frames.** After `DP_RESET`, frames that already
-  went through the punt path reappear on the DMA C2H stream. Cause (by code
-  reading, consistent with the observations): `pw_dma_slowpath` resets only the
-  dp_clk side of the punt `taxi_axis_async_fifo`; in frame-FIFO mode that zeroes
-  the read pointer in the XDMA clock domain (`m_rst_sync`) but not the
-  synchronized commit pointer `wr_ptr_commit_sync_reg` (reset by `m_rst` only),
-  so the FIFO looks non-empty and the old RAM contents are read out again. Not
-  fixed yet.
+- **Fixed: a data-plane soft reset replayed punt frames already delivered.**
+  Found during hardware validation (present before this work): after
+  `DP_RESET`, frames that had already gone to the host reappeared on the DMA C2H
+  stream. `pw_dma_slowpath` applied the soft reset to the dp side of the punt
+  `taxi_axis_async_fifo` only; in frame-FIFO mode that zeroes the read pointer
+  in the XDMA clock domain but not the synchronized commit pointer, so the FIFO
+  looked non-empty and its old RAM contents were read out again. The punt FIFO
+  is now reset at power-on only (new `dp_fifo_rst` input), and the bridge's
+  store-and-forward stage handles the soft reset itself: a frame still being
+  received is dropped, a frame being handed to the FIFO is completed.
+  **Behaviour change:** complete punt frames already queued in the bridge
+  (up to one FIFO, 16 KB) are delivered after a soft reset instead of being
+  flushed. `sim_dma` gained three scenarios (the replay reproduced in
+  simulation before the fix; a reset at every offset into the hand-off; a reset
+  mid-receive). The vendored taxi FIFO is untouched; the inject FIFO still takes
+  the soft reset on its dp (read) side, which code reading suggests is not
+  affected (not tested). **Not synthesized, not on hardware yet.**
+- **Hardware test tools start from a quiet card.** `pw_phase3_modgen`,
+  `pw_phase3_ipv6gen`, `pw_phase3_punt` and `pw_phase3_inject` now commit
+  all-disabled flow rows and discard punt frames until none has arrived for
+  ~50 ms (`pw_tool_quiesce`), instead of polling once; they previously picked up
+  frames left by the tool run before them. Compiled only -- not run on hardware.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
