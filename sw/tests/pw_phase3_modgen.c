@@ -64,9 +64,9 @@ int main(int argc, char **argv) {
     f.insert_sequence = 1; f.insert_timestamp = 1; f.tx_enable = 1;
     f.dst_ipv4_mod = PWFPGA_FIELD_INCREMENT; f.dst_ipv4_mask = 0x000003FF;   /* low 10 bits */
 
-    { struct pwfpga_flow_config zf = {0};
-      unsigned nf = info.num_local_flows ? info.num_local_flows : 8;
-      for (unsigned r=0;r<nf;r++) o->flow_write(be.ctx,r,&zf); }
+    { unsigned nf = info.num_local_flows ? info.num_local_flows : 8;
+      unsigned stale = pw_tool_quiesce(o, be.ctx, nf);
+      if (stale) printf("discarded %u stale punt frame(s) before starting\n", stale); }
 
     /* Field-classifier PUNT rule on ingress 1, keyed on udp_dst (NOT modified --
      * the dst-IP modifier rotates a different field). */

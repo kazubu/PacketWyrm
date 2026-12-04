@@ -77,15 +77,14 @@ int main(int argc, char **argv) {
     f.burst_bytes = 256; f.payload_mode = PWFPGA_PAYLOAD_INCREMENT;
     f.insert_sequence = 1; f.insert_timestamp = 1; f.tx_enable = 1;
 
-    { struct pwfpga_flow_config zf = {0};
-      unsigned nf = info.num_local_flows ? info.num_local_flows : 8;
-      for (unsigned r=0;r<nf;r++) o->flow_write(be.ctx,r,&zf); }
-    /* Data-plane soft reset clears the gen/SAF/arbiters so a previous test's
-     * in-flight traffic does not pollute the punt path; then drain any frame
-     * already sitting in the punt window. */
+    /* Data-plane soft reset clears the gen/SAF/arbiters; then stop any flow a
+     * previous tool left running and discard punt frames until the path is
+     * quiet (frames already queued in the bridge are delivered after a soft
+     * reset, not flushed). */
     if (o->write32) o->write32(be.ctx, PWFPGA_REG_DP_RESET, 1);
-    { uint8_t tmp[2048]; uint32_t l; for (int i = 0; i < 256; i++)
-        if (o->slow_path_rx(be.ctx, tmp, sizeof tmp, &l, NULL) <= 0) break; }
+    { unsigned nf = info.num_local_flows ? info.num_local_flows : 8;
+      unsigned stale = pw_tool_quiesce(o, be.ctx, nf);
+      if (stale) printf("discarded %u stale punt frame(s) before starting\n", stale); }
 
     if (pw_tool_fc_ing_udp(o, be.ctx, 0, 0, /*ingress*/1, /*udp_dst*/50001,
                        PWFPGA_ACT_PUNT_TO_HOST, /*egress*/0, /*lfid*/0, /*lif*/0x66) != PW_OK) {
