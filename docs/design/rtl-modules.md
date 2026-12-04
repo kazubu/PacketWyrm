@@ -251,9 +251,33 @@ What was left in a generator after the change, from a cell-name breakdown of
 port 0 (FF counts exact, LUT cells approximate): token buckets ≈ 5,900 LUT
 cells / 2,080 FF; the TX counters and their read mux ≈ 5,800 LUT cells /
 3,584 FF; `sequence_q` + its select ≈ 600 / 2,112; the whole patch / checksum
-data path under 1,000. The TX counters have since moved to the RAM described
-above; **that step has not been synthesized yet**, so its saving, whether the
-RAM infers as LUT RAM, and its timing are unmeasured.
+data path under 1,000.
+
+The TX counters then moved to the RAM described above (`50d091a`; same tool and
+flow, post-route, one run):
+
+| | `f6bb75c` | `50d091a` |
+|---|---:|---:|
+| `pw_flow_gen_multi` port 0 LUT / FF | 11,230 / 9,125 | 7,074 / 5,510 |
+| `pw_flow_gen_multi` port 1 LUT / FF | 9,530 / 8,097 | 5,956 / 4,485 |
+| `pw_flow_table_bram` LUT / FF | 3,319 / 5,438 | 3,338 / 5,417 |
+| total LUT | 132,000 (81.12%) | 124,350 (76.42%) |
+| total FF | 119,590 (36.75%) | 112,292 (34.50%) |
+| total block RAM tiles | 192 | 192 |
+| WNS / WHS | +0.054 / +0.007 ns | +0.059 / +0.010 ns |
+
+`stat_mem` infers as distributed RAM in both generators (32 × 112, RAM32X1D ×
+112; 124 LUTs as memory per generator). Timing is met; the worst path is in the
+RX parser, and the generator's tightest is still descriptor RAM output →
+`psa_qq` (+0.153 / +0.220 ns). Cumulative from `1599772`: total LUT 153,149 →
+124,350 (94.12% → 76.42%), generators 19,548 / 18,585 → 7,074 / 5,956.
+
+What remains in a generator (port 0, same approximate breakdown) is the
+scheduler state: token buckets ≈ 6,000 LUT cells / 2,080 FF, `sequence_q` and
+its select ≈ 600 / 2,112, `cur_len` ≈ 80 / 512, the counter RAM and its read
+≈ 260. Reducing it further means touching the scheduling logic. In the data
+plane as a whole the parsers (≈ 21 k LUT each) and the field classifier
+(≈ 16 k) are now the larger items.
 
 `pw_csr_window` itself is untouched and still backs the legacy flow window + the
 classifier window. The legacy

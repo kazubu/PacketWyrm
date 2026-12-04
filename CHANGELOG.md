@@ -57,8 +57,10 @@ For where work is going next, see `NEXT-STEPS.md`.
   `stats_clear`. Counter values and read timing are unchanged (the equivalence
   testbench compares them every cycle, including a clear landing on a frame's
   last beat). Generator ports changed: `stats_rd_addr_i` in, scalar
-  `tx_count_o` / `tx_bytes_o` out. **Not synthesized yet** -- the numbers above
-  predate it.
+  `tx_count_o` / `tx_bytes_o` out. **Measured (`50d091a`, same flow):** total
+  LUT 132,000 → 124,350 (76.42%), FF 119,590 → 112,292; generator 7,074 / 5,956
+  LUT and 5,510 / 4,485 FF per port; the RAM infers as distributed RAM; timing
+  met (WNS +0.059 ns). Cumulative from `1599772`: 153,149 → 124,350 LUT.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
