@@ -64,6 +64,9 @@ module pw_dma_slowpath #(
     // ---- data-plane domain (dp_clk, 156.25 MHz; dp_rst active-high) ----
     input  wire                        dp_clk,
     input  wire                        dp_rst,
+    // Power-on reset of the dp domain WITHOUT the CSR soft reset. The punt
+    // async FIFO is reset by this one only -- see the punt section.
+    input  wire                        dp_fifo_rst,
     // inject out -> TX arbiter (egress port selected per-frame from the header)
     output wire [DP_DATA_W-1:0]        m_inj_tdata,
     output wire [DP_DATA_W/8-1:0]      m_inj_tkeep,
@@ -209,8 +212,22 @@ module pw_dma_slowpath #(
     // read stays aligned with psaf_rd).
     wire [PAW-1:0] rd_nxt = drain_acc ? (psaf_rd + 1'b1) : psaf_rd;
 
+    // Soft reset (dp_rst without dp_fifo_rst) and the punt path. The frame-mode
+    // taxi async FIFO must NOT take a dp-side-only reset: that zeroes its read
+    // pointer in the XDMA domain but not the synchronized commit pointer, so the
+    // FIFO looks non-empty and frames already delivered are read out of its RAM
+    // again (seen on hardware after DP_RESET). So the FIFO is reset by
+    // dp_fifo_rst only, and this stage keeps it consistent across a soft reset:
+    //   - a frame still being RECEIVED (PS_FILL / PS_DROP) is discarded -- the
+    //     data plane feeding it is reset too and restarts at a frame boundary;
+    //   - a frame being HANDED to the FIFO (PS_HDR / PS_DRAIN) is completed. It
+    //     was received whole before the reset, and stopping mid-frame would
+    //     leave an unterminated frame in the FIFO for the next one to be glued
+    //     onto.
+    // Complete frames already queued in the FIFO are delivered, not flushed.
+    wire psaf_receiving = (psaf_st == PS_FILL) || (psaf_st == PS_DROP);
     always_ff @(posedge dp_clk) begin
-        if (dp_rst) begin
+        if (dp_fifo_rst || (dp_rst && psaf_receiving)) begin
             psaf_st <= PS_FILL; psaf_wr <= '0; psaf_rd <= '0; psaf_n <= '0;
             psaf_len_acc <= '0;
         end else begin
@@ -273,7 +290,7 @@ module pw_dma_slowpath #(
         .FRAME_FIFO     (1'b1),
         .DROP_OVERSIZE_FRAME (1'b1)
     ) u_punt_fifo (
-        .s_clk   (dp_clk),  .s_rst (dp_rst),  .s_axis (punt_dp),
+        .s_clk   (dp_clk),  .s_rst (dp_fifo_rst),  .s_axis (punt_dp),
         .m_clk   (axi_clk), .m_rst (axi_rst), .m_axis (punt_xd)
     );
 

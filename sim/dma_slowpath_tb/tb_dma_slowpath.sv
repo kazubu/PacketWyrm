@@ -11,7 +11,8 @@ module tb_dma_slowpath;
     localparam int XD = 256, DP = 64;
 
     logic axi_clk = 0, axi_rst = 1;
-    logic dp_clk  = 0, dp_rst  = 1;
+    logic dp_clk  = 0, dp_rst  = 1;      // dp_rst also models the CSR soft reset
+    logic dp_fifo_rst = 1;                // power-on only
     always #2.0 axi_clk = ~axi_clk;   // 250 MHz
     always #3.2 dp_clk  = ~dp_clk;    // ~156.25 MHz
 
@@ -36,7 +37,7 @@ module tb_dma_slowpath;
         .s_h2c_tvalid(s_h2c_tvalid), .s_h2c_tready(s_h2c_tready), .s_h2c_tlast(s_h2c_tlast),
         .m_c2h_tdata(m_c2h_tdata), .m_c2h_tkeep(m_c2h_tkeep),
         .m_c2h_tvalid(m_c2h_tvalid), .m_c2h_tready(m_c2h_tready), .m_c2h_tlast(m_c2h_tlast),
-        .dp_clk(dp_clk), .dp_rst(dp_rst),
+        .dp_clk(dp_clk), .dp_rst(dp_rst), .dp_fifo_rst(dp_fifo_rst),
         .m_inj_tdata(m_inj_tdata), .m_inj_tkeep(m_inj_tkeep),
         .m_inj_tvalid(m_inj_tvalid), .m_inj_tready(m_inj_tready), .m_inj_tlast(m_inj_tlast),
         .m_inj_egress(m_inj_egress),
@@ -108,7 +109,7 @@ module tb_dma_slowpath;
         s_punt_tdata='0; s_punt_tkeep='0; s_punt_tvalid=0; s_punt_tlast=0; s_punt_tuser='0;
         m_inj_tready=1; m_c2h_tready=1;
         repeat (20) @(posedge axi_clk);
-        axi_rst=0; dp_rst=0;
+        axi_rst=0; dp_rst=0; dp_fifo_rst=0;
         repeat (20) @(posedge axi_clk);
 
         // ---- Test 1: inject one frame ----
@@ -353,13 +354,122 @@ module tb_dma_slowpath;
             check("dp reset mid-frame: payload correct", ok);
         end
 
+        // ---- Test 8: a soft reset must not replay punt frames already delivered ----
+        // Found on hardware: after DP_RESET, frames that had already gone to the
+        // host reappeared on C2H (a dp-side-only reset of the frame-mode async
+        // FIFO zeroes its read pointer but not the synchronized commit pointer,
+        // so the old RAM contents are read out again). Send several frames, let
+        // them all drain, pulse the soft reset: nothing may come out.
+        begin
+            int c2h_base;
+            for (int f = 0; f < 6; f++) begin
+                s_punt_tuser = {64'h0, 4'd1, 32'(32'h100 + f)};
+                drive_punt(120 + 8 * f);
+            end
+            repeat (600) @(posedge dp_clk);
+            c2h_base = c2h_frames; c2h_bytes = {};
+            for (int r = 0; r < 3; r++) begin
+                @(posedge dp_clk); dp_rst = 1;
+                repeat (2) @(posedge dp_clk); dp_rst = 0;
+                repeat (400) @(posedge dp_clk);
+            end
+            check("soft reset: no punt frame replayed", c2h_frames == c2h_base);
+            check("soft reset: no stray C2H bytes", c2h_bytes.size() == 0);
+            // ... and the path still works: one new frame arrives whole.
+            s_punt_tuser = {64'h0, 4'd0, 32'h0000_0777};
+            drive_punt(100);
+            repeat (400) @(posedge dp_clk);
+            check("soft reset: next frame delivered once", c2h_frames == c2h_base + 1);
+            check("soft reset: next frame is header + 100 bytes", c2h_bytes.size() == 108);
+            if (c2h_bytes.size() == 108) begin
+                logic ok = 1;
+                if ({c2h_bytes[3], c2h_bytes[2], c2h_bytes[1], c2h_bytes[0]} != 32'h0000_0777) ok = 0;
+                if ({c2h_bytes[6], c2h_bytes[5]} != 16'd100) ok = 0;
+                for (int i = 0; i < 100; i++) if (c2h_bytes[8 + i] != 8'(i)) ok = 0;
+                check("soft reset: next frame header (lif, length) + payload correct", ok);
+            end
+        end
+
+        // ---- Test 9: soft reset while a punt frame is being handed to the FIFO ----
+        // The frame was received whole c2h_base the reset, so it must still arrive
+        // whole (never truncated, never glued to the next one), and the frame
+        // after it must be intact too.
+        begin
+            int c2h_base;
+            for (int at = 0; at < 90; at += 3) begin
+                c2h_base = c2h_frames; c2h_bytes = {};
+                s_punt_tuser = {64'h0, 4'd2, 32'h0000_0A00};
+                fork
+                    drive_punt(640);                       // 80 beats to drain
+                    begin
+                        // The reset rises `at` cycles after the edge that accepts the
+                        // frame's last beat (driven on falling edges: no race with
+                        // that edge -- a reset ON it is Test 10's case, the frame
+                        // would still be "being received").
+                        wait (s_punt_tvalid && s_punt_tlast && s_punt_tready);
+                        @(posedge dp_clk);
+                        repeat (at) @(posedge dp_clk);
+                        @(negedge dp_clk); dp_rst = 1;
+                        repeat (2) @(negedge dp_clk); dp_rst = 0;
+                    end
+                join
+                repeat (300) @(posedge dp_clk);
+                s_punt_tuser = {64'h0, 4'd3, 32'h0000_0B00};
+                drive_punt(64);
+                repeat (300) @(posedge dp_clk);
+                if (c2h_frames != c2h_base + 2 || c2h_bytes.size() != (8 + 640) + (8 + 64)) begin
+                    $display("[FAIL] reset %0d cycles into the hand-off: %0d frames, %0d bytes (want 2, %0d)",
+                             at, c2h_frames - c2h_base, c2h_bytes.size(), (8 + 640) + (8 + 64));
+                    errors++;
+                end else begin
+                    logic ok = 1;
+                    for (int i = 0; i < 640; i++) if (c2h_bytes[8 + i] != 8'(i)) ok = 0;
+                    for (int i = 0; i < 64; i++)  if (c2h_bytes[656 + i] != 8'(i)) ok = 0;
+                    if ({c2h_bytes[6], c2h_bytes[5]} != 16'd640 || {c2h_bytes[654], c2h_bytes[653]} != 16'd64) ok = 0;
+                    if (!ok) begin $display("[FAIL] reset %0d cycles into the hand-off: frame contents", at); errors++; end
+                end
+            end
+            check("soft reset during hand-off: frames intact at every offset", errors == 0);
+        end
+
+        // ---- Test 10: soft reset while a punt frame is still being received ----
+        // The data plane feeding the bridge is reset with it and restarts at a
+        // frame boundary: the partial frame is dropped and the next frame is
+        // delivered whole (not glued to the partial one).
+        begin
+            int c2h_base;
+            c2h_base = c2h_frames; c2h_bytes = {};
+            s_punt_tuser = {64'h0, 4'd1, 32'h0000_0C00};
+            // 10 beats of a frame, no tlast
+            for (int bt = 0; bt < 10; bt++) begin
+                int prev;
+                @(negedge dp_clk);
+                s_punt_tdata = {8{8'hEE}}; s_punt_tkeep = 8'hFF; s_punt_tvalid = 1; s_punt_tlast = 0;
+                prev = punt_accepts; wait (punt_accepts == prev + 1);
+            end
+            @(negedge dp_clk); s_punt_tvalid = 0;
+            @(posedge dp_clk); dp_rst = 1; repeat (2) @(posedge dp_clk); dp_rst = 0;
+            repeat (300) @(posedge dp_clk);
+            check("soft reset mid-receive: partial frame not delivered", c2h_frames == c2h_base);
+            s_punt_tuser = {64'h0, 4'd1, 32'h0000_0D00};
+            drive_punt(96);
+            repeat (300) @(posedge dp_clk);
+            check("soft reset mid-receive: next frame delivered once, whole",
+                  c2h_frames == c2h_base + 1 && c2h_bytes.size() == 104);
+            if (c2h_bytes.size() == 104) begin
+                logic ok = 1;
+                for (int i = 0; i < 96; i++) if (c2h_bytes[8 + i] != 8'(i)) ok = 0;
+                check("soft reset mid-receive: next frame payload correct", ok);
+            end
+        end
+
         if (errors == 0) $display("ALL DMA SLOWPATH SCENARIOS PASS");
         else             $display("FAILED with %0d error(s)", errors);
         $finish;
     end
 
     initial begin
-        #200000;
+        #2000000;
         $display("TIMEOUT"); $finish;
     end
 endmodule
