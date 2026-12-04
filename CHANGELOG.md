@@ -102,6 +102,38 @@ For where work is going next, see `NEXT-STEPS.md`.
   the MAC TX clock domain (TX CDC FIFO → MAC CRC), outside this work.
   Cumulative from `1599772`: LUT 153,149 → 96,367 (94.12% → 59.22%), FF
   125,845 → 87,799, WNS +0.045 → +0.354 ns.
+- **Replacing a transmitting flow's row is atomic per frame.** As first
+  written, the template flow table overwrote a row's template in place during
+  the commit walk and switched its descriptor at the end of the row, so a frame
+  launched in between could carry the new template with the old descriptor (the
+  pre-template table switched whole rows). Rows now have two template banks:
+  the walk fills the idle one and flips the bank together with the descriptor
+  and scheduling entry, and the generator stages the bank with the descriptor
+  and keeps it for the frame. New `sim/flow_recommit_tb` (`make -C sim sim_recommit`)
+  re-commits a running flow between two configurations and requires every frame
+  to equal the host model of one of them. Template RAM depth doubles. **Not in
+  the validated bitstream (`2581ef7`); not synthesized yet.**
+- **Hardware validation of `2581ef7`** (AS02MC04, flashed, build_id
+  `0x6b12d275`): identity / capabilities `0xAD`; loopback loss 0 with latency
+  31-32 ticks as before; RFC 2544 128-1518 B at 100.0 % with loss 0; 64 B single
+  flow at `burst_size: 1` 14.206 Mpps TX and RX; L4RAW / L3RAW / L2RAW 64 B;
+  modifiers, IPv6, VLAN, encapsulation matrix, header classification with 4 /
+  24 / 32 flows through the daemon; forward and punt; per-flow statistics
+  (tx = rx after stop, clear, monotonic over 294 reads); 6-minute 32-flow soak
+  with no loss / reorder / duplicate; data-plane reset recovery. Not run: the
+  bitstream / daemon mismatch refusal (would need the old image re-flashed), a
+  multi-rule priority configuration, and re-committing a transmitting flow.
+  `pw_phase3_inject` fails only its timestamp check (the DMA receive path
+  returns `rx_ts = 0`; unchanged code).
+- **Known issue found during validation (not introduced here): a data-plane
+  soft reset replays stale punt frames.** After `DP_RESET`, frames that already
+  went through the punt path reappear on the DMA C2H stream. Cause (by code
+  reading, consistent with the observations): `pw_dma_slowpath` resets only the
+  dp_clk side of the punt `taxi_axis_async_fifo`; in frame-FIFO mode that zeroes
+  the read pointer in the XDMA clock domain (`m_rst_sync`) but not the
+  synchronized commit pointer `wr_ptr_commit_sync_reg` (reset by `m_rst` only),
+  so the FIFO looks non-empty and the old RAM contents are read out again. Not
+  fixed yet.
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature

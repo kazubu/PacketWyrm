@@ -281,6 +281,23 @@ slot's descriptor (`rd_addr`→`rd_desc`, 1 cycle) and streams the template
 (`tmpl_addr`/`tmpl_en`→`tmpl`). The walk takes `DEPTH*160` cycles — ≈ 33 µs for
 32 rows at 156.25 MHz.
 
+**Replacing a live row is atomic per frame.** A walk takes 160 cycles per row
+while frames keep launching, so a row cannot simply be overwritten in place.
+Each row has two template images ("banks"): the walk writes the new template
+into the bank the row is *not* using and, at the end of the row, flips
+`row_bank_o[row]` in the same cycle it switches the scheduling entry and the
+descriptor. The generator's pick pipeline reads the descriptor, the scheduling
+entry and the bank at the same clock edge and carries the bank to the launch,
+so everything staged for a frame belongs to one generation of the row, and the
+frame reads all its template beats from that bank. So every
+frame is wholly the old row or wholly the new one (`sim/flow_recommit_tb`,
+`make sim_recommit`: a flow re-committed between two different configurations
+at full rate under backpressure, each frame compared with the host model of
+both). The template RAM is twice as deep for this (2 × DEPTH × 24 entries per
+generator). An in-flight frame keeps the old bank valid only until the *next*
+commit of that row starts writing it -- the host's 200 µs wait after a commit
+is far longer than any frame.
+
 The staging RAM is BOTH the host write target and the commit-walk read source,
 so a `flow_write` landing DURING the walk would tear the in-flight commit.
 **The host must not write flow rows until the walk completes**; the library
