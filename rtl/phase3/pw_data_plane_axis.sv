@@ -982,6 +982,8 @@ module pw_data_plane_axis #(
     pw_flow_desc_t                   gen_rd_desc [PW_PORTS];
     logic [$clog2(PW_NUM_FLOWS)+PW_FLOW_BEAT_AW-1:0] gen_tmpl_addr [PW_PORTS];
     logic                            gen_tmpl_en [PW_PORTS];
+    logic                            gen_tmpl_bank [PW_PORTS];
+    logic [PW_NUM_FLOWS-1:0]         flow_row_bank;
     pw_flow_tmpl_t                   gen_tmpl    [PW_PORTS];
     logic [47:0]                     gen_tx_count [PW_PORTS];   // of slot flow_rd_addr_d1
     logic [63:0]                     gen_tx_bytes [PW_PORTS];
@@ -1003,6 +1005,8 @@ module pw_data_plane_axis #(
         .rd_desc_o      (gen_rd_desc),
         .tmpl_addr_i    (gen_tmpl_addr),
         .tmpl_en_i      (gen_tmpl_en),
+        .tmpl_bank_i    (gen_tmpl_bank),
+        .row_bank_o     (flow_row_bank),
         .tmpl_o         (gen_tmpl),
         .commit_pulse_o ()
     );
@@ -1035,6 +1039,8 @@ module pw_data_plane_axis #(
                 .rd_desc_i   (gen_rd_desc[gp]),
                 .tmpl_addr_o (gen_tmpl_addr[gp]),
                 .tmpl_en_o   (gen_tmpl_en[gp]),
+                .row_bank_i  (flow_row_bank),
+                .tmpl_bank_o (gen_tmpl_bank[gp]),
                 .tmpl_i      (gen_tmpl[gp]),
                 .stats_clear_i(stats_clear_i),
                 .stats_rd_addr_i(flow_rd_addr_d1),

@@ -59,6 +59,14 @@ module pw_flow_table_bram #(
     // hold a beat under backpressure without the address depending on tready).
     input  wire  [$clog2(DEPTH)+PW_FLOW_BEAT_AW-1:0] tmpl_addr_i [PORTS],
     input  wire                                      tmpl_en_i   [PORTS],
+    // Template banks. Each row has two template images; row_bank_o[r] is the
+    // one its live descriptor belongs to. A commit walk writes a row's new
+    // template into the OTHER bank and flips row_bank_o[r] in the same cycle
+    // it switches the row's scheduling entry and descriptor, so the generator
+    // -- which names the bank it reads (tmpl_bank_i) and keeps it for the whole
+    // frame -- never sees a template that is half old and half new.
+    input  wire                                      tmpl_bank_i [PORTS],
+    output logic [DEPTH-1:0]                         row_bank_o,
     output pw_flow_tmpl_t                            tmpl_o      [PORTS],
 
     // Pulses for ONE cycle when a commit is ACCEPTED and the walk BEGINS -- NOT
@@ -116,20 +124,23 @@ module pw_flow_table_bram #(
     logic               row_done;      // desc_acc complete (commit it)
     logic [IDXW-1:0]    row_idx;
     logic               tw_en;         // write one template beat
-    logic [TAW-1:0]     tw_addr;
+    logic [TAW:0]       tw_addr;       // {bank, row, beat}
     pw_flow_tmpl_t      tw_data;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             commit_req <= 1'b0; walking <= 1'b0; rd_ptr <= '0;
             rd_vld_d <= 1'b0; row_done <= 1'b0; row_idx <= '0;
-            commit_pulse_o <= 1'b0; row_written <= '0;
+            commit_pulse_o <= 1'b0; row_written <= '0; row_bank_o <= '0;
             trk_row <= '0; trk_next <= 8'hFF;
             w_cnt <= '0; r_cnt <= '0; part <= '0; beat <= '0; tw_en <= 1'b0;
         end else begin
             commit_pulse_o <= 1'b0;
             row_done       <= 1'b0;
             tw_en          <= 1'b0;
+            // The row whose walk finished last cycle goes live now (scheduling
+            // entry + descriptor below); its template bank flips with it.
+            if (row_done) row_bank_o[row_idx] <= ~row_bank_o[row_idx];
 
             // Row-completeness tracker: follow one in-order pass over a row's
             // used words; the row becomes eligible when the pass reaches the end.
@@ -175,7 +186,7 @@ module pw_flow_table_bram #(
                 end else if (w_cnt < WCW'(TMPL_END)) begin
                     if (part == 3'd4) begin
                         tw_en   <= 1'b1;
-                        tw_addr <= {r_cnt, beat};
+                        tw_addr <= {~row_bank_o[r_cnt], r_cnt, beat};   // the idle bank
                         tw_data.sel <= stg_q[19:0];
                         tw_data.m   <= {beat_acc[3], beat_acc[2]};
                         tw_data.t   <= {beat_acc[1], beat_acc[0]};
@@ -223,12 +234,12 @@ module pw_flow_table_bram #(
     generate
         for (genvar p = 0; p < PORTS; p++) begin : g_bank
             (* ram_style = "block" *) logic [DESCW-1:0] dmem [DEPTH];
-            (* ram_style = "block" *) logic [TMPLW-1:0] tmem [1 << TAW];
+            (* ram_style = "block" *) logic [TMPLW-1:0] tmem [1 << (TAW + 1)];
             logic [DESCW-1:0] d_q;
             logic [TMPLW-1:0] t_q;
             initial begin
                 for (int i = 0; i < DEPTH; i++)      dmem[i] = '0;
-                for (int i = 0; i < (1 << TAW); i++) tmem[i] = '0;
+                for (int i = 0; i < (1 << (TAW + 1)); i++) tmem[i] = '0;
             end
             always_ff @(posedge clk) begin
                 if (row_done) dmem[row_idx] <= wdesc_bits;
@@ -236,7 +247,7 @@ module pw_flow_table_bram #(
             end
             always_ff @(posedge clk) begin
                 if (tw_en) tmem[tw_addr] <= tw_bits;
-                if (tmpl_en_i[p]) t_q <= tmem[tmpl_addr_i[p]];
+                if (tmpl_en_i[p]) t_q <= tmem[{tmpl_bank_i[p], tmpl_addr_i[p]}];
             end
             assign rd_desc_o[p] = pw_flow_desc_t'(d_q);
             assign tmpl_o[p]    = pw_flow_tmpl_t'(t_q);

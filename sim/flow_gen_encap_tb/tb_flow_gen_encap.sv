@@ -38,6 +38,7 @@ module tb_flow_gen_encap;
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
         .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
         .tmpl_addr_o(tmpl_addr), .tmpl_en_o(tmpl_en), .tmpl_i(tmpl),
+        .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),
         .m_tdata(td), .m_tkeep(tk), .m_tvalid(tv), .m_tready(1'b1), .m_tlast(tl),
         .m_tstampable()

@@ -16,6 +16,11 @@ package pw_flow_sim_pkg;
     import "DPI-C" function int pw_dpi_flow_row_build(
         input  bit [PW_FLOW_ROW_BYTES*8-1:0]   cfg,
         output bit [PW_FLOW_WROW_WORDS*32-1:0] row);
+    import "DPI-C" function int pw_dpi_flow_row_emit(
+        input  bit [PW_FLOW_WROW_WORDS*32-1:0] row,
+        input  longint unsigned seq, input longint unsigned ts, input int eff_len,
+        output byte unsigned buff [2048], input int cap);
+
 
     // Inverse of pw_decode_flow_row.
     function automatic logic [PW_FLOW_ROW_BYTES*8-1:0] pw_encode_flow_row(input pw_flow_row_t f);

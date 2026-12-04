@@ -27,3 +27,15 @@ int pw_dpi_flow_row_build(const uint32_t *cfg, uint32_t *row) {
     memcpy(row, r.w, sizeof r.w);
     return 0;
 }
+
+/* One frame of `row` (160 words) as the host's model of the generator emits it.
+ * Returns the frame length, or -1. `buf` receives up to `cap` bytes. */
+int pw_dpi_flow_row_emit(const uint32_t *row, uint64_t seq, uint64_t ts, int eff_len,
+                         uint8_t *buf, int cap);
+
+int pw_dpi_flow_row_emit(const uint32_t *row, uint64_t seq, uint64_t ts, int eff_len,
+                         uint8_t *buf, int cap) {
+    struct pwfpga_flow_row r;
+    memcpy(r.w, row, sizeof r.w);
+    return pwfpga_flow_row_emit(&r, seq, ts, (uint16_t)eff_len, buf, (size_t)cap, NULL);
+}

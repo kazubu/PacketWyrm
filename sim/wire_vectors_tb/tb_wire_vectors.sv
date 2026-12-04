@@ -77,6 +77,8 @@ module tb_wire_vectors;
     pw_flow_desc_t                 ft_rd_desc [VEC_FLOWS];
     logic [TAW-1:0]                ft_taddr   [VEC_FLOWS];
     logic                          ft_ten     [VEC_FLOWS];
+    logic                          ft_tbank   [VEC_FLOWS];
+    logic [NUM_FLOWS-1:0]          ft_row_bank;
     pw_flow_tmpl_t                 ft_tmpl    [VEC_FLOWS];
     pw_flow_table_bram #(
         .ADDR_W(ADDR_W), .DEPTH(NUM_FLOWS), .PORTS(VEC_FLOWS),
@@ -86,6 +88,7 @@ module tb_wire_vectors;
         .wr_en(fwen), .wr_addr(fwaddr), .wr_data(fwdata),
         .flow_sched_o(ft_sched), .rd_addr_i(ft_rd_addr), .rd_desc_o(ft_rd_desc),
         .tmpl_addr_i(ft_taddr), .tmpl_en_i(ft_ten), .tmpl_o(ft_tmpl),
+        .tmpl_bank_i(ft_tbank), .row_bank_o(ft_row_bank),
         .commit_pulse_o()
     );
 
@@ -101,6 +104,7 @@ module tb_wire_vectors;
                 .flow_sched_i(ft_sched),
                 .rd_addr_o(ft_rd_addr[g]), .rd_desc_i(ft_rd_desc[g]),
                 .tmpl_addr_o(ft_taddr[g]), .tmpl_en_o(ft_ten[g]), .tmpl_i(ft_tmpl[g]),
+                .row_bank_i(ft_row_bank), .tmpl_bank_o(ft_tbank[g]),
                 .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),
                 .m_tdata(g_td[g]), .m_tkeep(g_tk[g]), .m_tvalid(g_tv[g]),
                 .m_tready(1'b1), .m_tlast(g_tl[g]), .m_tstampable(g_tu[g])
