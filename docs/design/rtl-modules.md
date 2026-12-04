@@ -76,6 +76,22 @@ frame's residual bytes. A **flagged GRE** (any of C/K/S set, or version != 0 —
 optional fields the fixed 4-byte descent doesn't parse) is treated as **non-encap**
 and classified on the outer header only. A failed guard likewise falls back to
 non-encap.
+**Header capture is written by beat number.** A frame's beats are all full
+except possibly the last, so beat n carries frame bytes 8n..8n+7 and header
+byte b is written from lane b%8 during beat b/8 (a saturating beat counter; one
+data source and a write enable per byte). The previous form,
+`hdr[byte_off + k] <= s_tdata[k*8 +: 8]` with a free-running 16-bit byte offset,
+synthesized an 8:1 data mux plus offset compare per captured bit: an
+out-of-context synthesis of the parser (Vivado v2025.2, xcku3p, post-synthesis
+LUT cells, total 21,908) attributed **11,176 cells to the capture**, 583 to
+stage A, 6,591 to stage A2 (inner L3/L4 fields read at the variable inner
+offset) and 3,557 to stage B (test header at the payload offset); the three
+header copies (`hdrA` / `hdrA2` / `window_o`, 1,408 FF each) use no LUTs. The
+beat-number capture is identical for any stream whose non-final beats are full
+(`sim/parser_equiv_tb`, `make sim_pequiv`, compares it with the frozen
+`sim/ref/pw_parser_axis_ref.sv` every cycle); a stream with a partial beat
+mid-frame, which the MAC RX path never produces, would capture differently.
+**The rewritten capture has not been synthesized yet.**
 `pw_field_classifier` (latency-2, parallel priority winner) replaced the legacy
 `pw_classifier`; `pw_lat_histogram` replaced the FF histogram; `pw_frame_saf`
 is BRAM-backed (reset-less write + registered read-ahead drain) — freed

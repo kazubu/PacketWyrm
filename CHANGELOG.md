@@ -61,6 +61,13 @@ For where work is going next, see `NEXT-STEPS.md`.
   LUT 132,000 → 124,350 (76.42%), FF 119,590 → 112,292; generator 7,074 / 5,956
   LUT and 5,510 / 4,485 FF per port; the RAM infers as distributed RAM; timing
   met (WNS +0.059 ns). Cumulative from `1599772`: 153,149 → 124,350 LUT.
+- **Parser header capture written by beat number.** An out-of-context
+  synthesis showed about half of each parser (11,176 of 21,908 LUT cells) was
+  the capture write `hdr[byte_off + k]`; header byte b is now written from lane
+  b%8 during beat b/8. Parser outputs are unchanged for streams whose non-final
+  beats are full (always true from the MAC RX path); new `sim/parser_equiv_tb`
+  (`make -C sim sim_pequiv`) compares it with the previous parser
+  (`sim/ref/pw_parser_axis_ref.sv`) every cycle. **Not synthesized yet.**
 - **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
   compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
   simulation only) with the new one cycle by cycle over a directed feature
