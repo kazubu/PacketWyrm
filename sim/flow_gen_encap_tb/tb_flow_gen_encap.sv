@@ -28,7 +28,6 @@ module tb_flow_gen_encap;
     logic [$clog2(SLOTS)+PW_FLOW_BEAT_AW-1:0] tmpl_addr;
     logic                     tmpl_en;
     pw_flow_tmpl_t            tmpl;
-    logic [47:0]              gtxc [SLOTS];
     pw_flow_table_model #(.SLOTS(SLOTS)) tbl (
         .clk(clk), .f_rows_i(f_rows), .flow_sched_o(f_sched),
         .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
@@ -39,7 +38,7 @@ module tb_flow_gen_encap;
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
         .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
         .tmpl_addr_o(tmpl_addr), .tmpl_en_o(tmpl_en), .tmpl_i(tmpl),
-        .stats_clear_i(1'b0), .tx_count_o(gtxc), .tx_bytes_o(),
+        .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),
         .m_tdata(td), .m_tkeep(tk), .m_tvalid(tv), .m_tready(1'b1), .m_tlast(tl),
         .m_tstampable()
     );

@@ -769,8 +769,8 @@ module pw_data_plane_axis #(
                 if (pmaxl[p] > mx) mx = pmaxl[p];
                 if (pjmin[p][31:0] < jmn) jmn = pjmin[p][31:0];
                 if (pjmax[p][31:0] > jmx) jmx = pjmax[p][31:0];
-                txacc  += gen_tx_count[p][flow_rd_addr_d1];
-                txbacc += gen_tx_bytes[p][flow_rd_addr_d1];   // per-flow tx_bytes
+                txacc  += gen_tx_count[p];
+                txbacc += gen_tx_bytes[p];   // per-flow tx_bytes
             end
             flow_rd_addr_d1 <= flow_rd_addr_i;
             flow_rx <= rx; flow_lost <= lost; flow_dup <= dup; flow_ooo <= ooo;
@@ -983,8 +983,8 @@ module pw_data_plane_axis #(
     logic [$clog2(PW_NUM_FLOWS)+PW_FLOW_BEAT_AW-1:0] gen_tmpl_addr [PW_PORTS];
     logic                            gen_tmpl_en [PW_PORTS];
     pw_flow_tmpl_t                   gen_tmpl    [PW_PORTS];
-    logic [47:0]                     gen_tx_count [PW_PORTS][PW_NUM_FLOWS];
-    logic [63:0]                     gen_tx_bytes [PW_PORTS][PW_NUM_FLOWS];
+    logic [47:0]                     gen_tx_count [PW_PORTS];   // of slot flow_rd_addr_d1
+    logic [63:0]                     gen_tx_bytes [PW_PORTS];
 
     pw_flow_table_bram #(
         .ADDR_W           (FLOW_ADDR_W),
@@ -1037,6 +1037,7 @@ module pw_data_plane_axis #(
                 .tmpl_en_o   (gen_tmpl_en[gp]),
                 .tmpl_i      (gen_tmpl[gp]),
                 .stats_clear_i(stats_clear_i),
+                .stats_rd_addr_i(flow_rd_addr_d1),
                 .tx_count_o  (gen_tx_count[gp]),
                 .tx_bytes_o  (gen_tx_bytes[gp]),
                 .m_tdata     (gen_td[gp]),
@@ -1050,7 +1051,8 @@ module pw_data_plane_axis #(
     endgenerate
 
     // (Per-flow TX count is read in the registered checker-merge block above:
-    // flow_tx <= sum_p gen_tx_count[p][flow_rd_addr_d1], aligned with the
+    // flow_tx <= sum_p gen_tx_count[p] (each generator's counter RAM read at
+    // flow_rd_addr_d1), aligned with the
     // checker fields. Each slot is emitted by exactly one generator, so the
     // others' count for that slot stays 0 and the sum picks out the owner.
     // Slot index == flow row index == tx_local_flow_id.)
