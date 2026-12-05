@@ -463,13 +463,84 @@ module tb_dma_slowpath;
             end
         end
 
+        // ---- Test 11: a reset of ONE clock domain must not replay frames ----
+        // The async FIFOs replay their RAM contents when only one side is reset
+        // (which direction replays depends on the side and on the parity of the
+        // FIFO's commit handshake, hence the two traffic lengths). Reset
+        // patterns: XDMA side only (long / one cycle), dp side only, and both
+        // with either side released first. After each: nothing stale in either
+        // direction, and one fresh frame each way arrives intact.
+        for (int par = 0; par < 2; par++) begin
+            for (int pat = 0; pat < 5; pat++) begin
+                int cb, ib;
+                for (int f = 0; f < 7 + par; f++) begin
+                    s_punt_tuser = {64'h0, 4'd1, 32'(32'h100 + f)};
+                    drive_punt(256);
+                end
+                for (int f = 0; f < 3 + par; f++) begin
+                    logic [XD-1:0] d = '0;
+                    d[7:0] = 8'd2;
+                    for (int i = 0; i < 24; i++) d[(8+i)*8 +: 8] = 8'(f*16 + i);
+                    @(posedge axi_clk);
+                    s_h2c_tdata = d; s_h2c_tkeep = {32{1'b1}}; s_h2c_tvalid = 1; s_h2c_tlast = 1;
+                    do @(posedge axi_clk); while (!s_h2c_tready);
+                    s_h2c_tvalid = 0; s_h2c_tlast = 0;
+                end
+                repeat (800) @(posedge dp_clk);
+                cb = c2h_frames; ib = inj_frames;
+                case (pat)
+                    0: begin @(negedge axi_clk); axi_rst = 1; repeat (8) @(negedge axi_clk); axi_rst = 0; end
+                    1: begin @(negedge axi_clk); axi_rst = 1; @(negedge axi_clk); axi_rst = 0; end
+                    2: begin @(negedge dp_clk); dp_rst = 1; dp_fifo_rst = 1;
+                             repeat (8) @(negedge dp_clk); dp_rst = 0; dp_fifo_rst = 0; end
+                    3: begin axi_rst = 1; dp_rst = 1; dp_fifo_rst = 1;
+                             repeat (8) @(negedge axi_clk); axi_rst = 0;
+                             repeat (6) @(negedge dp_clk); dp_rst = 0; dp_fifo_rst = 0; end
+                    default: begin axi_rst = 1; dp_rst = 1; dp_fifo_rst = 1;
+                             repeat (8) @(negedge dp_clk); dp_rst = 0; dp_fifo_rst = 0;
+                             repeat (6) @(negedge axi_clk); axi_rst = 0; end
+                endcase
+                repeat (800) @(posedge dp_clk);
+                if (c2h_frames != cb || inj_frames != ib) begin
+                    $display("[FAIL] one-sided reset (pattern %0d, parity %0d): %0d stale punt, %0d stale inject frame(s)",
+                             pat, par, c2h_frames - cb, inj_frames - ib);
+                    errors++;
+                end
+                cb = c2h_frames; ib = inj_frames; c2h_bytes = {}; inj_bytes = {};
+                s_punt_tuser = {64'h0, 4'd1, 32'h0000_0999};
+                drive_punt(60);
+                begin
+                    logic [XD-1:0] d = '0;
+                    d[7:0] = 8'd3;
+                    for (int i = 0; i < 24; i++) d[(8+i)*8 +: 8] = 8'(8'hA0 + i);
+                    @(posedge axi_clk);
+                    s_h2c_tdata = d; s_h2c_tkeep = {32{1'b1}}; s_h2c_tvalid = 1; s_h2c_tlast = 1;
+                    do @(posedge axi_clk); while (!s_h2c_tready);
+                    s_h2c_tvalid = 0; s_h2c_tlast = 0;
+                end
+                repeat (800) @(posedge dp_clk);
+                if (c2h_frames != cb + 1 || c2h_bytes.size() != 68 ||
+                    inj_frames != ib + 1 || inj_bytes.size() != 24) begin
+                    $display("[FAIL] after reset pattern %0d (parity %0d): punt %0d frame(s) / %0d bytes (want 1 / 68), inject %0d / %0d (want 1 / 24)",
+                             pat, par, c2h_frames - cb, c2h_bytes.size(), inj_frames - ib, inj_bytes.size());
+                    errors++;
+                end else begin
+                    logic ok = 1;
+                    for (int i = 0; i < 60; i++) if (c2h_bytes[8 + i] != 8'(i)) ok = 0;
+                    for (int i = 0; i < 24; i++) if (inj_bytes[i] != 8'(8'hA0 + i)) ok = 0;
+                    if (!ok) begin $display("[FAIL] after reset pattern %0d (parity %0d): frame contents", pat, par); errors++; end
+                end
+            end
+        end
+        check("one-sided resets: nothing replayed, fresh frames intact", errors == 0);
+
         if (errors == 0) $display("ALL DMA SLOWPATH SCENARIOS PASS");
         else             $display("FAILED with %0d error(s)", errors);
         $finish;
     end
 
     initial begin
-        #2000000;
+        #30000000;
         $display("TIMEOUT"); $finish;
     end
 endmodule
