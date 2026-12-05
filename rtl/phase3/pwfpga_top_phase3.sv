@@ -391,15 +391,14 @@ module pwfpga_top_phase3 #(
         .m_c2h_tready  (m_c2h_tready),
         .m_c2h_tlast   (m_c2h_tlast),
         .dp_clk        (clk),
-        // Include the CSR data-plane soft reset: the arbiters/SAFs this
-        // bridge feeds reset on dp_soft_rst too, so the bridge must flush
-        // with them (a stale in-flight inject frame would otherwise desync
-        // against a freshly reset data plane). Safe with a dp-side-only
-        // pulse: the taxi async FIFO synchronizes each side's reset into the
-        // other domain internally (taxi_sync_reset, N=4) and drops any
-        // partial frame, so both FIFO halves flush coherently and the XDMA
-        // side never sees corrupted pointers.
+        // dp_rst includes the CSR data-plane soft reset: the arbiters/SAFs
+        // this bridge feeds reset on dp_soft_rst too, so its inject side must
+        // flush with them (a stale in-flight inject frame would otherwise
+        // desync against a freshly reset data plane). The punt side's async
+        // FIFO must NOT see that one-sided reset (it replays delivered frames,
+        // see pw_dma_slowpath); it is reset by dp_fifo_rst = power-on only.
         .dp_rst        (~rst_n | dp_soft_rst_w),
+        .dp_fifo_rst   (~rst_n),
         // inject out -> data-plane inject AXIS (egress selected per-frame)
         .m_inj_tdata   (inj_td_w),
         .m_inj_tkeep   (inj_tk_w),
