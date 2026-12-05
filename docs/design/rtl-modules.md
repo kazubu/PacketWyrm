@@ -124,9 +124,9 @@ reading bytes at a variable offset out of the held header.
 **Stages A2 and B index the header by word offset.** The inner L3 start is
 always 14 + 4·k (L2 header 14 / 18 / 22 bytes, outer IP header 4·IHL or 40,
 tunnel header 0 / 4 / 16), and so are the inner L4 start and the payload start
-(+ 4·IHL or 40, + 8 or 20). Stage A registers k (`eff_kA`, 5 bits) next to
-`eff_offA`, stage A2 derives the L4 and payload indices from it, and every
-"inner start + c" read goes through `hsel(h, k, c)` = `h[14 + 4k + c]`. A read
+(+ 4·IHL or 40, + 8 or 20). Each stage that reads the header takes k from the
+registered byte offset at its start (`kof`: offset[7:2] − 3, one LUT level),
+and every "start + c" read goes through `hsel(h, k, c)` = `h[14 + 4k + c]`. A read
 then selects among the few dozen reachable positions instead of all HDR_BYTES
 positions a 16-bit byte offset could name. The byte offsets themselves are
 still computed and used for the length guards and for `base_o`, unchanged.
@@ -152,8 +152,12 @@ saving, timing broken), this one saves about 4,100 LUT per parser and does not
 hurt timing. Before it, the five worst paths were all stage A2 of parser 1
 (`eff_offA` → `pay_offA2`, +0.070 ns); stages A2 and B now have at least
 +0.57 ns. The limit moved to stage A, which was not rewritten: `frame_len_q` →
-`inner_v4A` / `eff_kA` (15-17 logic levels, +0.076 ns) -- `eff_kA` sits at the
-end of the same guard logic as `eff_offA`. Not on hardware yet.
+`inner_v4A` / `eff_kA` (15-17 logic levels, +0.076 ns) -- in that build k was
+computed in stage A and registered as `eff_kA`, at the end of the same guard
+logic as `eff_offA`, and stage A's own margin fell from +0.39 / +0.55 to
++0.22 / +0.17 ns. k has since moved to the start of the consuming stages
+(above), which returns stage A to exactly its previous logic; **that variant has
+not been synthesized yet**. Not on hardware yet.
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
 any two rules depends only on the programmed priorities, so it is kept in a
