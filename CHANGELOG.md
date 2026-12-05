@@ -167,9 +167,24 @@ For where work is going next, see `NEXT-STEPS.md`.
   hardware). `pw_dma_slowpath` now synchronizes each domain's reset into the
   other and resets both sides of both FIFOs whenever either asserts.
   `sim_dma` covers XDMA-only, dp-only and staggered resets in both parities.
-  Which reset the card actually sees when vfio opens it has not been
-  established, so that this removes the hardware symptoms is **not confirmed;
-  not synthesized yet**.
+  It turned out not to be the cause of the hardware symptoms (next entry);
+  it closes the hazard simulation showed in the bridge itself.
+- **Fixed: old frames were retransmitted on the wire every time the card was
+  opened.** Hardware investigation: opening the card makes vfio do a PCIe bus
+  reset, which resets the whole data plane (`dp_rst`) while the MAC clocks keep
+  running. `pw_mac_axis_cdc` reset only the write side of each port's TX async
+  FIFO on `dp_rst`; the read side kept a stale commit pointer, looked non-empty,
+  and the frames still in its RAM went out on the wire again at line rate (up to
+  one FIFO, 16 KB, per open) -- then looped back, matched the still-programmed
+  punt rule and reached the host, which is what looked like "stale punt frames".
+  `pw_mac_axis_cdc` predates this work and is unchanged by it until now.
+  `dp_rst` now drives the same stretched two-sided flush as the soft reset. The
+  mirror image on the RX FIFO (an `rx_rst` alone -- the PHY RX resetting --
+  re-delivers frames received earlier to the data plane; reproduced in
+  simulation, not observed on hardware) is fixed as well: `rx_rst` also resets
+  the read side, 8 cycles later so the FIFO first terminates a frame it is
+  delivering. `sim_cdc` gained scenarios for both (reproduced before the fix).
+  **Not synthesized, not on hardware yet.**
 - **Hardware test tools start from a quiet card.** `pw_phase3_modgen`,
   `pw_phase3_ipv6gen`, `pw_phase3_punt` and `pw_phase3_inject` now commit
   all-disabled flow rows and discard punt frames until none has arrived for
