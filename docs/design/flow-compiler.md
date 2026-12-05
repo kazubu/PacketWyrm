@@ -69,7 +69,29 @@ by `PWFPGA_NUM_CMP` (12) / `PWFPGA_NUM_UDF` (2) / `PWFPGA_NUM_RULE` (32) /
 
 ### 3. Build TX flow row
 
-For the TX card, fill in `pwfpga_flow_config`:
+For the TX card, fill in `pwfpga_flow_config` -- the *structured* description of
+the flow (below). It is not what goes on the wire: the card backend passes it
+through `pwfpga_flow_row_build()` (`flow_template.c`), which lays out the
+complete header image, the per-frame patch list and the checksum bases as a
+`struct pwfpga_flow_row` (see `csr-map.md`, "Flow table window"). The generator
+then only replays that image. Consequences:
+
+- The header fields are filled by one function, `pw_flow_fill_frame_spec()`,
+  used by both the compiler and `pw_flow_build_preview()`; the preview runs the
+  same row builder and a C model of the FPGA patch engine
+  (`pwfpga_flow_row_emit()`), so `flow preview` shows the frame the hardware
+  emits by construction. Its one deliberate difference: it fills in the
+  UDP-over-IPv4 checksum, which the generator sends as 0.
+- The compiler runs the row builder on every TX row and fails the compile
+  (rather than the later programming step) for a combination the generator
+  cannot express.
+- The unit tests pin the builder against an independent C port of the previous
+  protocol-aware generator (`sw/tests/unit/legacy_gen_ref.h`) over thousands of
+  random flows; `sim/flow_gen_equiv_tb` does the same against the previous RTL.
+- Programming requires the card to advertise `CAP_FLOW_TEMPLATE`;
+  `pw_program_card()` refuses otherwise, naming the bitstream mismatch.
+
+The structured fields:
 
 - `enable = 0` initially; the orchestrator sets `enable = 1` at
   `flow start` time.

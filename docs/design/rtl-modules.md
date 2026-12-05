@@ -43,8 +43,8 @@ pwfpga_top_phase3_board           per-board top (fpga/as02mc04/src/)
     |    pw_inject_tx_window       the inject window stays instantiated in csr_full
     |                             but is decommissioned: outputs open, ready held 0)
     +-- pw_data_plane_axis       64-bit AXIS streaming data plane
-        +-- pw_flow_table_bram   BRAM flow table (commit-walk decode; per-port
-        |                        read port + compact scheduling FF array)
+        +-- pw_flow_table_bram   BRAM flow table (commit walk; per-port descriptor
+        |                        + template read ports, scheduling FF array)
         +-- per ingress port: pw_parser_axis -> pw_field_classifier (field+UDF
         |                      comparators + rules; punt/forward/few-rule) +
         |                      pw_hash_classifier (header-keyed high-count TEST_RX)
@@ -58,7 +58,8 @@ pwfpga_top_phase3_board           per-board top (fpga/as02mc04/src/)
         +-- link health: per-port 2-FF sync + edge count of MAC link_up /
         |                block_lock; FCS errors from RX tuser-on-tlast
         +-- pw_lat_histogram     shared BRAM latency histogram
-        +-- per egress port:  pw_flow_gen_multi (N-slot token-bucket gen)
+        +-- per egress port:  pw_flow_gen_multi (N-slot token-bucket gen;
+        |                      template + patch frame emit)
         +-- egress / punt arbiters
 ```
 
@@ -75,66 +76,159 @@ frame's residual bytes. A **flagged GRE** (any of C/K/S set, or version != 0 —
 optional fields the fixed 4-byte descent doesn't parse) is treated as **non-encap**
 and classified on the outer header only. A failed guard likewise falls back to
 non-encap.
+**Header capture is written by beat number.** A frame's beats are all full
+except possibly the last, so beat n carries frame bytes 8n..8n+7 and header
+byte b is written from lane b%8 during beat b/8 (a saturating beat counter; one
+data source and a write enable per byte). The previous form,
+`hdr[byte_off + k] <= s_tdata[k*8 +: 8]` with a free-running 16-bit byte offset,
+synthesized an 8:1 data mux plus offset compare per captured bit: an
+out-of-context synthesis of the parser (Vivado v2025.2, xcku3p, post-synthesis
+LUT cells, total 21,908) attributed **11,176 cells to the capture**, 583 to
+stage A, 6,591 to stage A2 (inner L3/L4 fields read at the variable inner
+offset) and 3,557 to stage B (test header at the payload offset); the three
+header copies (`hdrA` / `hdrA2` / `window_o`, 1,408 FF each) use no LUTs. The
+beat-number capture is identical for any stream whose non-final beats are full
+(`sim/parser_equiv_tb`, `make sim_pequiv`, compares it with the frozen
+`sim/ref/pw_parser_axis_ref.sv` every cycle); a stream with a partial beat
+mid-frame, which the MAC RX path never produces, would capture differently.
+
+Measured after the rewrite (`0d5c4d7`, same tool and flows, one run each):
+
+| | before | after |
+|---|---:|---:|
+| parser alone, out of context: LUT cells | 21,908 | 12,347 |
+| -- capture | 11,176 | 215 |
+| -- stage A / A2 / B | 583 / 6,591 / 3,557 | 594 / 7,833 / 3,704 |
+| parser alone: CLB LUTs / FF | 18,916 / 7,261 | 11,563 / 7,207 |
+| full build: parser port 0 / port 1 LUT | 21,180 / 21,318 | 15,672 / 15,680 |
+| full build: data plane LUT | 84,490 | 73,322 |
+| full build: total LUT | 124,350 (76.42%) | 110,935 (68.18%) |
+| full build: total FF | 112,292 | 112,295 |
+| full build: WNS / WHS | +0.059 / +0.010 ns | +0.021 / +0.011 ns |
+
+Stage A2 grew by about 1,240 cells although its RTL did not change (the mapper
+chose a different mux structure; cause not investigated). In the full build each
+parser is reported larger than the stand-alone result, presumably logic
+attributed across the hierarchy boundary with the classifier (not confirmed).
+Timing is met; the eight worst paths are all in `pw_field_classifier`
+(`g_udf[0].cmatch_q` → `result_o[local_flow_id]`), not the parser. Utilization
+fell to 68% without the margin improving, so the limit is that path's logic
+depth rather than congestion; with one place-and-route run per build the WNS
+change itself is not significant. Cumulative from `1599772`: total LUT 153,149 →
+110,935 (94.12% → 68.18%). What remains of a parser is stages A2 and B, both
+reading bytes at a variable offset out of the held header.
+**Rule priority order is precomputed.** The classifier's winner is the hitting
+rule with the lowest `priority_` (ties to the lowest index). The order between
+any two rules depends only on the programmed priorities, so it is kept in a
+register matrix (`r_beats[i][j]` = rule j outranks rule i) that is updated when
+a rule is written -- the new priority against the stored ones, 2 × NRULE 8-bit
+compares on the programming path -- instead of comparing all NRULE × (NRULE−1)
+pairs combinationally next to the per-frame logic. The winner then is
+`rhit[i] && !|(rhit & r_beats[i])`. Results are identical
+(`sim/fclass_equiv_tb`, `make sim_fcequiv`, against the frozen
+`sim/ref/pw_field_classifier_ref.sv`, with rule writes interleaved with
+traffic).
+
+Measured (`df24ffc`, same tool and flows, one run each):
+
+| | before | after |
+|---|---:|---:|
+| classifier alone, out of context: LUT cells | 19,298 | 9,951 |
+| -- `result_o` cone | 13,301 | 2,155 |
+| -- `r_beats` maintenance | -- | 1,919 |
+| -- field comparators (12) / UDF comparators (2) | 2,364 / 3,586 | 2,292 / 3,538 |
+| classifier alone: FF / CARRY8 | 4,087 / 1,000 | 5,079 / 72 |
+| full build: both classifiers LUT / FF | 16,985 / 4,630 | 6,599 / 6,202 |
+| full build: data plane LUT | 73,322 | 63,287 |
+| full build: total LUT | 110,935 (68.18%) | 103,345 (63.51%) |
+| full build: total FF | 112,295 | 113,878 |
+| full build: WNS / WHS | +0.021 / +0.011 ns | +0.256 / +0.011 ns |
+
+Before the change, 10,255 of the cells feeding `result_o` started at `r_prio`
+alone (the pairwise compares). The former worst path (`cmatch_q` → `result_o`)
+went from 14 logic levels at +0.021 ns to 9 levels at +0.485 ns, and the
+classifier left the top of the timing report; the worst path is now the flow
+table's staging RAM read (+0.256 ns, 2 logic levels, RAM clock-to-out and
+routing). The WNS gain is well outside the spread of the earlier builds
+(+0.021..+0.059 ns). The two classifiers receive identical programming, and
+synthesis shares their configuration registers, so per-instance figures are
+skewed; read the pair together. A UDF comparator costs about 1,770 cells against
+about 190 for a field comparator (the 32-bit × 176:1 window mux). Cumulative
+from `1599772`: total LUT 153,149 → 103,345 (94.12% → 63.51%), FF 125,845 →
+113,878.
+
 `pw_field_classifier` (latency-2, parallel priority winner) replaced the legacy
 `pw_classifier`; `pw_lat_histogram` replaced the FF histogram; `pw_frame_saf`
 is BRAM-backed (reset-less write + registered read-ahead drain) — freed
 ~24% FF / ~14% LUT vs the former register array. `pw_flow_gen_multi`
-applies per-field modifiers (static/increment/random + bitmask on
-src/dst IPv4 (or IPv6 low 32 bits) + UDP ports + src/dst MAC (48-bit) +
-VLAN ID, driven by the slot sequence so the DUT sees
-many flows while the fixed test header keeps measurement intact), emits
-a correct IPv4 header checksum, and can emit IPv4/IPv6 **UDP or TCP** frames for
-the flow row (the flow-table row stride is 256 B to carry the 16-byte addresses;
-the row's `l4_proto` byte selects 17=UDP / 6=TCP and `tcp_flags` is the fixed TCP
-flags byte, default 0x02 SYN). TCP is a STATELESS segment generator — a fixed-form
-20-byte TCP header (data-offset 5, flags, window 0xFFFF, seq = test seq, ack 0),
-the 32-byte test header riding in the TCP payload — NOT a connection engine. It
-emits a *partial* L4 checksum (the mandatory pseudo-header + L4 header + payload
-sum, **minus** the tx_timestamp) for both UDP and TCP and both families;
-`pw_ts_insert` folds the departure stamp in (see below).
-IPv4 and IPv6 are at feature parity: both emit the configured DSCP (IPv4
-TOS / IPv6 traffic class) and TTL / hop limit, and both apply the src/dst
-address field modifiers — for IPv4 the 32-bit address, for IPv6 the low 32
-bits of the address (the modified address is folded into the IPv6 UDP
-checksum). The address-modifier wire fields are shared (a flow is one
-family).
-The modifier-applied header fields and both checksums are **precomputed
-one stage ahead**, registered alongside the round-robin `pick` (identical
-1-cycle staleness, so they align with the built row) — the frame-build
-cycle then only lays out bytes, keeping mod32/scramble + the checksum
-adders off the build path. (Excluding tx_timestamp from the IPv6 checksum
-is what makes it pick-stable and thus precomputable.)
-**Encapsulation:** a flow row can carry a tunnel (`encap_type` 1/2/3 =
-IPIP/GRE/EtherIP) with its own outer L3 (`outer_v6` + outer addrs/ttl/dscp,
-independent of the inner family). `build()` prepends the outer Ethernet/IP +
-tunnel header (GRE 4 B / EtherIP 2 B + a 14-byte inner Ethernet whose MAC
-comes from the row's dedicated inner-MAC field) ahead of the
-inner IP/UDP/test frame; the outer IPv4 header checksum is precomputed in
-parallel with the inner one (`ip_csum16_o`, tunnel proto in the protocol
-byte). `HDR_MAX_BYTES` is 176 to hold the deepest layout (VLAN + v6-outer +
-EtherIP + v6-inner + **TCP 20** + 32 test = 166 B; TCP's 20-byte L4 is the worst
-case, UDP's deepest is 154 B). The inner L4 checksum is unchanged (over
-the inner addresses), so egress timestamping still works at the deep offset.
+is a **template + patch** generator: it knows no protocol. The host
+(`sw/libpacketwyrm/src/flow_template.c`, shared with `flow preview`) compiles
+each flow into a finished header image -- 24 beats of 64-bit template data, a
+bit mask and four 5-bit patch-source selectors per beat -- plus a 32-word
+descriptor (see `csr-map.md`, "Flow table window"). The generator streams the
+image out of block RAM and emits `tdata = T ^ (M & D)`, where each 16-bit lane of
+`D` is one of 22 per-frame values. There is no header byte buffer and no
+variable-offset mux: a patch's position is the template RAM address, and the
+only per-beat logic is a 22:1 source mux per lane feeding an AND/XOR.
+
+Everything the previous protocol-aware generator did is expressed in those
+terms and is bit-identical (`sim/flow_gen_equiv_tb`, below):
+
+- **Field modifiers** (static / increment / random-xorshift32 + mask on src/dst
+  MAC, VLAN ID, src/dst IPv4 or the full 128-bit IPv6 address, L4 ports) are
+  patches whose source is the sequence number or its scramble and whose mask is
+  the modifier mask. The per-field / per-lane salts XORed into random values
+  are folded into the template by the host (`base ^ ((x ^ k) & m)` =
+  `(base ^ (k & m)) ^ (x & m)`), so one scramble source serves every lane; the
+  three salted IPv6 *increment* lanes and the two decorrelated variants (upper
+  MAC bits, L4 dst port) are separate sources.
+- **Length-dependent fields** (IPv4 total length, IPv6 payload length, UDP
+  length, outer and inner) are `len_base[n] + payload_len` with a host-computed
+  base; **IPv4 header checksums** (outer and inner) are
+  `~fold(csum_base[n] + payload_len [+ the modified address])`.
+- **L4 checksum**: UDP over IPv4 is a static 0; TCP and UDP over IPv6 get the
+  same *partial* checksum as before (everything except the tx_timestamp, which
+  `pw_ts_insert` folds in at egress -- that contract is unchanged). The host
+  supplies the static sum; the FPGA adds only what varies per frame: the
+  payload-length term, the sequence number (test header / TCP seq), and the
+  modified address lanes and ports, recomputed from 8 lane masks/salts.
+- **Sequence number and launch timestamp** are patch sources; the egress
+  re-stamp is still `pw_ts_insert`'s.
+- **Encapsulation** (IPIP / GRE / EtherIP, v4 or v6 outer and inner) and the
+  **frame templates** are purely host-side layout: the FPGA sees a longer or
+  shorter image. The deepest header (VLAN + v6 outer + EtherIP + v6 inner + TCP
+  + 32-byte test header = 166 B) fits the 192-byte image.
+
+Pipeline: a round-robin `pick` reads the slot's descriptor from block RAM (1
+cycle); stage B computes the checksum lanes and length terms from the descriptor
+and the sampled `seq` / swept length and registers them; at launch they are
+latched for the frame (the next pick's values are already flowing behind them).
+The first template beat is read while the slot is being picked
+(`tmpl_addr = {pick, 0}`), later beats as the frame advances; the template RAM's
+output register is enabled by `!active || m_tready`, so a stalled beat holds.
+Beats past the image are zero pad. The **scheduling half** (round-robin, Q16.16
+token bucket, primed pick pipeline, seq/length-sweep commit at launch) is
+unchanged from the previous generator.
+
+The **per-slot TX counters** (frames, L2 bytes) are a distributed RAM read one
+slot at a time (`stats_rd_addr_i` → `tx_count_o` / `tx_bytes_o`, combinational;
+the data plane drives the address with the stats walk's `flow_rd_addr_d1` and
+registers the sum over the generators, the same timing the former per-slot
+register array had). Only the frame that just ended writes it. A RAM cannot be
+cleared in one cycle, so a per-slot flag set by reset and `stats_clear_i` makes
+a slot read as 0 until its next increment rewrites the word from 0 -- from
+outside, identical to clearing every counter in the cycle of the clear (clear
+still wins over a coincident increment).
+
 **Variable frame length:** each slot emits a total L2 frame length that sweeps
 `frame_len_min → frame_len_max` by `frame_len_step` (wrapping); `min == max`
-gives a fixed size (RFC 2544), and a `min < max` range gives IMIX/staircase
-sizing. The min/max/step live in the scheduling descriptor (FFs) so the per-slot
-sweep position (`cur_len[]`) needs no BRAM read; the effective length is sampled
-at `pick` and flows through the precompute pipeline alongside `seq`. The L4
-payload = `frame_len − header_overhead` (floored at the 32-byte test header, so
-a sub-minimum config clamps to the smallest legal frame, per L4 proto — TCP's
-20-byte header raises the minimum vs UDP); the IPv4/IPv6 and L4 (UDP/TCP)
-*length fields* and the length-dependent checksum terms track it, while the pad
-beyond the 32-byte test region is zero (adds nothing to the L4 checksum). The
-header buffer `fb` only holds the built header + test region (`built_len`); the
-emit FSM streams zero pad from `built_len` out to `frame_len`, so `fb` never has
-to grow to the 1518 B frame size. The token cost meters by the smallest legal
-frame (exact for a fixed size; a sweep meters by `min`). Before this, the
-generator ignored `frame_len_*` and always emitted a fixed 74 B frame.
+gives a fixed size. The host clamps `min`/`max` up to the template's smallest
+legal frame and writes `ovh` (header bytes ahead of the L4 payload); the
+generator derives `payload_len = len − ovh` and the frame length from it.
 
-**Frame templates** (`frame_template` in the flow row, decoded into both the
-scheduling descriptor and the wide row): the generator emits one of four layer
-sets. `TEST` (0, default) is the full Eth/IP/L4 + 32-byte test header above.
+**Frame templates** (`frame_template` in the flow row; the host lays the image
+out accordingly and the scheduling descriptor carries the 2-bit code only for
+`m_tstampable`): a flow emits one of four layer sets. `TEST` (0, default) is the full Eth/IP/L4 + 32-byte test header above.
 The three *raw* templates carry no test header, so the payload floor drops from
 32 to 0 and a **true 64-byte minimum frame** becomes possible: `L4RAW` (1) keeps
 the full Eth/IP/L4 headers with a raw (zero) payload; `L3RAW` (2) is
@@ -151,7 +245,7 @@ overwrite, no L4-csum fixup). The RX checker keys on the test-header magic
 `lost_event` (the LED never trips on them); loss is the tx-vs-rx count.
 
 **Pipeline priming (small-frame line rate).** The pick→precompute path is
-~5 stages; with a 1-frame token bucket (`burst_size:1`), each frame's token
+a few stages; with a 1-frame token bucket (`burst_size:1`), each frame's token
 deduction empties the bucket, drops the slot's eligibility, and drains that
 pipeline — a ~5-cycle/frame bubble that caps a single small-frame flow below line
 rate. To avoid it the generator keeps the **emitting slot** speculatively
@@ -163,10 +257,9 @@ tokens-ready flag (`tok_ready_q[pick_qq]`) — a slot whose pipeline is primed b
 whose bucket has not refilled simply waits. Fairness holds: the emitting slot is
 the round-robin *last* choice (`rr_ptr = sel+1`), so any other eligible slot is
 picked first. The token-ready flag is registered (not a fresh accrue+compare) so
-the arithmetic stays off the dp_clk-critical `fb`/`active` write path — a single
+the arithmetic stays off the dp_clk-critical launch path — a single
 64 B flow reaches line rate at `burst_size:1` (HW: 14.2 Mpps @ frame_len 64,
-14.88 Mpps @ frame_len 60). See `dp-clk-timing-lessons` (never gate the wide
-`fb` write on fresh arithmetic).
+14.88 Mpps @ frame_len 60).
 The per-slot **sequence number and frame-length sweep position commit AT LAUNCH**,
 not at the frame's last beat: with a primed back-to-back launch landing only 2–3
 cycles after the previous frame's last beat (and the precompute pipeline sampling
@@ -175,49 +268,168 @@ let two closely-spaced launches read the same pre-increment `seq` — a duplicat
 at an idle→line-rate transition. Committing at launch keeps the pipeline reading
 post-commit state.
 `pw_flow_table_bram` holds the flow table in **block RAM** (in the data
-plane, next to the generators). The old approach — a 32-wide registered
-`pw_flow_row_t` array (`flow_rows_o`) fanning out to both generators, each
-muxing the picked row 32:1 — was the routing wall once encap widened the row
-(~92% LUT, unroutable). Instead: on commit a single decoder **walks** the
-committed rows into a per-generator BRAM copy plus a compact per-slot scheduling
-FF array (`flow_sched`: valid/egress/tokens/cap/cost). Each generator schedules
-from `flow_sched` (all slots, every cycle) and reads only its **picked** row from
-BRAM (`rd_addr`→`rd_row`, 1-cycle, same latency the old register mux had). The
-decode happens once (not ×32 in parallel), the wide register array + fan-out
-are gone, and the 32:1 mux became a BRAM read — LUT 92%→87%, FF 78%→66%, +34
-RAMB36. (BRAM inference needs a flat bit-vector mem read into an internal reg;
-a struct-array mem or reading into the output port maps to FFs.)
+plane, next to the generators). The host writes one 32-bit word per CSR write
+into a word-wide staging RAM (`DEPTH × 160` words); on commit a **word-serial
+walk** reads it one word per cycle and routes each word by its position in the
+row: descriptor words (0..31) accumulate into a register and are written, at
+the end of the row, to the per-slot scheduling FF array (`flow_sched`:
+valid / egress / template / tokens / cap / cost / length sweep / ovh) and to a
+per-generator descriptor RAM; template beats (5 words each) go straight into a
+per-generator template RAM (`DEPTH × 24` entries of 148 bits). Each generator
+schedules from `flow_sched` (all slots, every cycle), reads its **picked**
+slot's descriptor (`rd_addr`→`rd_desc`, 1 cycle) and streams the template
+(`tmpl_addr`/`tmpl_en`→`tmpl`). The walk takes `DEPTH*160` cycles — ≈ 33 µs for
+32 rows at 156.25 MHz.
 
-The **CSR staging** is also block RAM now (it used to be a `pw_csr_window`
-shadow+live register double-buffer — ~94 K FFs read by the commit walk through a
-32:1 × 2048-bit `live_rows[waddr]` mux, ~17 K LUT, the dominant cost of this
-module after the read path went to BRAM). The host writes one 32-bit word per CSR
-write into a word-wide staging BRAM; on commit a **word-serial walk** reads it one
-word per cycle, reassembles each row, and feeds the same single decoder. So the
-walk now takes `DEPTH*ROW_DW` (64 words/row) cycles instead of `DEPTH` — ~13 µs
-for 32×256 B at 156.25 MHz. The CSR address map / commit register / wire model are
-unchanged, but **one timing contract changed**: the staging BRAM is BOTH the host
-write target and the commit-walk read source (the old `pw_csr_window` promoted
-shadow→live atomically into a *separate* live copy), so a `flow_write` landing
-DURING the walk would tear the in-flight commit — unwalked rows pick up the new
-data. **The host must not write flow rows until the walk completes.** Benign for
-normal use (configs commit once before a run, long gap before any reconfig), and
-the library enforces it: `bar_flow_commit()` posts the commit write then blocks
-~200 µs (>> the worst-case walk) so "`flow_commit()` returns ⇒ safe to write the
-next config" still holds. Unwritten staging words read back as zero so they walk
-in inert (`valid=0`) — by two mechanisms: at power-on/config-load the staging
-block RAM is zero-initialised (explicit `initial`), and after a *logic* reset
-(which does not re-zero block RAM) a per-word `word_written` guard (reset to 0,
-set on each CSR word write) makes the commit walk substitute 0 for any word not
-(re)written since reset. So a fully-unwritten or partially-written row decodes
-exactly as the old `pw_csr_window` zero-shadow would have (per-word, not just
-per-row).
+**Replacing a live row is atomic per frame.** A walk takes 160 cycles per row
+while frames keep launching, so a row cannot simply be overwritten in place.
+Each row has two template images ("banks"): the walk writes the new template
+into the bank the row is *not* using and, at the end of the row, flips
+`row_bank_o[row]` in the same cycle it switches the scheduling entry and the
+descriptor. The generator's pick pipeline reads the descriptor, the scheduling
+entry and the bank at the same clock edge and carries the bank to the launch,
+so everything staged for a frame belongs to one generation of the row, and the
+frame reads all its template beats from that bank. So every
+frame is wholly the old row or wholly the new one (`sim/flow_recommit_tb`,
+`make sim_recommit`: a flow re-committed between two different configurations
+at full rate under backpressure, each frame compared with the host model of
+both). The template RAM is twice as deep for this (2 × DEPTH × 24 entries per
+generator). An in-flight frame keeps the old bank valid only until the *next*
+commit of that row starts writing it -- the host's 200 µs wait after a commit
+is far longer than any frame.
+Measured (`e44176b`): flow table 3,637 LUT / 5,448 FF, 42 RAMB36 + 3 RAMB18
+(+8 RAMB36 for the second bank); total LUT 96,512 (59.31%), block RAM 200 tiles;
+WNS +0.169 ns with the worst path still staging RAM → `desc_acc`; the bank paths
+have more than +3.8 ns. Hardware: re-committing four transmitting flows between
+two configurations corrupts frames on the previous image and none over 20,000
+commits on this one.
+
+The staging RAM is BOTH the host write target and the commit-walk read source,
+so a `flow_write` landing DURING the walk would tear the in-flight commit.
+**The host must not write flow rows until the walk completes**; the library
+enforces it (`bar_flow_commit()` posts the commit write then blocks ~200 µs, >>
+the worst-case walk). A row is live only when its valid bit is set, its magic
+word matches and **all of its used words were written in ascending order since
+reset** (a tracker follows the host's row-at-a-time write pattern); a
+never-written row, block-RAM contents surviving a logic reset, a partially
+rewritten row or a row in the pre-template format all commit inert.
+
+**Equivalence with the previous generator.** The protocol-aware generator this
+replaced is kept, frozen, as a simulation-only reference
+(`sim/ref/pw_flow_gen_multi_ref.sv`). `sim/flow_gen_equiv_tb` (`make sim_equiv`)
+runs it and the template generator side by side from the same flow
+configuration -- the reference from the decoded structured row, the new one from
+the wire row the real host builder produces (linked in over DPI-C) -- under the
+same random backpressure and `stats_clear`, and requires `tdata` / `tkeep` /
+`tlast` / `tvalid` / `tstampable` and the TX counters to be identical every
+cycle, across a directed feature matrix and random configurations.
+**Measured cost (AS02MC04, xcku3p-ffvb676-1-e).** Full builds of the commit
+before the template generator (`1599772`) and of the template generator
+(`9fbb236`, i.e. *before* the TX-counter RAM above), both with Vivado v2025.2,
+`make project` → `make impl` (default synthesis / implementation strategies,
+one place-and-route run each), post-route:
+
+| | before | after |
+|---|---:|---:|
+| `pw_flow_gen_multi` port 0 LUT / FF | 19,548 / 11,109 | 11,230 / 9,125 |
+| `pw_flow_gen_multi` port 1 LUT / FF | 18,585 / 10,069 | 9,530 / 8,097 |
+| `pw_flow_table_bram` LUT / FF | 4,982 / 7,669 | 3,319 / 5,438 |
+| `pw_flow_table_bram` block RAM | 44 RAMB36 | 34 RAMB36 + 3 RAMB18 |
+| `pw_csr_full` (own logic) LUT | 2,741 | 684 |
+| total LUT | 153,149 (94.12%) | 132,000 (81.12%) |
+| total FF | 125,845 (38.67%) | 119,590 (36.75%) |
+| total block RAM tiles | 200.5 (55.69%) | 192 (53.33%) |
+| WNS / WHS | +0.045 / +0.011 ns | +0.054 / +0.007 ns |
+
+Both builds meet timing with no failing endpoints; with one run each, the WNS
+difference is not significant ("both close, barely"). After the change the worst
+path is in the RX field classifier, not the generator. Inside the generator the
+tightest path is descriptor RAM output → `psa_qq` (the pseudo-header sum in the
+precompute stage; +0.056 ns on port 1), comparable to the former row RAM →
+`csum_q` path (+0.045 ns); `m_tready` → template RAM enable has +1.76 ns. All
+three flow-table memories infer as block RAM (descriptor 32 × 704: 10 RAMB36 per
+port; template 1K × 148: 4 RAMB36 + 1 RAMB18 per port; staging 5K × 32:
+6 RAMB36 + 1 RAMB18). Parser, classifier, checker, PCIe and MAC are unchanged.
+
+What was left in a generator after the change, from a cell-name breakdown of
+port 0 (FF counts exact, LUT cells approximate): token buckets ≈ 5,900 LUT
+cells / 2,080 FF; the TX counters and their read mux ≈ 5,800 LUT cells /
+3,584 FF; `sequence_q` + its select ≈ 600 / 2,112; the whole patch / checksum
+data path under 1,000.
+
+The TX counters then moved to the RAM described above (`542997e`; same tool and
+flow, post-route, one run):
+
+| | `9fbb236` | `542997e` |
+|---|---:|---:|
+| `pw_flow_gen_multi` port 0 LUT / FF | 11,230 / 9,125 | 7,074 / 5,510 |
+| `pw_flow_gen_multi` port 1 LUT / FF | 9,530 / 8,097 | 5,956 / 4,485 |
+| `pw_flow_table_bram` LUT / FF | 3,319 / 5,438 | 3,338 / 5,417 |
+| total LUT | 132,000 (81.12%) | 124,350 (76.42%) |
+| total FF | 119,590 (36.75%) | 112,292 (34.50%) |
+| total block RAM tiles | 192 | 192 |
+| WNS / WHS | +0.054 / +0.007 ns | +0.059 / +0.010 ns |
+
+`stat_mem` infers as distributed RAM in both generators (32 × 112, RAM32X1D ×
+112; 124 LUTs as memory per generator). Timing is met; the worst path is in the
+RX parser, and the generator's tightest is still descriptor RAM output →
+`psa_qq` (+0.153 / +0.220 ns). Cumulative from `1599772`: total LUT 153,149 →
+124,350 (94.12% → 76.42%), generators 19,548 / 18,585 → 7,074 / 5,956.
+
+What remains in a generator (port 0, same approximate breakdown) is the
+scheduler state: token buckets ≈ 6,000 LUT cells / 2,080 FF, `sequence_q` and
+its select ≈ 600 / 2,112, `cur_len` ≈ 80 / 512, the counter RAM and its read
+≈ 260. Reducing it further means touching the scheduling logic. In the data
+plane as a whole the parsers (≈ 21 k LUT each) and the field classifier
+(≈ 16 k) are now the larger items.
+
 `pw_csr_window` itself is untouched and still backs the legacy flow window + the
 classifier window. The legacy
 per-port `gen_*_o` single-flow selection was also removed (dead in the
 multi-flow data plane). The wide-bus `pw_data_plane` / `pw_parser` /
 `pw_flow_gen` and `pw_flow_window` remain only for the legacy sim
 (`tb_data_plane`, `tb_flow_window`).
+
+`pw_stats_snapshot` keeps the **per-flow shadow in a distributed RAM**. The
+snapshot walk already captured one flow per cycle and the host reads one dword
+at a time, so the shadow -- formerly NUM_FLOWS × 128 bytes of flip-flops behind
+a NUM_FLOWS:1 read mux (about 27 k FF / 8 k LUT at 32 flows) -- is a RAM with one
+row per flow, written a whole row at a time and read asynchronously (`rd_data_o`
+stays combinational). Only the 26 dwords of a row that carry a field are stored;
+the others read as 0 as before. A per-flow valid bit, cleared by reset and set
+when the walk writes the row, stands in for the reset of the old flip-flops.
+The per-port block is still flip-flops, latched atomically on the trigger.
+Read data is identical (`sim/stats_equiv_tb`, `make sim_sequiv`, against the
+frozen `sim/ref/pw_stats_snapshot_ref.sv`, with triggers and resets landing
+mid-walk).
+
+Measured (`faa343e`, same tool and flows, one run each):
+
+| | before | after |
+|---|---:|---:|
+| `pw_stats_snapshot` LUT (of which LUT RAM) | 8,137 (0) | 1,292 (468) |
+| `pw_stats_snapshot` FF | 27,057 | 977 |
+| `pw_csr_full` LUT / FF | 14,034 / 37,380 | 7,152 / 11,304 |
+| total LUT | 103,345 (63.51%) | 96,372 (59.23%) |
+| total FF | 113,878 (34.99%) | 87,802 (26.98%) |
+| WNS / WHS | +0.256 / +0.010 ns | +0.212 / +0.010 ns |
+
+`flow_mem` infers as distributed RAM (32 × 832: 58 RAM32M16 + 1 RAM32M after
+implementation). The read path to `s_axi_rdata` improved from +0.355 to
++1.090 ns. Timing is met, but the worst paths are now the data-plane reset
+`dp_rstn_sync[1]` (recovery +0.212 ns; as a clock-enable source +0.316 ns):
+with about 26,000 fewer flip-flops on it, the tool no longer inserts a global
+buffer on that net automatically (`Opt 31-129` appears in the `df24ffc` log and
+not in this one). The board top now instantiates that buffer
+(`u_dp_rst_bufg`, `1476622`): WNS +0.354 ns, reset recovery +1.273 ns, and the
+worst path moved out of dp_clk to the MAC TX domain (TX CDC FIFO RAM → MAC CRC
+register, +0.354 ns, a path that has ranged +0.33..+0.93 ns across these
+builds). Within dp_clk the tightest paths are the two RAM reads without an
+output register: staging RAM → `desc_acc` (+0.370 ns, 2 levels) and descriptor
+RAM → `csum_qq` (+0.389 ns, 13 levels). Path-group slacks move by about
+±0.2 ns between builds (one place-and-route run each). Cumulative from
+`1599772`: total LUT 153,149 → 96,367 (94.12% → 59.22%), FF 125,845 → 87,799,
+WNS +0.045 → +0.354 ns.
 
 `pw_ts_insert` (per egress port, on the MAC TX clock) overwrites each
 generator test frame's tx_timestamp with the true departure time, so
