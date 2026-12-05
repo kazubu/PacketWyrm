@@ -163,13 +163,32 @@ static void pw_fc_hash_words(const struct pw_flow *f, uint32_t w[11]) {
     w[9]  = (vlan16 << 16) | eth;
     w[10] = f->udp.l4_proto ? f->udp.l4_proto : 17u;   /* L3 proto: 6 TCP / 17 UDP */
 }
-/* XOR-fold the 11 (masked) words + multiply-shift -> bucket. Identical to RTL. */
-static uint16_t pw_fc_hash_index(const uint32_t w[11], uint32_t seed) {
+/* XOR-fold of the 11 (masked) key words. Identical to the RTL fold(). The seed
+ * only scales this value, so two keys with the SAME fold share a bucket for
+ * every seed (see the post-pass in pw_flow_compile). */
+static uint32_t pw_fc_hash_fold(const uint32_t w[11]) {
     uint32_t k32 = 0;
     for (int i = 0; i < 11; i++) k32 ^= w[i];
+    return k32;
+}
+/* Fold + multiply-shift -> bucket. Identical to RTL. */
+static uint16_t pw_fc_hash_index(const uint32_t w[11], uint32_t seed) {
+    uint32_t k32 = pw_fc_hash_fold(w);
     uint32_t prod = k32 * (seed | 1u);
     int idx_w = 0; for (unsigned d = PWFPGA_HASH_DEPTH; d > 1; d >>= 1) idx_w++;
     return (uint16_t)(prod >> (32 - idx_w));
+}
+
+/* The global flow id (what the user wrote as `id:`) of the header-classified
+ * flow occupying RX slot `lfid` on card `cp`; the slot itself if not found. */
+static uint32_t pw_fc_hash_flow_id(const struct pw_program *prog,
+                                   const struct pw_card_program *cp, uint32_t lfid) {
+    for (size_t m = 0; m < prog->n_flow_meta; m++)
+        if (prog->flow_meta[m].rx_slot_valid &&
+            prog->flow_meta[m].rx_card_id == cp->card_id &&
+            prog->flow_meta[m].rx_local_flow_id == lfid)
+            return prog->flow_meta[m].global_flow_id;
+    return lfid;
 }
 
 static pw_status append_hash_entry(struct pw_card_program *cp,
@@ -799,13 +818,39 @@ pw_status pw_flow_compile(const struct pw_config *cfg, struct pw_program *out,
                         snprintf(diag->path, sizeof diag->path,
                                  "card[%u].hash", cp->card_id);
                         snprintf(diag->message, sizeof diag->message,
-                                 "header-classify flows in slots %u and %u are "
+                                 "header-classify flows %u and %u are "
                                  "indistinguishable under the hash key mask (a "
                                  "field that separates them is randomized by a "
                                  "modifier or cleared by match); make them differ "
                                  "in a non-randomized field, or use classify: map",
-                                 cp->hash_entries[j].local_flow_id,
-                                 cp->hash_entries[i].local_flow_id);
+                                 pw_fc_hash_flow_id(out, cp, cp->hash_entries[j].local_flow_id),
+                                 pw_fc_hash_flow_id(out, cp, cp->hash_entries[i].local_flow_id));
+                    }
+                    return PW_E_INVAL;
+                }
+
+        /* Two flows whose (different) masked keys XOR-fold to the SAME 32-bit
+         * value share a bucket for every seed: the seed is only the multiplier
+         * of the fold. This needs no exotic input -- the address words and the
+         * port word fold at the same bit positions, so e.g. src .1 / .3 with
+         * dst port 1000 / 1002 (both differ by 0x2) cancel. Name the two flows
+         * instead of letting the seed search fail silently. */
+        for (size_t i = 0; i < cp->n_hash_entries; i++)
+            for (size_t j = 0; j < i; j++)
+                if (pw_fc_hash_fold(cp->hash_entries[i].key_word) ==
+                    pw_fc_hash_fold(cp->hash_entries[j].key_word)) {
+                    if (diag) {
+                        diag->code = PW_E_INVAL;
+                        snprintf(diag->path, sizeof diag->path,
+                                 "card[%u].hash", cp->card_id);
+                        snprintf(diag->message, sizeof diag->message,
+                                 "header-classify flows %u and %u collide for "
+                                 "every hash seed: their differing header bits "
+                                 "cancel in the fold (e.g. address and port "
+                                 "differ by the same value); change a field of "
+                                 "either (e.g. a port by 1) or use classify: map",
+                                 pw_fc_hash_flow_id(out, cp, cp->hash_entries[j].local_flow_id),
+                                 pw_fc_hash_flow_id(out, cp, cp->hash_entries[i].local_flow_id));
                     }
                     return PW_E_INVAL;
                 }
@@ -824,7 +869,19 @@ pw_status pw_flow_compile(const struct pw_config *cfg, struct pw_program *out,
             }
             if (!collision) { cp->hash_seed = seed; placed = true; }
         }
-        if (!placed) return PW_E_NO_RESOURCES;   /* keys collide even varying the seed */
+        if (!placed) {                           /* keys collide even varying the seed */
+            if (diag) {
+                diag->code = PW_E_NO_RESOURCES;
+                snprintf(diag->path, sizeof diag->path, "card[%u].hash", cp->card_id);
+                snprintf(diag->message, sizeof diag->message,
+                         "could not place %zu header-classify flows in the "
+                         "%u-bucket hash table (no collision-free seed found); "
+                         "use fewer header-classified flows on this card, or "
+                         "classify: map",
+                         cp->n_hash_entries, (unsigned)PWFPGA_HASH_DEPTH);
+            }
+            return PW_E_NO_RESOURCES;
+        }
     }
     return PW_OK;
 }

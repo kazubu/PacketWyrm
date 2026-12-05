@@ -50,6 +50,18 @@ a 32-flow build).
 **Fix:** reduce measured flows, or mark some `background: true`
 (TX-only). See [configuration.md](configuration.md).
 
+### `header-classify flows A and B collide for every hash seed`
+
+**Cause:** two `classify: header` flows received on the same card differ
+only in header bits that cancel in the classifier's hash, so no hash seed
+can separate them. It takes nothing unusual: source addresses `.1` / `.3`
+with destination ports 1000 / 1002 (both differ by the same value) collide.
+
+**Fix:** change one field of either flow so the differences no longer
+match (a port by 1 is enough), or classify those flows with the default
+`classify: map`. The message names the two flows by their `id:`. See
+[../design/flow-compiler.md](../design/flow-compiler.md).
+
 ### Unexplained per-port drops + red LED on a loopback
 
 **Cause:** usually the host TAP's own IPv6 ND/MLD looped back and counted

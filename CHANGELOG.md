@@ -8,6 +8,27 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Fixed (flow compiler: header-classify hash collisions are explained)
+
+- **A pair of `classify: header` flows that no hash seed can separate is now
+  reported, by flow id.** The hash bucket is the seed-scaled XOR-fold of the 11
+  key words, so two flows with different keys but the same fold share a bucket
+  for every seed. Ordinary configurations hit this -- IPv4 sources `.1` / `.3`
+  with destination ports 1000 / 1002 (both differ by `0x2`) -- and the compiler
+  used to fail after its 4096-seed search with an empty message
+  (`compile error at :`). It now checks the folds first and rejects the pair
+  with `PW_E_INVAL` at `card[N].hash`: "header-classify flows A and B collide
+  for every hash seed ... change a field of either (e.g. a port by 1) or use
+  classify: map". A seed search that still fails reports the flow and bucket
+  counts instead of nothing, and the existing identical-key message names the
+  flows by `id:` rather than by RX slot.
+- Host-only: no RTL or wire-format change, so it works with the current
+  bitstream. The restriction itself (the fold is linear) is unchanged and
+  documented in `docs/design/flow-compiler.md`; lifting it needs a new fold in
+  `pw_hash_classifier.sv` and the compiler together.
+- New unit test `header_classify_fold_collision` (rejection with both ids, the
+  one-port-value-apart pair that compiles, a third unrelated flow).
+
 ### Changed (generator: host-built template + FPGA patch engine)
 
 Commit ids in this section name the commit whose `rtl/` and `fpga/` trees were

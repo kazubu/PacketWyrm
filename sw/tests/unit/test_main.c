@@ -1422,6 +1422,85 @@ static void test_header_classify_mask_collision(void) {
     /* both flows differ only in src port, which is randomized + masked out ->
      * identical masked keys -> compile rejects with PW_E_INVAL. */
     PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strcmp(d.path, "card[0].hash") == 0);
+    PW_ASSERT(strstr(d.message, "flows 1 and 2 are indistinguishable") != NULL);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+}
+
+/* Two header-classify flows with DIFFERENT keys whose 11 words XOR-fold to the
+ * same value share a bucket for every seed (the seed only scales the fold). The
+ * compiler must reject the pair with a diagnostic that names both flows by the
+ * id the user wrote -- not fail with an empty message after the seed search. */
+static void fold_pair_yaml(char *buf, size_t n, unsigned port2, const char *extra) {
+    snprintf(buf, n,
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n"
+        "  - id: 11\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"198.51.100.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 1000 }\n"
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n"
+        "  - id: 22\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:03\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.3\", dst: \"198.51.100.2\" }\n"   /* src differs by 0x2 ... */
+        "    udp:  { src_port: 49152, dst_port: %u }\n"               /* ... dst port by port2^1000 */
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n"
+        "%s", port2, extra ? extra : "");
+}
+static void test_header_classify_fold_collision(void) {
+    char yaml[2048];
+    /* dst port 1002 = 1000 ^ 0x2: cancels the 0x2 difference in the source address. */
+    fold_pair_yaml(yaml, sizeof yaml, 1002, NULL);
+    struct pw_config *cfg = pw_config_new();
+    struct pw_diag d = {0};
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    memset(&d, 0, sizeof d);
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT_EQ(d.code, PW_E_INVAL);
+    PW_ASSERT(strcmp(d.path, "card[0].hash") == 0);
+    PW_ASSERT(strstr(d.message, "flows 11 and 22") != NULL);       /* user ids, not slots */
+    PW_ASSERT(strstr(d.message, "cancel in the fold") != NULL);
+    PW_ASSERT(strlen(d.message) < sizeof d.message - 1);            /* not truncated */
+    PW_ASSERT(strstr(d.message, "classify: map") != NULL);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* One port value further (1003) the fold differs and the pair compiles. */
+    fold_pair_yaml(yaml, sizeof yaml, 1003, NULL);
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    PW_ASSERT_EQ(prog->per_card[0].n_hash_entries, 2u);
+    PW_ASSERT(prog->per_card[0].hash_entries[0].index != prog->per_card[0].hash_entries[1].index);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* A third, unrelated flow does not hide the cancelling pair. */
+    fold_pair_yaml(yaml, sizeof yaml, 1002,
+        "  - id: 33\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:05\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.9\", dst: \"198.51.100.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 2000 }\n"
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    prog = pw_program_new();
+    memset(&d, 0, sizeof d);
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "flows 11 and 22") != NULL);
     pw_program_free(prog);
     pw_config_free(cfg);
 }
@@ -2748,6 +2827,7 @@ int main(void) {
         { "background_and_match_mask", test_background_and_match_mask },
         { "header_classify_compiles", test_header_classify_compiles },
         { "header_classify_mask_collision", test_header_classify_mask_collision },
+        { "header_classify_fold_collision", test_header_classify_fold_collision },
         { "encap_flow_compiles", test_encap_flow_compiles },
         { "frame_templates", test_frame_templates },
         { "frame_template_rejects", test_frame_template_rejects },

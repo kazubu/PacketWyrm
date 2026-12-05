@@ -150,6 +150,20 @@ picks one of two RX-identification paths, selected per flow by `classify:`:
   in a non-randomized field are rejected with a diagnostic (make a field
   differ, or use `classify: map`).
 
+  The bucket is `(k32 * (seed | 1)) >> (32 - IDX_W)` where `k32` is the XOR of
+  the 11 masked key words, so the seed only scales the fold: two flows with
+  **different keys but the same fold** share a bucket for every seed. The
+  address words and the port word fold at the same bit positions, so this needs
+  no exotic input -- IPv4 sources `.1` / `.3` with destination ports 1000 / 1002
+  (both differ by `0x2`) cancel. The post-pass compares the folds of every pair
+  before the seed search and rejects such a pair with `PW_E_INVAL`, naming the
+  two flows by their `id:` ("collide for every hash seed"); changing any one
+  field so the differences no longer cancel (a port by 1), or `classify: map`,
+  resolves it. A seed search that still finds no collision-free placement
+  reports `PW_E_NO_RESOURCES` with the flow and bucket counts. Removing the
+  restriction itself would take a non-linear fold in both this function and
+  `pw_hash_classifier.sv` (a new bitstream).
+
 Action: `TEST_RX`. Tags: `local_flow_id` (RX), `logical_if_id` (for
 diagnostics / tooling; not used for forwarding).
 
