@@ -63,6 +63,15 @@ module tb_mac_axis_cdc;
 
     // Count frames (tlast beats) leaving the MAC TX side.
     int mac_frames = 0;
+    // RX side (MAC -> data plane): frames delivered, beats of the last complete
+    // frame, and byte errors against push_rx_frame's pattern.
+    int rx_frames = 0, rx_beats = 0, rx_last_beats = 0, rx_errs = 0;
+    logic [7:0] rx_seed = 8'h00;
+    always_ff @(posedge dp_clk) if (dprx_v[0] && dprx_r[0]) begin
+        if (dprx_d[0] != ({8{rx_seed}} ^ {56'd0, 8'(rx_beats)})) rx_errs <= rx_errs + 1;
+        if (dprx_l[0]) begin rx_frames <= rx_frames + 1; rx_last_beats <= rx_beats + 1; rx_beats <= 0; end
+        else rx_beats <= rx_beats + 1;
+    end
     always_ff @(posedge tx_clk) if (mactx_v[0] && mactx_r[0] && mactx_l[0]) mac_frames++;
 
     // Observe that the dp_clk pulse actually reaches the tx_clk domain via the
@@ -101,6 +110,18 @@ module tb_mac_axis_cdc;
     // Drive on negedge (stable at the posedge the DUT samples) and present each
     // beat EXACTLY once: holding the same beat across the next iteration's edge
     // would let the FIFO accept it twice (a stimulus bug, not the DUT).
+    // Push one frame into the MAC RX (write) side, `beats` beats, back to back.
+    task automatic push_rx_frame(input logic [7:0] seed, input int beats);
+        for (int b = 0; b < beats; b++) begin
+            @(negedge rx_clk);
+            macrx_d[0] = {8{seed}} ^ {56'd0, 8'(b)};
+            macrx_k[0] = 8'hFF; macrx_u[0] = 1'b0;
+            macrx_l[0] = (b == beats - 1); macrx_v[0] = 1'b1;
+        end
+        @(negedge rx_clk); macrx_v[0] = 1'b0; macrx_l[0] = 1'b0;
+        repeat (4) @(negedge rx_clk);
+    endtask
+
     task automatic push_frame(input logic [7:0] seed);
         for (int b = 0; b < 4; b++) begin
             @(negedge dp_clk);
@@ -228,6 +249,75 @@ module tb_mac_axis_cdc;
         chk("post-flush fresh frame complete + byte-correct (4 beats, 0 errs)",
             mac_frames == 1 && beats_seen == 4 && beat_errs == 0);
 
+        // ---- data-plane reset alone must not retransmit old frames ----
+        // Found on hardware: every time the card was opened (PCIe bus reset ->
+        // data-plane reset, MAC clocks untouched) frames sent earlier went out
+        // on the wire again. dp_rst reset only the write side of the TX FIFO;
+        // the read side's commit-pointer copy survived, the FIFO looked
+        // non-empty and its RAM was read out again. Whether it happens depends
+        // on the state of the FIFO's commit handshake, hence several traffic
+        // lengths. After the reset: nothing leaves the MAC side, and a fresh
+        // frame arrives intact.
+        for (int par = 0; par < 4; par++) begin
+            mactx_r[0] = 1'b1;
+            settle_and_clear();
+            for (int f = 0; f < 5 + par; f++) push_frame(8'(8'h10 + f));
+            wait_frames(5 + par, 2000);
+            chk($sformatf("dp reset alone (parity %0d): traffic delivered first", par), mac_frames == 5 + par);
+            settle_and_clear();
+            @(negedge dp_clk); dp_rst = 1'b1;
+            repeat (12) @(negedge dp_clk); dp_rst = 1'b0;
+            repeat (400) @(posedge tx_clk);
+            chk($sformatf("dp reset alone (parity %0d): no old frame retransmitted", par), mac_frames == 0);
+            settle_and_clear();
+            arm_capture(8'(8'hC0 + par));
+            push_frame(8'(8'hC0 + par));
+            wait_frames(1, 1000);
+            repeat (100) @(posedge tx_clk);
+            chk($sformatf("dp reset alone (parity %0d): fresh frame alone, byte-correct", par),
+                mac_frames == 1 && beats_seen == 4 && beat_errs == 0);
+        end
+
+        // ---- MAC RX reset alone must not re-deliver old frames ----
+        // The mirror image on the RX FIFO: rx_rst resets only its write side.
+        for (int par = 0; par < 4; par++) begin
+            int f0;
+            for (int f = 0; f < 5 + par; f++) push_rx_frame(8'(8'h30 + f), 4);
+            repeat (300) @(posedge dp_clk);
+            f0 = rx_frames;
+            @(negedge rx_clk); rx_rst = 1'b1;
+            repeat (12) @(negedge rx_clk); rx_rst = 1'b0;
+            repeat (400) @(posedge dp_clk);
+            chk($sformatf("rx reset alone (parity %0d): no old frame re-delivered", par), rx_frames == f0);
+            rx_seed = 8'(8'hD0 + par);
+            @(negedge dp_clk); f0 = rx_frames; rx_errs = 0;
+            push_rx_frame(8'(8'hD0 + par), 4);
+            repeat (300) @(posedge dp_clk);
+            chk($sformatf("rx reset alone (parity %0d): fresh frame alone, byte-correct", par),
+                rx_frames == f0 + 1 && rx_last_beats == 4 && rx_errs == 0);
+        end
+        // ... and an rx reset while a frame is being delivered leaves the stream
+        // framed: the next frame arrives on its own, not glued to the remains.
+        begin
+            int f0;
+            fork
+                push_rx_frame(8'h55, 200);
+                begin
+                    repeat (60) @(posedge dp_clk);       // the long frame is still arriving
+                end
+            join
+            repeat (40) @(posedge dp_clk);               // ... and now being delivered
+            @(negedge rx_clk); rx_rst = 1'b1;
+            repeat (12) @(negedge rx_clk); rx_rst = 1'b0;
+            repeat (400) @(posedge dp_clk);
+            rx_seed = 8'hE7;
+            @(negedge dp_clk); f0 = rx_frames; rx_errs = 0;
+            push_rx_frame(8'hE7, 4);
+            repeat (300) @(posedge dp_clk);
+            chk("rx reset mid-delivery: next frame alone, byte-correct",
+                rx_frames == f0 + 1 && rx_last_beats == 4 && rx_errs == 0);
+        end
+
         $display("mac_axis_cdc: %0d passed, %0d failed", pass, fail);
         if (fail == 0) $display("ALL MAC_AXIS_CDC SCENARIOS PASS");
         else           $display("SOME MAC_AXIS_CDC SCENARIOS FAILED");
@@ -235,7 +325,7 @@ module tb_mac_axis_cdc;
     end
 
     // Watchdog.
-    initial begin #500000; $display("[FAIL] timeout"); $finish; end
+    initial begin #5000000; $display("[FAIL] timeout"); $finish; end
 endmodule
 
 `default_nettype wire
