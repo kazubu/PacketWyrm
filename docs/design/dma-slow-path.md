@@ -264,6 +264,12 @@ H2C/C2H streams DOWN into the core as new ports; DMA drives `inj_*_w`, sinks
    stage handles the soft reset: a frame still being received is dropped, a
    frame being handed to the FIFO is completed, and complete frames already
    queued are delivered to the host rather than flushed.
+   The same FIFO misbehaves for a reset of either *whole* domain alone (XDMA
+   side only: stale inject frames replayed into the data plane; dp side only:
+   stale punt frames replayed to the host; both depend on the parity of the
+   commit handshake), so `pw_dma_slowpath` synchronizes `axi_rst` into dp_clk
+   and the dp power-on reset into axi_clk and resets both sides of both FIFOs
+   whenever either asserts.
    `PORT_COUNT=NUM_PORTS` for the invalid-egress swallow (§5 above).
    `inj_*_w` now driven by `u_dma.m_inj` — the `pw_csr_full`
    inject window outputs are left open and its `inj_m_tready` held low (the window

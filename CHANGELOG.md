@@ -152,7 +152,24 @@ For where work is going next, see `NEXT-STEPS.md`.
   simulation before the fix; a reset at every offset into the hand-off; a reset
   mid-receive). The vendored taxi FIFO is untouched; the inject FIFO still takes
   the soft reset on its dp (read) side, which code reading suggests is not
-  affected (not tested). **Not synthesized, not on hardware yet.**
+  affected (not tested). Built and on hardware as `3da6eb6` (build_id
+  `0x6b132f16`, WNS +0.237 ns): after a soft reset no frame reappears (6 of 6
+  runs, where the previous image replayed 15-16 each time), and resets issued
+  while punt traffic flows give no duplicate, corrupt or out-of-order frame.
+- **Fixed: the DMA bridge FIFOs replayed frames after a reset of one clock
+  domain.** The same hardware run showed the replay is not specific to the soft
+  reset: stale punt frames still appeared when a new process opened the card
+  (vfio resets the device), and `pw_phase3_inject` lost frames after punt
+  traffic. Simulation of the bridge reproduces both directions: a reset of only
+  the XDMA side replays stale *inject* frames into the data plane, a reset of
+  only the dp side replays stale *punt* frames to the host, each depending on
+  the parity of the FIFO's commit handshake (hence the varying amounts seen on
+  hardware). `pw_dma_slowpath` now synchronizes each domain's reset into the
+  other and resets both sides of both FIFOs whenever either asserts.
+  `sim_dma` covers XDMA-only, dp-only and staggered resets in both parities.
+  Which reset the card actually sees when vfio opens it has not been
+  established, so that this removes the hardware symptoms is **not confirmed;
+  not synthesized yet**.
 - **Hardware test tools start from a quiet card.** `pw_phase3_modgen`,
   `pw_phase3_ipv6gen`, `pw_phase3_punt` and `pw_phase3_inject` now commit
   all-disabled flow rows and discard punt frames until none has arrived for
