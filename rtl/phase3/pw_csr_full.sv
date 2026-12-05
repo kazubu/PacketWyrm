@@ -9,7 +9,8 @@
 //     (0x2000), UDFs (0x2100), rules (0x2200), hash key-mask (0x2F00)
 //     and the hash exact table (0x3000..0x4FFF). (The legacy
 //     pw_classifier_window has been retired.)
-//   - The flow table window (0x6000..0x9FFF) via pw_flow_window.
+//   - The flow table window (0x5000..0x9FFF): template rows, forwarded to the
+//     data plane's pw_flow_table_bram.
 //   - The latency-histogram window (0xA000..0xBFFF) as an addressed
 //     pass-through to the data plane's BRAM histogram
 //     (pw_lat_histogram): the read address decodes to a flat
@@ -290,7 +291,7 @@ module pw_csr_full #(
     localparam logic [15:0] REG_HASH_SEED     = 16'h2FFC;
     localparam logic [15:0] WIN_HASH_BASE     = 16'h3000;  // 0x3000.. HASH_DEPTH x 64B
     localparam logic [15:0] WIN_HASH_END      = 16'h5000;
-    localparam logic [15:0] WIN_FLOW_BASE      = 16'h6000;  // 0x6000..0x9FFF
+    localparam logic [15:0] WIN_FLOW_BASE      = 16'h5000;  // 0x5000..0x9FFF (32 x 640 B template rows; commit @0x9FFC)
     localparam logic [15:0] WIN_FIDMAP_BASE    = 16'h0400;  // 0x0400..0x07FF (TEST_RX flow-id map)
     localparam logic [15:0] WIN_FIDMAP_END     = 16'h0800;
     localparam logic [15:0] WIN_HIST_BASE      = 16'hA000;  // 0xA000..0xBFFF (8 KB)

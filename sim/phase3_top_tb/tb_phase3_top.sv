@@ -16,6 +16,7 @@
 `default_nettype none
 
 import pw_axis_pkg::*;
+import pw_flow_sim_pkg::*;
 
 module tb_phase3_top;
 
@@ -53,9 +54,9 @@ module tb_phase3_top;
     localparam int F_TX_ENABLE          = 90;
 
     localparam logic [15:0] WIN_CLS  = 16'h2000;
-    localparam logic [15:0] WIN_FLOW = 16'h6000;
+    localparam logic [15:0] WIN_FLOW = 16'h5000;
     localparam logic [15:0] CLS_COMMIT  = WIN_CLS  + 16'h3FFC;
-    localparam logic [15:0] FLOW_COMMIT = WIN_FLOW + 16'h3FFC;
+    localparam logic [15:0] FLOW_COMMIT = WIN_FLOW + 16'h4FFC;
     localparam logic [15:0] STATS_TRIGGER = 16'hC000 + 16'h3FFC;
     localparam logic [15:0] STATS_FLOW_BASE = 16'hC000 + 16'h0100;
     localparam int          OFF_RX_FRAMES = 16;
@@ -287,6 +288,22 @@ module tb_phase3_top;
         end
     endtask
 
+    // Flow rows go on the wire in the template + patch format: hand the
+    // structured spec bytes (struct pwfpga_flow_config layout, as put_* fills
+    // them) to the real host builder through DPI and write the row it returns,
+    // exactly what the BAR backend's flow_write does.
+    task automatic write_flow_row(input int row_idx, input row_bytes_t bytes);
+        bit [PW_FLOW_ROW_BYTES*8-1:0]   cfg;
+        bit [PW_FLOW_WROW_WORDS*32-1:0] wr;
+        int st;
+        cfg = '0;
+        for (int i = 0; i < 128; i++) cfg[i*8 +: 8] = bytes[i];
+        st = pw_dpi_flow_row_build(cfg, wr);
+        if (st != 0) $fatal(1, "flow row refused by the host builder (%0d)", st);
+        for (int d = 0; d < PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS * PW_FLOW_BEAT_WORDS; d++)
+            axi_write(WIN_FLOW + 16'(row_idx * PW_FLOW_WROW_BYTES) + 16'(d*4), wr[d*32 +: 32]);
+    endtask
+
     // (Punt frames are now consumed by pw_punt_rx_window and read back
     // over the CSR BAR -- see the "punt" scenario.)
 
@@ -378,7 +395,7 @@ module tb_phase3_top;
             fr = put_u32(fr, F_TOKENS_PER_TICK_FP, 32'h00040000);
             fr = put_u16(fr, F_BURST_BYTES,        16'd256);
             fr = put_u8 (fr, F_TX_ENABLE,          8'd1);
-            write_row(WIN_FLOW, 0, fr);
+            write_flow_row(0, fr);
             axi_write(FLOW_COMMIT, 32'h1);
         end
 

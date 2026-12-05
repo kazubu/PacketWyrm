@@ -19,24 +19,26 @@ module tb_flow_gen_encap;
     pw_flow_row_t f_rows [SLOTS];
     logic [63:0] td; logic [7:0] tk; logic tv, tl;
 
-    // Model the BRAM-backed flow table (compact sched array + 1-cycle row read).
+    // Model the BRAM-backed flow table: the generator consumes template rows,
+    // built from f_rows by the real host builder (DPI) and served with the
+    // table's timing (scheduling descriptors + descriptor / template reads).
     pw_flow_sched_t f_sched [SLOTS];
-    always_comb for (int s = 0; s < SLOTS; s++) begin
-        f_sched[s] = '0;
-        f_sched[s].valid     = f_rows[s].valid;
-        f_sched[s].egress    = f_rows[s].egress;
-        f_sched[s].tokens_fp = f_rows[s].tokens_fp;
-        f_sched[s].cap       = {f_rows[s].burst, 16'h0};
-        f_sched[s].cost      = {16'(pw_frame_bytes(f_rows[s], 32)), 16'h0};
-    end
     logic [$clog2(SLOTS)-1:0] rd_addr;
-    pw_flow_row_t             rd_row;
+    pw_flow_desc_t            rd_desc;
+    logic [$clog2(SLOTS)+PW_FLOW_BEAT_AW-1:0] tmpl_addr;
+    logic                     tmpl_en;
+    pw_flow_tmpl_t            tmpl;
     logic [47:0]              gtxc [SLOTS];
-    always_ff @(posedge clk) rd_row <= f_rows[rd_addr];
+    pw_flow_table_model #(.SLOTS(SLOTS)) tbl (
+        .clk(clk), .f_rows_i(f_rows), .flow_sched_o(f_sched),
+        .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
+        .tmpl_addr_i(tmpl_addr), .tmpl_en_i(tmpl_en), .tmpl_o(tmpl)
+    );
 
-    pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS), .FRAME_LEN_PAYLOAD(32)) gen (
+    pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) gen (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
-        .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_row_i(rd_row),
+        .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
+        .tmpl_addr_o(tmpl_addr), .tmpl_en_o(tmpl_en), .tmpl_i(tmpl),
         .stats_clear_i(1'b0), .tx_count_o(gtxc), .tx_bytes_o(),
         .m_tdata(td), .m_tkeep(tk), .m_tvalid(tv), .m_tready(1'b1), .m_tlast(tl),
         .m_tstampable()
