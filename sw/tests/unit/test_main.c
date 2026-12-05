@@ -21,6 +21,9 @@
 #include "packetwyrm/vfio.h"
 #include "packetwyrm/sfp.h"
 #include "packetwyrm/spi_flash.h"
+#include "packetwyrm/flow_template.h"
+#include "packetwyrm/frame_preview.h"
+#include "legacy_gen_ref.h"
 
 static int g_fail = 0;
 static int g_total = 0;
@@ -1897,6 +1900,254 @@ static void test_fake_backend_slow_path(void) {
     pw_card_backend_close(&b);
 }
 
+
+/* ---- flow template builder vs the legacy (pre-template) generator ---------
+ * For random structured flows -- every template / L3 family / L4 / VLAN /
+ * encap / modifier combination a config can produce -- the frame the FPGA
+ * model emits from the host-built row must equal, byte for byte, what the
+ * legacy structured-row generator emitted (legacy_gen_ref.h). */
+static uint32_t tpl_rng_s = 0x1234567u;
+static uint32_t tpl_rng(void) {
+    tpl_rng_s ^= tpl_rng_s << 13; tpl_rng_s ^= tpl_rng_s >> 17; tpl_rng_s ^= tpl_rng_s << 5;
+    return tpl_rng_s;
+}
+static void tpl_rand_bytes(uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = (uint8_t)tpl_rng(); }
+/* A mask that is sometimes sparse, sometimes full, sometimes empty. */
+static uint32_t tpl_rand_mask(void) {
+    switch (tpl_rng() % 5) {
+    case 0:  return 0;
+    case 1:  return 0xFFFFFFFFu;
+    case 2:  return 0x000003FFu;
+    default: return tpl_rng();
+    }
+}
+static void tpl_random_flow(struct pwfpga_flow_config *c) {
+    memset(c, 0, sizeof *c);
+    c->enable = 1; c->tx_enable = 1;
+    c->egress_local_port = (uint8_t)(tpl_rng() & 1);
+    c->global_flow_id = tpl_rng();
+    tpl_rand_bytes(c->dst_mac, 6); tpl_rand_bytes(c->src_mac, 6);
+    c->vlan_enable = (uint8_t)(tpl_rng() & 1);
+    c->vlan_id = (uint16_t)(tpl_rng() & 0x0FFF);
+    c->pcp = (uint8_t)(tpl_rng() & 7);
+    c->ip_version = (tpl_rng() & 1) ? 6 : 4;
+    c->src_ipv4 = tpl_rng(); c->dst_ipv4 = tpl_rng();
+    c->dscp = (uint8_t)(tpl_rng() & 0x3F); c->ttl = (uint8_t)tpl_rng();
+    c->udp_src_port = (uint16_t)tpl_rng(); c->udp_dst_port = (uint16_t)tpl_rng();
+    tpl_rand_bytes(c->ipv6_src, 16); tpl_rand_bytes(c->ipv6_dst, 16);
+    c->l4_proto = (tpl_rng() & 1) ? 6 : 17;
+    c->tcp_flags = (uint8_t)tpl_rng();
+    c->frame_template = (uint8_t)(tpl_rng() % 6 >= 3 ? 0 : tpl_rng() % 4);
+    c->l2_ethertype = (tpl_rng() & 1) ? (uint16_t)tpl_rng() : 0;
+    if (c->frame_template <= PWFPGA_FRAME_TEMPLATE_L4RAW && (tpl_rng() & 1)) {
+        c->encap_type = (uint8_t)(1 + tpl_rng() % 3);
+        c->outer_ip_version = (tpl_rng() & 1) ? 6 : 4;
+        c->outer_ttl = (uint8_t)tpl_rng(); c->outer_dscp = (uint8_t)(tpl_rng() & 0x3F);
+        c->outer_src_ipv4 = tpl_rng(); c->outer_dst_ipv4 = tpl_rng();
+        tpl_rand_bytes(c->outer_ipv6_src, 16); tpl_rand_bytes(c->outer_ipv6_dst, 16);
+        tpl_rand_bytes(c->inner_dst_mac, 6); tpl_rand_bytes(c->inner_src_mac, 6);
+    }
+    /* Field modifiers: each independently static / increment / random. */
+    c->src_ipv4_mod = (uint8_t)(tpl_rng() % 3); c->src_ipv4_mask = tpl_rand_mask();
+    c->dst_ipv4_mod = (uint8_t)(tpl_rng() % 3); c->dst_ipv4_mask = tpl_rand_mask();
+    c->udp_src_mod  = (uint8_t)(tpl_rng() % 3); c->udp_src_mask  = (uint16_t)tpl_rand_mask();
+    c->udp_dst_mod  = (uint8_t)(tpl_rng() % 3); c->udp_dst_mask  = (uint16_t)tpl_rand_mask();
+    c->src_mac_mod  = (uint8_t)(tpl_rng() % 3); tpl_rand_bytes(c->src_mac_mask, 6);
+    c->dst_mac_mod  = (uint8_t)(tpl_rng() % 3); tpl_rand_bytes(c->dst_mac_mask, 6);
+    c->vlan_mod     = (uint8_t)(tpl_rng() % 3); c->vlan_mask     = (uint16_t)(tpl_rand_mask() & 0x0FFF);
+    if (c->ip_version == 6 && (tpl_rng() & 1)) {
+        tpl_rand_bytes(c->src_ipv6_mask_hi, 12); tpl_rand_bytes(c->dst_ipv6_mask_hi, 12);
+    }
+    c->frame_len_min = (uint16_t)(60 + tpl_rng() % 200);
+    c->frame_len_max = (uint16_t)(c->frame_len_min + tpl_rng() % 1200);
+    c->frame_len_step = (uint16_t)(1 + tpl_rng() % 64);
+    c->tokens_per_tick_fp = tpl_rng(); c->burst_bytes = (uint16_t)tpl_rng();
+}
+
+static void test_flow_template_matches_legacy_gen(void) {
+    static uint8_t a[4096], b[4096];
+    int mism = 0, frames = 0;
+    unsigned seen_tmpl[4] = {0}, seen_encap[4] = {0}, seen_v6 = 0, seen_tcp = 0;
+    for (int n = 0; n < 4000 && mism < 5; n++) {
+        struct pwfpga_flow_config c;
+        struct pwfpga_flow_row row;
+        tpl_random_flow(&c);
+        PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_OK);
+        seen_tmpl[c.frame_template & 3]++; seen_encap[c.encap_type & 3]++;
+        seen_v6 += (c.ip_version == 6); seen_tcp += (c.l4_proto == 6);
+        /* Scheduling descriptor == what the legacy table derived in RTL. */
+        unsigned ovh = (unsigned)lg_frame_bytes(&c, 0);
+        unsigned minl = (unsigned)lg_frame_bytes(&c, c.frame_template == 0 ? 32 : 0);
+        if (pwfpga_flow_row_ovh(&row) != ovh ||
+            pwfpga_flow_row_cost(&row) != (c.frame_len_min > minl ? c.frame_len_min : minl)) {
+            mism++; fprintf(stderr, "flow %d: ovh/cost mismatch\n", n);
+        }
+        for (int k = 0; k < 8; k++) {
+            /* Small, 16/32-bit-carry and full 64-bit sequence numbers. */
+            uint64_t seq = (k == 0) ? 0 : (k == 1) ? 0xFFFF : (k == 2) ? 0xFFFFFFFFull
+                         : (k == 3) ? (uint64_t)tpl_rng()
+                         : (((uint64_t)tpl_rng() << 32) | tpl_rng());
+            uint64_t ts  = ((uint64_t)tpl_rng() << 32) | tpl_rng();
+            uint16_t len = (k < 2) ? (uint16_t)(tpl_rng() % 80)          /* below the floor: clamps */
+                         : (uint16_t)(c.frame_len_min + tpl_rng() % (c.frame_len_max - c.frame_len_min + 1));
+            size_t hdr = 0;
+            int la = legacy_gen_frame(&c, seq, ts, len, a);
+            int lb = pwfpga_flow_row_emit(&row, seq, ts, len, b, sizeof b, &hdr);
+            frames++;
+            if (la != lb || memcmp(a, b, (size_t)la) != 0) {
+                mism++;
+                int at = 0; while (at < la && at < lb && a[at] == b[at]) at++;
+                fprintf(stderr, "flow %d seq %llx len %u: legacy %d B vs template %d B, first diff @%d "
+                        "(tmpl %u v%u l4 %u encap %u/v%u vlan %u)\n", n, (unsigned long long)seq, len,
+                        la, lb, at, c.frame_template, c.ip_version, c.l4_proto,
+                        c.encap_type, c.outer_ip_version, c.vlan_enable);
+                break;
+            }
+        }
+    }
+    PW_ASSERT_EQ(mism, 0);
+    PW_ASSERT(frames >= 30000);
+    for (int i = 0; i < 4; i++) { PW_ASSERT(seen_tmpl[i] > 50); PW_ASSERT(seen_encap[i] > 50); }
+    PW_ASSERT(seen_v6 > 500); PW_ASSERT(seen_tcp > 500);
+}
+
+static void test_flow_template_row_basics(void) {
+    struct pwfpga_flow_config c = {0};
+    struct pwfpga_flow_row row;
+    /* A zeroed (disabled) flow still builds: valid = 0, row magic present. */
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_OK);
+    PW_ASSERT_EQ(pwfpga_flow_row_valid(&row), 0);
+    PW_ASSERT_EQ(row.w[PWFPGA_FLOW_W_MAGIC], PWFPGA_FLOW_ROW_MAGIC);
+    /* valid needs BOTH enable and tx_enable (the generator gate). */
+    c.enable = 1; c.tx_enable = 0;
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_OK);
+    PW_ASSERT_EQ(pwfpga_flow_row_valid(&row), 0);
+    c.tx_enable = 1; c.egress_local_port = 1; c.ip_version = 4;
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_OK);
+    PW_ASSERT_EQ(pwfpga_flow_row_valid(&row), 1);
+    PW_ASSERT_EQ((row.w[PWFPGA_FLOW_W_CTRL] >> 4) & 0xF, 1);
+    PW_ASSERT_EQ(pwfpga_flow_row_ovh(&row), 42);          /* eth14 + ip20 + udp8 */
+    PW_ASSERT_EQ(pwfpga_flow_row_cost(&row), 74);         /* + 32-byte test header */
+    /* The deepest header (VLAN + v6 outer + EtherIP + v6 inner + TCP + test
+     * header = 166 B) fits the 192-byte template. */
+    c.vlan_enable = 1; c.ip_version = 6; c.l4_proto = 6;
+    c.encap_type = PWFPGA_ENCAP_ETHERIP; c.outer_ip_version = 6;
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_OK);
+    PW_ASSERT_EQ(pwfpga_flow_row_ovh(&row), 134);
+    /* Raw L2/L3 templates cannot carry encapsulation. */
+    c.frame_template = PWFPGA_FRAME_TEMPLATE_L3RAW;
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_E_INVAL);
+    c.frame_template = PWFPGA_FRAME_TEMPLATE_L2RAW;
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_E_INVAL);
+    /* A static flow patches only lengths / checksums / seq / ts: no modifier
+     * mask leaks into the MAC beat. */
+    memset(&c, 0, sizeof c); c.enable = c.tx_enable = 1; c.ip_version = 4;
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&c, &row), PW_OK);
+    PW_ASSERT_EQ(row.w[PWFPGA_FLOW_W_TMPL + 2], 0);       /* beat 0 M lo */
+    PW_ASSERT_EQ(row.w[PWFPGA_FLOW_W_TMPL + 3], 0);       /* beat 0 M hi */
+    PW_ASSERT_EQ(row.w[PWFPGA_FLOW_W_TMPL + 4], 0);       /* beat 0 SEL  */
+}
+
+
+/* `flow preview` runs the template builder + FPGA model, so it shows the frame
+ * the generator emits (ts = 0) -- and that frame must still be a verifiable
+ * packet: IPv4 header checksums and the L4 checksum all check out. */
+static uint32_t pv_sum(const uint8_t *p, size_t n) {
+    uint32_t s = 0;
+    for (size_t i = 0; i + 1 < n; i += 2) s += (uint32_t)(p[i] << 8) | p[i + 1];
+    if (n & 1) s += (uint32_t)p[n - 1] << 8;
+    return s;
+}
+static uint16_t pv_fold(uint32_t s) { while (s >> 16) s = (s & 0xFFFF) + (s >> 16); return (uint16_t)s; }
+static void test_flow_preview_is_generator_frame(void) {
+    const char *yaml =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:03:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n"
+        "  - id: 1\n"                       /* v4 UDP + VLAN */
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\", vlan: 100 }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50001 }\n"
+        "    traffic: { frame_len: 129, rate_bps: 1000000000 }\n"
+        "  - id: 2\n"                       /* v4 TCP */
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:03\", dst_mac: \"02:a5:02:00:00:04\" }\n"
+        "    ipv4: { src: \"198.51.100.1\", dst: \"198.51.100.2\" }\n"
+        "    tcp:  { src_port: 40000, dst_port: 80, flags: 0x12 }\n"
+        "    traffic: { frame_len: 128, rate_bps: 1000000000 }\n"
+        "  - id: 3\n"                       /* v6 UDP with an incrementing dst */
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:05\", dst_mac: \"02:a5:02:00:00:06\" }\n"
+        "    ipv6: { src: \"2001:db8::1\", dst: \"2001:db8::2\", hop_limit: 64, dscp: 46 }\n"
+        "    udp:  { src_port: 49152, dst_port: 50003 }\n"
+        "    traffic: { frame_len: 200, rate_bps: 1000000000 }\n"
+        "    modifiers: { dst_ipv6: { mode: increment, mask: 0x000000ff } }\n"
+        "  - id: 4\n"                       /* v6 TCP */
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:07\", dst_mac: \"02:a5:02:00:00:08\" }\n"
+        "    ipv6: { src: \"2001:db8::3\", dst: \"2001:db8::4\" }\n"
+        "    tcp:  { src_port: 40001, dst_port: 443 }\n"
+        "    traffic: { frame_len: 160, rate_bps: 1000000000 }\n"
+        "  - id: 5\n"                       /* GRE: v4 UDP inner in v4 outer */
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:09\", dst_mac: \"02:a5:02:00:00:0a\" }\n"
+        "    ipv4: { src: \"192.0.2.3\", dst: \"192.0.2.4\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 6000 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "    encap: { type: gre, outer: { ipv4: { src: \"10.0.0.1\", dst: \"10.0.0.2\", ttl: 32, dscp: 8 } } }\n";
+    struct pw_config *cfg = pw_config_new();
+    struct pw_diag d = {0};
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    PW_ASSERT_EQ(cfg->n_flows, 5);
+    for (size_t i = 0; i < cfg->n_flows; i++) {
+        const struct pwfpga_flow_config *fr = &prog->per_card[0].flow_rows[i];
+        static uint8_t pv[2048], ref[4096];
+        size_t built = 0;
+        const uint32_t seq = 0x1234567u + (uint32_t)i;
+        int len = pw_flow_build_preview(&cfg->flows[i], seq, pv, sizeof pv, &built);
+        PW_ASSERT_EQ(len, (int)fr->frame_len_min);
+        /* == the legacy generator's frame for the compiled row (ts 0) ... */
+        int rl = legacy_gen_frame(fr, seq, 0, fr->frame_len_min, ref);
+        PW_ASSERT_EQ(rl, len);
+        int v6 = (fr->ip_version == 6), tcp = (fr->l4_proto == 6);
+        size_t ovh = (size_t)lg_frame_bytes(fr, 0);
+        size_t l4 = ovh - (tcp ? 20u : 8u), ip = l4 - (v6 ? 40u : 20u);
+        PW_ASSERT_EQ(built, ovh + 32);
+        if (!v6 && !tcp) {           /* ... except the preview-only v4 UDP checksum */
+            PW_ASSERT_EQ(ref[l4 + 6], 0); PW_ASSERT_EQ(ref[l4 + 7], 0);
+            ref[l4 + 6] = pv[l4 + 6]; ref[l4 + 7] = pv[l4 + 7];
+        }
+        PW_ASSERT(memcmp(pv, ref, (size_t)len) == 0);
+        /* ... and a valid packet: IPv4 header checksum(s) + L4 checksum. */
+        if (!v6) PW_ASSERT_EQ(pv_fold(pv_sum(pv + ip, 20)), 0xFFFF);
+        if (fr->encap_type) PW_ASSERT_EQ(pv_fold(pv_sum(pv + 14, 20)), 0xFFFF);
+        uint32_t s = (tcp ? 6u : 17u) + (uint32_t)((size_t)len - l4);
+        s += v6 ? pv_sum(pv + ip + 8, 32) : pv_sum(pv + ip + 12, 8);
+        s += pv_sum(pv + l4, (size_t)len - l4);
+        PW_ASSERT_EQ(pv_fold(s), 0xFFFF);
+    }
+    /* The modifier shows in the preview exactly as on the wire. */
+    {
+        static uint8_t a[512], b[512]; size_t bl;
+        PW_ASSERT(pw_flow_build_preview(&cfg->flows[2], 5, a, sizeof a, &bl) > 0);
+        PW_ASSERT(pw_flow_build_preview(&cfg->flows[2], 9, b, sizeof b, &bl) > 0);
+        PW_ASSERT_EQ(a[14 + 39], 5); PW_ASSERT_EQ(b[14 + 39], 9);   /* dst addr low byte */
+    }
+    pw_program_free(prog);
+    pw_config_free(cfg);
+}
+
 static void test_bar_backend_window_writes(void) {
     /* Verify the BAR backend lays out classifier / flow / commit
      * registers exactly where csr.h says it does. Uses a tmpfs file
@@ -1934,13 +2185,22 @@ static void test_bar_backend_window_writes(void) {
     raw = mmap(NULL, 65536, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     size_t flow_base = PWFPGA_WIN_FLOW_TABLE + 5 * PWFPGA_FLOW_STRIDE;
-    struct pwfpga_flow_config fback;
+    /* The window holds the compiled template row, not the structured spec. */
+    struct pwfpga_flow_row fback, fexp;
     memcpy(&fback, raw + flow_base, sizeof(fback));
-    PW_ASSERT_EQ(fback.enable, 1);
-    PW_ASSERT_EQ(fback.egress_local_port, 1);
-    PW_ASSERT_EQ(fback.global_flow_id, 42);
-    PW_ASSERT_EQ(fback.local_flow_id, 5);
-    PW_ASSERT_EQ((long long)fback.rate_bps, (long long)1000000000ull);
+    PW_ASSERT_EQ(pwfpga_flow_row_build(&f, &fexp), PW_OK);
+    PW_ASSERT(memcmp(fback.w, fexp.w, PWFPGA_FLOW_ROW_USED_WORDS * 4u) == 0);
+    PW_ASSERT_EQ(fback.w[PWFPGA_FLOW_W_MAGIC], PWFPGA_FLOW_ROW_MAGIC);
+    PW_ASSERT_EQ((fback.w[PWFPGA_FLOW_W_CTRL] >> 4) & 0xF, 1);   /* egress port */
+    /* The unused tail of the row is never written (row 31's holds the commit reg). */
+    for (unsigned i = PWFPGA_FLOW_ROW_USED_WORDS; i < PWFPGA_FLOW_ROW_WORDS; i++)
+        PW_ASSERT_EQ(fback.w[i], 0u);
+    /* Last row is usable, the one past it is refused, and neither touches the
+     * commit register / histogram window. */
+    PW_ASSERT_EQ(b.ops->flow_write(b.ctx, PWFPGA_FLOW_TABLE_ROWS - 1, &f), PW_OK);
+    PW_ASSERT_EQ(b.ops->flow_write(b.ctx, PWFPGA_FLOW_TABLE_ROWS, &f), PW_E_OUT_OF_RANGE);
+    f.frame_template = PWFPGA_FRAME_TEMPLATE_L3RAW; f.encap_type = PWFPGA_ENCAP_GRE;
+    PW_ASSERT_EQ(b.ops->flow_write(b.ctx, 6, &f), PW_E_INVAL);   /* raw template + encap */
 
     memcpy(&commit_val, raw + PWFPGA_REG_FLOW_COMMIT, 4);
     PW_ASSERT_EQ(commit_val, 1u);
@@ -2321,6 +2581,16 @@ static pw_status tiny_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 2;     /* only 2 real slots */
+    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE;
+    return PW_OK;
+}
+static pw_status old_format_card_info(void *ctx, struct pw_card_info *out) {
+    (void)ctx;
+    if (!out) return PW_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->num_local_ports = PW_PORTS_PER_CARD;
+    out->num_local_flows = 32;
+    out->capabilities    = 0x2D;  /* a pre-template phase-3 bitstream */
     return PW_OK;
 }
 static pw_status zero_flows_card_info(void *ctx, struct pw_card_info *out) {
@@ -2372,6 +2642,18 @@ static void test_program_capacity_reject(void) {
     struct pw_card_backend_ops noinfo = *b.ops;
     noinfo.card_info = NULL;
     PW_ASSERT_EQ(pw_program_card_tables(&noinfo, b.ctx, &cp), PW_OK);
+
+    /* A bitstream without the template flow-table format is refused with a
+     * diagnostic naming the capability -- but only when there are rows to
+     * program (clearing an old card still works). */
+    struct pw_card_backend_ops oldfmt = *b.ops;
+    oldfmt.card_info = old_format_card_info;
+    struct pw_diag d2 = {0};
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&oldfmt, b.ctx, &cp, &d2), PW_E_BACKEND);
+    PW_ASSERT(strstr(d2.message, "FLOW_TEMPLATE") != NULL);
+    PW_ASSERT(strstr(d2.message, "bitstream") != NULL);
+    cp.n_flow_rows = 0;
+    PW_ASSERT_EQ(pw_program_card_tables(&oldfmt, b.ctx, &cp), PW_OK);
 
     pw_card_backend_close(&b);
 }
@@ -2428,6 +2710,9 @@ static void test_yaml_schema_well_formed(void) {
 int main(void) {
     struct test_case cases[] = {
         { "tap_name", test_tap_name },
+        { "flow_template_row_basics", test_flow_template_row_basics },
+        { "flow_preview_is_generator_frame", test_flow_preview_is_generator_frame },
+        { "flow_template_matches_legacy_gen", test_flow_template_matches_legacy_gen },
         { "parse_u64_hardening", test_parse_u64_hardening },
         { "parse_mac_hardening", test_parse_mac_hardening },
         { "part3_driver_hardening", test_part3_driver_hardening },
