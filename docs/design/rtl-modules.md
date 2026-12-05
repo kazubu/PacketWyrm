@@ -31,7 +31,10 @@ pwfpga_top_phase3_board           per-board top (fpga/as02mc04/src/)
     |                            inject/punt AXIS (async CDC + width conv via taxi
     |                            async-FIFO adapter + 8-byte in-band metadata
     |                            header). H2C -> inject (egress from header); punt
-    |                            (m_axis_punt, tuser lif/ingress/rx_ts) -> C2H.
+    |                            (m_axis_punt, tuser lif/ingress/rx_ts) -> C2H,
+    |                            rx_ts as an 8-byte trailer after the frame.
+    |                            Latches the inject TX timestamp (first payload
+    |                            beat accepted), read at CSR inject_tx_ts.
     |                            Replaces the retired CSR-window punt/inject pair,
     |                            lifting the 512B/2048B frame ceiling to jumbo.
     |                            Inject frames with an out-of-range egress id

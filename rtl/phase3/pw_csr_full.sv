@@ -41,7 +41,8 @@ module pw_csr_full #(
     parameter int          NUDF            = 2,
     parameter int          NRULE           = 32,
     parameter int          HASH_DEPTH      = 128,   // hash buckets
-    parameter int          HASH_WAYS       = 1      // hash entries per bucket (power of two)
+    parameter int          HASH_WAYS       = 1,     // hash entries per bucket (power of two)
+    parameter bit          INJ_TS_EXT      = 1'b0   // 1: inject TX timestamp comes from inj_tx_ts_i
 ) (
     input  wire              s_axi_aclk,
     input  wire              s_axi_aresetn,
@@ -69,6 +70,9 @@ module pw_csr_full #(
     input  wire              s_axi_rready,
 
     input  wire [63:0]       timestamp_i,
+    // Inject TX timestamp from the DMA slow path (used when INJ_TS_EXT = 1;
+    // otherwise the CSR inject window's own latch is read).
+    input  wire [63:0]       inj_tx_ts_i,
     output wire [31:0]       global_control_o,
     input  wire [31:0]       error_status_set_i,
 
@@ -794,6 +798,12 @@ module pw_csr_full #(
                     end else if (s_axi_araddr >= INJ_BASE &&
                                  s_axi_araddr < (INJ_BASE + INJ_SPAN)) begin
                         s_axi_rdata <= inj_rdata;   // inject window busy status
+                        // DMA slow path: the frame leaves through pw_dma_slowpath,
+                        // which supplies the TX timestamp.
+                        if (INJ_TS_EXT != 0) begin
+                            if (s_axi_araddr == INJ_BASE + 16'h0008) s_axi_rdata <= inj_tx_ts_i[31:0];
+                            if (s_axi_araddr == INJ_BASE + 16'h000C) s_axi_rdata <= inj_tx_ts_i[63:32];
+                        end
                     end else begin
                         case (s_axi_araddr)
                             REG_DEVICE_ID:      s_axi_rdata <= PW_DEVICE_ID;

@@ -1278,10 +1278,17 @@ static int cmd_firmware(int argc, char **argv) {
     FILE *w = fopen(rm, "w"); if (w) { fputc('1', w); fclose(w); }
     struct timespec ts = { 2, 0 }; nanosleep(&ts, NULL);
     w = fopen("/sys/bus/pci/rescan", "w"); if (w) { fputc('1', w); fclose(w); }
-    nanosleep(&ts, NULL);
-    pw_vfio_bind(bdf);
+    /* The device comes back with no driver: bind it and open it again. Allow
+     * the reload + link training a few seconds before giving up. */
     struct pw_card_backend be2;
-    if (pw_bar_backend_open(bdf, &be2) != PW_OK) {
+    int reopened = 0;
+    for (int attempt = 0; attempt < 5 && !reopened; attempt++) {
+        nanosleep(&ts, NULL);
+        pw_vfio_bind(cbdf);
+        if (pw_bar_backend_open(cbdf, &be2) == PW_OK) { reopened = 1; break; }
+        w = fopen("/sys/bus/pci/rescan", "w"); if (w) { fputc('1', w); fclose(w); }
+    }
+    if (!reopened) {
         fprintf(stderr, "card did not re-enumerate after reload -- recover via JTAG\n");
         return 1;
     }

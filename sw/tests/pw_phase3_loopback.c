@@ -4,7 +4,7 @@
  * which starts the TEST_RX flow generator; the SFP+ DAC loops it back
  * into the RX checker. Then it polls the per-flow stats snapshot and
  * prints rx / lost / dup / ooo / latency, confirming loss==0 at line
- * rate -- the Phase 3 equivalent of pw_sfp_test.
+ * rate.
  *
  * One-shot on purpose: this environment SIGTERMs long-running device
  * processes (the packetwyrmd daemon), but short-lived vfio tools run

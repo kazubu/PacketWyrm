@@ -43,6 +43,7 @@
  * (the old 9216 left frames in 9209..9599 B liable to truncate on C2H). */
 #define PW_DMA_FRAME_CAP  16384u  /* jumbo frame buffer (>= MAC max + hdr; RTL FIFO) */
 #define PW_DMA_HDR_LEN    8u      /* pw_dma_slowpath in-band metadata header */
+#define PW_DMA_HDR_F_TS   0x01u   /* header byte 7: rx_ts trailer follows the frame */
 #define PW_DMA_RX_RING    16u     /* C2H circular ring depth (descriptors + buffers) */
 
 /* Threading (see backend.h's concurrency contract): the DMA slow path
@@ -533,7 +534,15 @@ static int dma_slow_path_rx(struct bar_ctx *c, void *buf, size_t buflen,
     d->rx_consumed++;
 
     if (out_lif)   *out_lif   = lif;
-    if (out_rx_ts) *out_rx_ts = 0;         /* rx_ts not carried in the v1 8B header */
+    if (out_rx_ts) {
+        /* Header flags bit 0: an 8-byte rx_ts trailer follows the frame, after
+         * its last beat padded to 8 bytes. Bitstreams without it report 0. */
+        uint64_t ts = 0;
+        size_t toff = PW_DMA_HDR_LEN + (((size_t)payload + 7u) & ~(size_t)7u);
+        if ((rb[7] & PW_DMA_HDR_F_TS) && hdr_len && toff + 8u <= PW_DMA_FRAME_CAP)
+            for (int i = 7; i >= 0; i--) ts = (ts << 8) | rb[toff + (size_t)i];
+        *out_rx_ts = ts;
+    }
     return (int)copy;
 }
 

@@ -228,7 +228,8 @@ Enumerated the generated IP for the production AXI-Stream config:
 **256-bit @ 250 MHz (`axi_aclk`)**; the data-plane inject/punt AXIS is **64-bit @
 156.25 MHz (`dp_clk`)**. So the engine needs width conversion (256↔64) + async CDC
 each direction. Per-frame metadata rides an **in-band header** (§9) prepended on
-punt (FPGA writes lif_id/ingress/rx_ts ahead of the frame) and consumed on inject
+punt (FPGA writes lif_id/ingress/byte_len ahead of the frame and the RX wire
+timestamp in a trailer after it) and consumed on inject
 (host prepends egress port; engine strips it before the TX arbiter). An inject
 header whose egress byte is **out of range (>= PORT_COUNT)** makes the engine
 **swallow the whole frame** (consumed, not presented): no TX arbiter would ever
@@ -325,7 +326,9 @@ below reflects the silicon findings in the next section, not the pre-flash draft
     reaped by a consumer index vs the completed count (each frame once, no loss/
     dup). Length from the in-band header's `byte_len` (SAF-measured in the FPGA;
     §9), with the L2/L3 parse (`punt_frame_len`) kept as a fallback for `byte_len==0`.
-    In-band header carries {lif_id, ingress, byte_len}.
+    In-band header carries {lif_id, ingress, byte_len, flags}; when flags bit 0
+    is set the 8-byte `rx_ts` trailer at offset `8 + roundup8(byte_len)` is
+    returned through `out_rx_ts` (0 on a bitstream without the trailer).
   - `bar_slow_path_rx/tx` branch to the DMA path when `c->dma` is set — so
     `pw_host_plane_step` and the backend-ops signatures are **unchanged**. The
     daemon worker poll cap is 1 ms (C2H has no fd to wake `poll`).
@@ -460,11 +463,27 @@ Recommendation: in-band header first (simplest, no extra XDMA stream to wire).
 | 0-3   | `lif_id`    | punt      | logical-IF id, little-endian                     |
 | 4     | `ingress`   | punt      | ingress port (low nibble)                        |
 | 5-6   | `byte_len`  | punt      | frame length in bytes, LE — **SAF-measured** in the dp domain by `pw_dma_slowpath` (see below) |
-| 7     | rsv         | —         | 0                                                |
+| 7     | `flags`     | punt      | bit 0: an `rx_ts` trailer follows the frame (below); other bits 0 |
 | 0     | `egress`    | inject    | egress port; engine strips the header before TX  |
+
+**Punt timestamp trailer.** After the frame's last beat `pw_dma_slowpath` sends
+one more 64-b beat carrying `rx_ts` (the RX wire timestamp from the punt
+`tuser`, little-endian). The frame's last beat goes out as a full 8 bytes (the
+bytes past `byte_len` are zero), so the trailer is at C2H buffer offset
+`8 + roundup8(byte_len)`. A host that predates the trailer sizes the frame
+from `byte_len` and never reads it, so old host software keeps working on a
+new bitstream, and new host software reports `rx_ts = 0` on an old one
+(flags = 0).
+
+**Inject TX timestamp.** `pw_dma_slowpath` latches the free-running timestamp
+counter when the first payload beat of an inject frame is accepted by the TX
+arbiter. The host reads it at `inject_tx_ts_lo/hi` (`0x0d08` / `0x0d0c`). The
+latch happens shortly after the H2C transfer completes, so a reader waits for
+the value to change (`pw_phase3_inject` does).
 
 On punt the engine can't know the frame length until `tlast`, so
 `pw_dma_slowpath` runs a small dp-domain **store-and-forward** (PS_FILL → PS_HDR →
-PS_DRAIN): it buffers one frame in BRAM counting bytes, emits the header beat with
-the measured `byte_len`, then drains the frame into the async FIFO. The host
+PS_DRAIN → PS_TS): it buffers one frame in BRAM counting bytes, emits the header
+beat with the measured `byte_len`, drains the frame into the async FIFO, then
+emits the `rx_ts` trailer beat (which carries `tlast`). The host
 prefers `byte_len`; a zero falls back to the L2/L3 parse (`punt_frame_len`).

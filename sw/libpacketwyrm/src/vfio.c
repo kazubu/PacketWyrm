@@ -306,8 +306,12 @@ static int current_driver(const char *bdf, char *out, size_t outlen) {
     return 0;
 }
 
-pw_status pw_vfio_bind(const char *bdf) {
-    if (!bdf) return PW_E_INVAL;
+pw_status pw_vfio_bind(const char *bdf_in) {
+    if (!bdf_in) return PW_E_INVAL;
+    /* sysfs names devices by the full domain:bus:dev.fn form; accept the short
+     * "07:00.0" spelling the rest of the library accepts. */
+    char bdf[13];
+    if (pw_pci_normalize_bdf(bdf_in, bdf) != PW_OK) return PW_E_INVAL;
 
     char drv[256];
     if (current_driver(bdf, drv, sizeof(drv)) == 0) {

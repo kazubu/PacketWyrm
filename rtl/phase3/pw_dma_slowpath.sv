@@ -21,12 +21,17 @@
 //     [31:0]  logical_if_id
 //     [39:32] ingress_local_port
 //     [55:40] byte_len              (frame length in bytes, SAF-measured; LE)
-//     [63:56] reserved
+//     [63:56] flags: bit 0 = a timestamp trailer follows the frame
+//   punt trailer (FPGA -> host, one 64 b beat after the frame's last beat):
+//     [63:0]  rx_ts                 (RX wire timestamp, LE)
+//   The frame's last beat is sent as a full 8 bytes (bytes past byte_len are
+//   zero), so the trailer sits at byte offset 8 + roundup8(byte_len) of the C2H
+//   buffer. A host that predates the trailer sizes the frame from byte_len and
+//   never looks at it, so the header layout is unchanged for it.
 //
-// Metadata note: the punt RX wire timestamp (s_punt_tuser rx_ts) is NOT carried
-// in v1 (the 8-byte header holds lif_id + ingress + byte_len). If a future PTP
-// servo needs punt timestamps, widen the header to 16 B (add a second beat) on both
-// this module and the host parser.
+// Inject TX timestamp: the free-running counter is latched when the first
+// payload beat of an inject frame is accepted by the TX arbiter (inj_tx_ts_o,
+// read by the host through the CSR inject window's TX_TS registers).
 
 `timescale 1ns / 1ps
 `default_nettype none
@@ -67,6 +72,9 @@ module pw_dma_slowpath #(
     // Power-on reset of the dp domain WITHOUT the CSR soft reset. The punt
     // async FIFO is reset by this one only -- see the punt section.
     input  wire                        dp_fifo_rst,
+    // free-running timestamp counter (dp_clk) and the inject TX timestamp
+    input  wire [63:0]                 timestamp_i,
+    output logic [63:0]                inj_tx_ts_o,
     // inject out -> TX arbiter (egress port selected per-frame from the header)
     output wire [DP_DATA_W-1:0]        m_inj_tdata,
     output wire [DP_DATA_W/8-1:0]      m_inj_tkeep,
@@ -146,6 +154,7 @@ module pw_dma_slowpath #(
     localparam logic [1:0] S_HDR = 2'd0, S_PAY = 2'd1, S_DROP = 2'd2;
     logic [1:0] inj_state;
     logic [3:0] inj_egress_q;
+    logic       inj_first_q;     // next accepted payload beat is the frame's first
 
     // Validate the full header egress byte (byte 0), not just the 4 bits we
     // latch: a host bug that writes e.g. 0x10 must not alias to port 0.
@@ -155,7 +164,10 @@ module pw_dma_slowpath #(
         if (dp_rst_all) begin
             inj_state    <= S_HDR;
             inj_egress_q <= '0;
+            inj_first_q  <= 1'b1;
         end else begin
+            if (inj_dp.tvalid && inj_dp.tready && (inj_state == S_PAY))
+                inj_first_q <= inj_dp.tlast;
             // advance on accepted beats of the dp-side stream
             if (inj_dp.tvalid && inj_dp.tready) begin
                 case (inj_state)
@@ -176,6 +188,14 @@ module pw_dma_slowpath #(
                 endcase
             end
         end
+    end
+
+    // Inject TX timestamp. Not cleared by the soft reset: it is a status value
+    // the host reads after the fact.
+    always_ff @(posedge dp_clk) begin
+        if (fifo_rst_dp) inj_tx_ts_o <= '0;
+        else if (inj_dp.tvalid && inj_dp.tready && (inj_state == S_PAY) && inj_first_q)
+            inj_tx_ts_o <= timestamp_i;
     end
 
     // In S_HDR/S_DROP: consume (ready) but do NOT present to m_inj.
@@ -203,24 +223,30 @@ module pw_dma_slowpath #(
     // length so the host sizes the frame WITHOUT parsing L2/L3 (VLAN/QinQ/unknown-
     // ethertype/LLDP all work). tuser = {rx_ts[63:0], ingress[3:0], lif_id[31:0]}.
     //   header: byte0-3 = lif_id (LE), byte4 = {4'b0, ingress}, byte5-6 = byte_len,
-    //           byte7 = 0.
+    //           byte7 = flags (bit 0: timestamp trailer follows).
+    // After the frame's beats one more beat carries rx_ts. The frame's last beat
+    // goes out with all 8 bytes kept (the bytes past the frame are stored as
+    // zero), so the stream has no partial beat before the trailer.
     localparam int PSAF_BEATS = 1280;                     // >= a jumbo frame (9600 B / 8)
     localparam int PAW = $clog2(PSAF_BEATS);
     (* ram_style = "block" *) logic [DP_DATA_W-1:0] psaf_d [PSAF_BEATS];
-    (* ram_style = "block" *) logic [DP_KEEP_W-1:0] psaf_k [PSAF_BEATS];
     // PS_DROP: an oversize frame (more beats than PSAF_BEATS) is swallowed to
     // tlast and NOT emitted, so psaf_wr can never index past the BRAM. The MAC
     // ceiling (9599 B < PSAF_BEATS*8 = 10240 B) keeps this unreachable today; it
     // is a guard against a future cap change or a malformed stream.
-    localparam logic [1:0] PS_FILL = 2'd0, PS_HDR = 2'd1, PS_DRAIN = 2'd2,
-                           PS_DROP = 2'd3;
-    logic [1:0]       psaf_st;
+    localparam logic [2:0] PS_FILL = 3'd0, PS_HDR = 3'd1, PS_DRAIN = 3'd2,
+                           PS_DROP = 3'd3, PS_TS = 3'd4;
+    logic [2:0]       psaf_st;
     logic [PAW-1:0]   psaf_wr, psaf_rd, psaf_n;   // n = beat count of the buffered frame
     logic [15:0]      psaf_len, psaf_len_acc;
     logic [31:0]      psaf_lif;
     logic [3:0]       psaf_ing;
+    logic [63:0]      psaf_ts;
     logic [DP_DATA_W-1:0] psaf_dq;                // registered BRAM read
-    logic [DP_KEEP_W-1:0] psaf_kq;
+
+    function automatic [DP_DATA_W-1:0] keepmask(input [DP_KEEP_W-1:0] k);
+        for (int i = 0; i < DP_KEEP_W; i++) keepmask[i*8 +: 8] = {8{k[i]}};
+    endfunction
 
     function automatic [4:0] keepcnt(input [DP_KEEP_W-1:0] k);
         keepcnt = '0;
@@ -231,6 +257,7 @@ module pw_dma_slowpath #(
     wire drop_acc  = (psaf_st == PS_DROP) && s_punt_tvalid;                 // oversize swallow
     wire hdr_acc   = (psaf_st == PS_HDR)  && punt_dp.tready;                // header beat accepted
     wire drain_acc = (psaf_st == PS_DRAIN) && punt_dp.tvalid && punt_dp.tready;
+    wire ts_acc    = (psaf_st == PS_TS)   && punt_dp.tready;                // trailer beat accepted
     // Read the address we will PRESENT next cycle (1-ahead so the registered BRAM
     // read stays aligned with psaf_rd).
     wire [PAW-1:0] rd_nxt = drain_acc ? (psaf_rd + 1'b1) : psaf_rd;
@@ -244,7 +271,7 @@ module pw_dma_slowpath #(
     // across a soft reset:
     //   - a frame still being RECEIVED (PS_FILL / PS_DROP) is discarded -- the
     //     data plane feeding it is reset too and restarts at a frame boundary;
-    //   - a frame being HANDED to the FIFO (PS_HDR / PS_DRAIN) is completed. It
+    //   - a frame being HANDED to the FIFO (PS_HDR / PS_DRAIN / PS_TS) is completed. It
     //     was received whole before the reset, and stopping mid-frame would
     //     leave an unterminated frame in the FIFO for the next one to be glued
     //     onto.
@@ -257,14 +284,15 @@ module pw_dma_slowpath #(
         end else begin
             case (psaf_st)
             PS_FILL: if (fill_acc) begin
-                psaf_d[psaf_wr] <= s_punt_tdata;             // psaf_wr is in-range here
-                psaf_k[psaf_wr] <= s_punt_tkeep;
+                // psaf_wr is in-range here; bytes outside tkeep are stored as 0
+                psaf_d[psaf_wr] <= s_punt_tdata & keepmask(s_punt_tkeep);
                 psaf_len_acc <= psaf_len_acc + 16'(keepcnt(s_punt_tkeep));
                 if (s_punt_tlast) begin
                     psaf_n   <= psaf_wr;                     // last index (0..n = the beats)
                     psaf_len <= psaf_len_acc + 16'(keepcnt(s_punt_tkeep));
                     psaf_lif <= s_punt_tuser[31:0];
                     psaf_ing <= s_punt_tuser[35:32];
+                    psaf_ts  <= s_punt_tuser[99:36];
                     psaf_rd  <= '0;
                     psaf_st  <= PS_HDR;
                 end else if (psaf_wr == PAW'(PSAF_BEATS - 1)) begin
@@ -281,9 +309,10 @@ module pw_dma_slowpath #(
             PS_HDR: if (hdr_acc) psaf_st <= PS_DRAIN;
             PS_DRAIN: if (drain_acc) begin
                 psaf_rd <= psaf_rd + 1'b1;
-                if (psaf_rd == psaf_n) begin                 // last beat drained
-                    psaf_st <= PS_FILL; psaf_wr <= '0; psaf_len_acc <= '0;
-                end
+                if (psaf_rd == psaf_n) psaf_st <= PS_TS;     // last beat drained
+            end
+            PS_TS: if (ts_acc) begin
+                psaf_st <= PS_FILL; psaf_wr <= '0; psaf_len_acc <= '0;
             end
             default: psaf_st <= PS_FILL;
             endcase
@@ -293,18 +322,18 @@ module pw_dma_slowpath #(
     // (rd_nxt = psaf_rd = 0) so beat 0 is ready when PS_DRAIN begins.
     always_ff @(posedge dp_clk) begin
         psaf_dq <= psaf_d[rd_nxt];
-        psaf_kq <= psaf_k[rd_nxt];
     end
 
     wire [DP_DATA_W-1:0] punt_hdr =
-        { 8'b0, psaf_len, 4'b0, psaf_ing, psaf_lif };        // b0-3 lif, b4 ing, b5-6 len, b7 0
+        { 8'h01, psaf_len, 4'b0, psaf_ing, psaf_lif };       // b0-3 lif, b4 ing, b5-6 len, b7 flags
 
     assign s_punt_tready  = (psaf_st == PS_FILL) || (psaf_st == PS_DROP);
-    assign punt_dp.tvalid = (psaf_st == PS_HDR) || (psaf_st == PS_DRAIN);
-    assign punt_dp.tdata  = (psaf_st == PS_HDR) ? punt_hdr           : psaf_dq;
-    assign punt_dp.tkeep  = (psaf_st == PS_HDR) ? {DP_KEEP_W{1'b1}}  : psaf_kq;
+    assign punt_dp.tvalid = (psaf_st == PS_HDR) || (psaf_st == PS_DRAIN) || (psaf_st == PS_TS);
+    assign punt_dp.tdata  = (psaf_st == PS_HDR) ? punt_hdr
+                          : (psaf_st == PS_TS)  ? psaf_ts : psaf_dq;
+    assign punt_dp.tkeep  = {DP_KEEP_W{1'b1}};
     assign punt_dp.tstrb  = punt_dp.tkeep;
-    assign punt_dp.tlast  = (psaf_st == PS_DRAIN) && (psaf_rd == psaf_n);
+    assign punt_dp.tlast  = (psaf_st == PS_TS);
     assign punt_dp.tid    = '0;
     assign punt_dp.tdest  = '0;
     assign punt_dp.tuser  = '0;

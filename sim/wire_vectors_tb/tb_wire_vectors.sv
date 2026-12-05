@@ -165,6 +165,7 @@ module tb_wire_vectors;
         .s_axi_rvalid   (rvalid),
         .s_axi_rready   (rready),
         .timestamp_i    (ts),
+        .inj_tx_ts_i    (64'h0),
         // Status / SYSMON telemetry inputs (added with the sysmon+LED merge);
         // this vector test exercises only the flow-window byte format, so tie
         // them off.
