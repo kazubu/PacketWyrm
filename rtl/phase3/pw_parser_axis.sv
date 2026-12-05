@@ -83,6 +83,11 @@ module pw_parser_axis #(
         return (idx < HDR_BYTES) ? h[idx] : 8'h00;
     endfunction
 
+    // Word index of a byte offset of the form 14 + 4k (see eff_offA).
+    function automatic logic [6:0] kof(input logic [15:0] off);
+        return 7'(off[7:2]) - 7'd3;
+    endfunction
+
     function automatic int popk(input logic [7:0] kp);
         int n; n = 0;
         for (int i = 0; i < 8; i++) if (kp[i]) n++;
@@ -147,12 +152,15 @@ module pw_parser_axis #(
     logic                      validA;     // frame processed (eof_q && len ok)
     logic [15:0]               eff_offA;   // inner L3 start
     // The inner L3 start is always 14 + 4*k: the L2 header is 14 / 18 / 22 bytes,
-    // an outer IP header 4*IHL (or 40) and a tunnel header 0 / 4 / 16. Stage A
-    // registers k next to eff_off, and the later stages index the held header
-    // with it (hsel): a byte at "inner start + c" is then one of the few
-    // reachable positions 14 + 4k + c, not any of the HDR_BYTES positions a
-    // 16-bit offset could name -- which is what those reads used to synthesize.
-    logic [4:0]                eff_kA;     // (eff_offA - 14) / 4
+    // an outer IP header 4*IHL (or 40) and a tunnel header 0 / 4 / 16; the inner
+    // L4 and payload starts add 4*IHL (or 40) and 8 / 20. So the later stages
+    // index the held header with the word index k = (offset - 14) / 4 (hsel /
+    // kof): a byte at "start + c" is then one of the few reachable positions
+    // 14 + 4k + c, not any of the HDR_BYTES positions a 16-bit offset could name
+    // -- which is what those reads used to synthesize. k is taken from the
+    // registered offset at the START of the stage that uses it (offset[7:2] - 3,
+    // one LUT level), so the stage that computes the offset carries nothing
+    // extra at the end of its long guard logic.
     logic                      inner_v4A, inner_v6A;
     logic [15:0]               flenA;      // frame_len carried to Stage A2
     logic [HDR_BYTES-1:0][7:0] hdrA;       // header snapshot carried forward
@@ -171,18 +179,16 @@ module pw_parser_axis #(
         automatic logic [7:0]    o_proto;
         automatic logic [1:0]    enc;        // 0 none / 1 ipip / 2 gre / 3 etherip
         automatic int            o_hlen, enc_hlen, eff_off;
-        automatic logic [4:0]    l3k, eff_k;   // (l3_off - 14)/4, (eff_off - 14)/4
         automatic logic [15:0]   gre_pt, eip_et;
         automatic logic          gre_flagged;
         automatic logic          proc;       // frame processed -> Stage A2 parses
 
         if (!rst_n) begin
-            keyA <= '0; validA <= 1'b0; eff_offA <= '0; eff_kA <= '0;
+            keyA <= '0; validA <= 1'b0; eff_offA <= '0;
             inner_v4A <= 1'b0; inner_v6A <= 1'b0; flenA <= '0; wtsA <= '0;
         end else begin
             k = '0; etype0 = '0; proc = 1'b0;
             l3_off = 14; eff_off = 14; o_proto = '0; enc = 2'd0;
-            l3k = 5'd0; eff_k = 5'd0;
             o_hlen = 20; enc_hlen = 0; outer_v4 = 1'b0; outer_v6 = 1'b0;
             inner_v4 = 1'b0; inner_v6 = 1'b0; gre_pt = '0; eip_et = '0;
             gre_flagged = 1'b0;
@@ -201,13 +207,11 @@ module pw_parser_axis #(
                     k.inner_vlan_id    = {hdr[18][3:0], hdr[19]};
                     k.ethertype        = {hdr[20], hdr[21]};
                     l3_off             = 22;
-                    l3k                = 5'd2;
                 end else if (etype0 == ETHERTYPE_VLAN && flen >= 18) begin
                     k.vlan_valid = 1'b1;
                     k.vlan_id    = {hdr[14][3:0], hdr[15]};
                     k.ethertype  = {hdr[16], hdr[17]};
                     l3_off       = 18;
-                    l3k          = 5'd1;
                 end else begin
                     k.ethertype  = etype0;
                     l3_off       = 14;
@@ -223,7 +227,6 @@ module pw_parser_axis #(
                 // the inner frame. Non-encap traffic keeps eff_off = l3_off and
                 // its outer family, so its parse is bit-for-bit unchanged.
                 o_proto = 8'h0; enc = 2'd0; o_hlen = 20; eff_off = l3_off;
-                eff_k = l3k;
                 inner_v4 = outer_v4; inner_v6 = outer_v6;
                 if (outer_v6 && flen >= l3_off + 40) begin o_proto = hdr[l3_off + 6]; o_hlen = 40; end
                 else if (outer_v4 && flen >= l3_off + 20) begin o_proto = hdr[l3_off + 9]; o_hlen = int'(hdr[l3_off][3:0]) * 4; end
@@ -259,8 +262,6 @@ module pw_parser_axis #(
                                    hdr[l3_off + o_hlen + 1][2:0] != 3'b000);
                     if (!gre_flagged) begin
                         eff_off = l3_off + o_hlen + enc_hlen;
-                        // o_hlen is 40 or 4*IHL (>= 20 here), enc_hlen 0 / 4 / 16
-                        eff_k   = l3k + 5'(o_hlen >> 2) + 5'(enc_hlen >> 2);
                         unique case (enc)
                             2'd1:    begin inner_v6 = (o_proto == 8'd41); inner_v4 = (o_proto == 8'd4); end
                             2'd2:    begin inner_v4 = (gre_pt == ETHERTYPE_IPV4); inner_v6 = (gre_pt == ETHERTYPE_IPV6); end
@@ -276,7 +277,6 @@ module pw_parser_axis #(
             keyA       <= k;
             validA     <= proc;
             eff_offA   <= eff_off[15:0];
-            eff_kA     <= eff_k;
             inner_v4A  <= inner_v4;
             inner_v6A  <= inner_v6;
             flenA      <= frame_len_q;
@@ -290,7 +290,6 @@ module pw_parser_axis #(
     logic                      validA2;
     logic                      test_eligA2;
     logic [15:0]               pay_offA2;
-    logic [6:0]                pay_kA2;     // (pay_offA2 - 14) / 4
     logic [15:0]               eff_offA2;   // inner base carried to Stage B
     logic [HDR_BYTES-1:0][7:0] hdrA2;
     logic [63:0]               wtsA2;       // RX wire-ts carried to Stage B
@@ -301,15 +300,15 @@ module pw_parser_axis #(
         automatic int            eff, flen, ip_hlen, pay_off;
         automatic logic          telig, ok;
         automatic logic [3:0]    ihl;
-        automatic logic [6:0]    kk, l4k, pay_k;
+        automatic logic [6:0]    kk, l4k;
         if (!rst_n) begin
             keyA2 <= '0; validA2 <= 1'b0; test_eligA2 <= 1'b0; pay_offA2 <= '0; eff_offA2 <= '0;
-            pay_kA2 <= '0;
             wtsA2 <= '0; flenA2 <= '0;
         end else begin
             k = keyA; ok = 1'b0; telig = 1'b0; ip_hlen = 20; pay_off = 0;
             eff = int'(eff_offA); flen = int'(flenA);
-            kk = 7'(eff_kA); ihl = 4'd5; l4k = '0; pay_k = '0;
+            // eff_offA <= 98, so 5 bits of it name the word index.
+            kk = 7'(5'(kof(eff_offA))); ihl = 4'd5; l4k = '0;
             if (validA) begin
                 if (inner_v6A && flen >= eff + 40) begin
                     k.l3_proto = hsel(hdrA, kk, 6);
@@ -327,7 +326,6 @@ module pw_parser_axis #(
                     // Test header sits after the L4 header: UDP +8, TCP +20.
                     if ((k.is_udp || k.is_tcp) && flen >= eff + ip_hlen + (k.is_tcp ? 20 : 8)) begin
                         pay_off = eff + ip_hlen + (k.is_tcp ? 20 : 8);
-                        pay_k   = kk + 7'd10 + (k.is_tcp ? 7'd5 : 7'd2);
                         telig   = (flen >= pay_off + 32 && pay_off + 32 <= HDR_BYTES);
                     end
                     ok = 1'b1;
@@ -349,7 +347,6 @@ module pw_parser_axis #(
                     end
                     if ((k.is_udp || k.is_tcp) && ip_hlen >= 20 && flen >= eff + ip_hlen + (k.is_tcp ? 20 : 8)) begin
                         pay_off = eff + ip_hlen + (k.is_tcp ? 20 : 8);
-                        pay_k   = l4k + (k.is_tcp ? 7'd5 : 7'd2);
                         telig   = (flen >= pay_off + 32 && pay_off + 32 <= HDR_BYTES);
                     end
                     ok = 1'b1;
@@ -362,7 +359,6 @@ module pw_parser_axis #(
             validA2     <= ok;
             test_eligA2 <= telig;
             pay_offA2   <= pay_off[15:0];
-            pay_kA2     <= pay_k;
             eff_offA2   <= eff_offA;
             hdrA2       <= hdrA;
             wtsA2       <= wtsA;
@@ -382,20 +378,22 @@ module pw_parser_axis #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         automatic pw_match_key_t k;
+        automatic logic [6:0]    pk;      // word index of the payload start
         if (!rst_n) begin
             key_q <= '0; key_valid_q <= 1'b0; window_o <= '0; base_o <= '0;
             wts_out_q <= '0; flen_out_q <= '0;
         end else begin
             k  = keyA2;
+            pk = kof(pay_offA2);
             window_o <= hdrA2;
             base_o   <= eff_offA2;
             if (test_eligA2) begin
-                k.test_magic    = {hsel(hdrA2, pay_kA2, 0), hsel(hdrA2, pay_kA2, 1), hsel(hdrA2, pay_kA2, 2), hsel(hdrA2, pay_kA2, 3)};
-                k.test_flow_id  = {hsel(hdrA2, pay_kA2, 8), hsel(hdrA2, pay_kA2, 9), hsel(hdrA2, pay_kA2, 10), hsel(hdrA2, pay_kA2, 11)};
-                k.test_sequence = {hsel(hdrA2, pay_kA2, 12), hsel(hdrA2, pay_kA2, 13), hsel(hdrA2, pay_kA2, 14), hsel(hdrA2, pay_kA2, 15),
-                                   hsel(hdrA2, pay_kA2, 16), hsel(hdrA2, pay_kA2, 17), hsel(hdrA2, pay_kA2, 18), hsel(hdrA2, pay_kA2, 19)};
-                k.test_tx_timestamp = {hsel(hdrA2, pay_kA2, 20), hsel(hdrA2, pay_kA2, 21), hsel(hdrA2, pay_kA2, 22), hsel(hdrA2, pay_kA2, 23),
-                                       hsel(hdrA2, pay_kA2, 24), hsel(hdrA2, pay_kA2, 25), hsel(hdrA2, pay_kA2, 26), hsel(hdrA2, pay_kA2, 27)};
+                k.test_magic    = {hsel(hdrA2, pk, 0), hsel(hdrA2, pk, 1), hsel(hdrA2, pk, 2), hsel(hdrA2, pk, 3)};
+                k.test_flow_id  = {hsel(hdrA2, pk, 8), hsel(hdrA2, pk, 9), hsel(hdrA2, pk, 10), hsel(hdrA2, pk, 11)};
+                k.test_sequence = {hsel(hdrA2, pk, 12), hsel(hdrA2, pk, 13), hsel(hdrA2, pk, 14), hsel(hdrA2, pk, 15),
+                                   hsel(hdrA2, pk, 16), hsel(hdrA2, pk, 17), hsel(hdrA2, pk, 18), hsel(hdrA2, pk, 19)};
+                k.test_tx_timestamp = {hsel(hdrA2, pk, 20), hsel(hdrA2, pk, 21), hsel(hdrA2, pk, 22), hsel(hdrA2, pk, 23),
+                                       hsel(hdrA2, pk, 24), hsel(hdrA2, pk, 25), hsel(hdrA2, pk, 26), hsel(hdrA2, pk, 27)};
                 k.is_test = (k.test_magic == PW_TEST_HDR_MAGIC);
             end
             key_q       <= k;
