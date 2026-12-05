@@ -16,7 +16,10 @@ For where work is going next, see `NEXT-STEPS.md`.
   muxing over the whole 176-byte capture with a 16-bit byte offset (stages A2
   and B were 7,833 + 3,704 of a parser's 12,347 LUT cells). Parser outputs are
   unchanged; `sim_pequiv` compares against the frozen reference parser.
-  **Not synthesized yet.**
+  **Measured (`402ed51`):** parser alone 12,347 → 6,339 LUT cells; full build
+  total LUT 98,412 → 90,028 (55.33%), each parser 15.2k → 11.0k, timing met
+  (WNS +0.070 → +0.076 ns; the worst paths moved from stage A2 to the
+  unmodified stage A). Not on hardware yet.
 
 ### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
 

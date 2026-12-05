@@ -131,9 +131,29 @@ then selects among the few dozen reachable positions instead of all HDR_BYTES
 positions a 16-bit byte offset could name. The byte offsets themselves are
 still computed and used for the length guards and for `base_o`, unchanged.
 Outputs are identical (`sim_pequiv`, 450,000 frames over three seeds against the
-frozen reference). **Not synthesized yet** -- an earlier parser refactor on this
-project (see `parser-lut-reduction.md`) saved nothing and hurt timing, so the
-effect of this one has to be measured, not assumed.
+frozen reference).
+
+Measured (`402ed51` against `d6072b6`, Vivado v2025.2, same flows, one run
+each):
+
+| | before | after |
+|---|---:|---:|
+| parser alone, out of context: LUT cells | 12,347 | 6,339 |
+| -- stage A2 (`keyA2`) / stage B (`key_q`) | 7,244 / 3,704 | 2,554 / 2,609 |
+| parser alone: CLB LUTs / FF | 11,563 / 7,207 | 5,911 / 7,106 |
+| full build: parser port 0 / port 1 LUT | 15,180 / 15,176 | 11,033 / 11,049 |
+| full build: data plane LUT | 64,866 | 56,755 |
+| full build: total LUT | 98,412 (60.48%) | 90,028 (55.33%) |
+| full build: total FF | 90,502 | 90,240 |
+| full build: WNS / WHS | +0.070 / +0.010 ns | +0.076 / +0.011 ns |
+
+Unlike the earlier parser refactor recorded in `parser-lut-reduction.md` (no
+saving, timing broken), this one saves about 4,100 LUT per parser and does not
+hurt timing. Before it, the five worst paths were all stage A2 of parser 1
+(`eff_offA` → `pay_offA2`, +0.070 ns); stages A2 and B now have at least
++0.57 ns. The limit moved to stage A, which was not rewritten: `frame_len_q` →
+`inner_v4A` / `eff_kA` (15-17 logic levels, +0.076 ns) -- `eff_kA` sits at the
+end of the same guard logic as `eff_offA`. Not on hardware yet.
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
 any two rules depends only on the programmed priorities, so it is kept in a
