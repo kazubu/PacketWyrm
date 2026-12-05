@@ -85,11 +85,19 @@ module pw_mac_axis_cdc #(
     // the FIFO reset mid-recovery). A clean dp_clk FF output crosses instead --
     // report_cdc sees a registered source (CDC-3 Info), not combinational logic
     // before a synchroniser (CDC-10 Critical).
+    //
+    // dp_rst flushes too. A data-plane reset that leaves the MAC clocks alone
+    // (a PCIe bus reset: the board derives dp_rst from the XDMA reset, the GT
+    // clocks keep running) used to reset only the WRITE side of the TX FIFO.
+    // The frame-mode taxi async FIFO does not survive that: its read side keeps
+    // a stale copy of the commit pointer, looks non-empty, and reads the old RAM
+    // contents out again -- frames sent earlier went out on the wire once more
+    // every time the card was opened. So dp_rst holds the flush for its whole
+    // duration and ~24 cycles beyond, and the read side resets with it.
     logic [4:0] flush_cnt = '0;
     logic       flush_dp  = 1'b0;
     always_ff @(posedge dp_clk) begin
-        automatic logic [4:0] nxt = dp_rst ? 5'd0
-                                  : dp_soft_flush ? 5'd24          // hold ~24 dp_clk
+        automatic logic [4:0] nxt = (dp_rst || dp_soft_flush) ? 5'd24   // hold ~24 dp_clk
                                   : (flush_cnt != 0) ? flush_cnt - 5'd1
                                   : 5'd0;
         flush_cnt <= nxt;
@@ -125,12 +133,35 @@ module pw_mac_axis_cdc #(
         assign rx_s.tstrb  = '0;
         // MAC RX has no backpressure; FIFO frame-drops if it ever fills.
 
+        // A reset of the MAC RX side alone (rx_rst: the PHY/GT RX resetting,
+        // e.g. on a link flap) is the same hazard as on the TX FIFO, mirrored:
+        // only the write side is reset, the read side keeps a stale commit
+        // pointer and frames received earlier are delivered to the data plane
+        // again. So an rx_rst also resets the read (dp_clk) side -- a little
+        // LATER: the FIFO itself reacts to rx_rst at once by terminating a frame
+        // it is in the middle of delivering (so the data plane sees its tlast);
+        // the full read-side reset follows 8 cycles after and is held 16 cycles
+        // past the end of rx_rst.
+        wire rx_rst_dp;
+        taxi_sync_reset #(.N(4)) u_rx_rst_sync (.clk(dp_clk), .rst(rx_rst[p]), .out(rx_rst_dp));
+        logic [15:0] rx_rst_sh   = '0;
+        logic        rx_fifo_mrst = 1'b1;
+        always_ff @(posedge dp_clk or posedge dp_rst) begin
+            if (dp_rst) begin
+                rx_rst_sh    <= '0;
+                rx_fifo_mrst <= 1'b1;
+            end else begin
+                rx_rst_sh    <= {rx_rst_sh[14:0], rx_rst_dp};
+                rx_fifo_mrst <= |rx_rst_sh[15:8];
+            end
+        end
+
         taxi_axis_async_fifo #(
             .DEPTH(DEPTH), .FRAME_FIFO(1'b1), .DROP_OVERSIZE_FRAME(1'b1),
             .DROP_BAD_FRAME(1'b1), .DROP_WHEN_FULL(1'b1)
         ) u_rx_fifo (
-            .s_clk(rx_clk[p]), .s_rst(rx_rst[p]), .s_axis(rx_s),
-            .m_clk(dp_clk),    .m_rst(dp_rst),    .m_axis(rx_m),
+            .s_clk(rx_clk[p]), .s_rst(rx_rst[p]),    .s_axis(rx_s),
+            .m_clk(dp_clk),    .m_rst(rx_fifo_mrst), .m_axis(rx_m),
             .s_pause_ack(), .m_pause_ack(),
             .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
             .s_status_bad_frame(), .s_status_good_frame(),
