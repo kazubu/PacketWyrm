@@ -32,6 +32,8 @@ module tb_flow_table_bram;
     pw_flow_desc_t  rd_desc [PORTS];
     logic [IW+PW_FLOW_BEAT_AW-1:0] t_addr [PORTS];
     logic           t_en   [PORTS];
+    logic           t_bank [PORTS];
+    logic [DEPTH-1:0] row_bank;
     pw_flow_tmpl_t  t_out  [PORTS];
     logic           commit_pulse;
 
@@ -44,6 +46,7 @@ module tb_flow_table_bram;
         .flow_sched_o(sched),
         .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
         .tmpl_addr_i(t_addr), .tmpl_en_i(t_en), .tmpl_o(t_out),
+        .tmpl_bank_i(t_bank), .row_bank_o(row_bank),
         .commit_pulse_o(commit_pulse)
     );
 
@@ -84,6 +87,7 @@ module tb_flow_table_bram;
         automatic int bad = 0;
         for (int b = 0; b < PW_FLOW_TMPL_BEATS; b++) begin
             t_addr[p] = {IW'(idx), PW_FLOW_BEAT_AW'(b)};
+            t_bank[p] = row_bank[idx];          // the row's live bank
             @(posedge clk); #1;
             if (t_out[p] !== pw_sim_tmpl_beat(w, b)) bad++;
         end

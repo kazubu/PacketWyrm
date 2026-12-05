@@ -54,6 +54,11 @@ module pw_flow_gen_multi #(
     // Template beats (block RAM, registered output that advances on tmpl_en_o).
     output logic [$clog2(NUM_SLOTS)+PW_FLOW_BEAT_AW-1:0] tmpl_addr_o,
     output logic           tmpl_en_o,
+    // Template bank: row_bank_i[s] is the bank slot s's live descriptor belongs
+    // to (it flips when a commit replaces the row). A frame reads every beat
+    // from the bank that was current when it launched (tmpl_bank_o).
+    input  wire [NUM_SLOTS-1:0] row_bank_i,
+    output logic           tmpl_bank_o,
     input  pw_flow_tmpl_t  tmpl_i,
 
     // Per-slot TX frame counter for true loss (tx - rx). Separate from the
@@ -253,6 +258,26 @@ module pw_flow_gen_multi #(
     // enable, never its address.
     assign tmpl_addr_o = active ? {sel, nbeat} : {pick_qq, BW'(0)};
     assign tmpl_en_o   = !active || m_tready;
+    // Row generation tracking. A commit that replaces a slot's row switches its
+    // scheduling entry, descriptor and template bank in one cycle (row_bank_i
+    // flips). The pick pipeline reads the descriptor RAM, the scheduling entry
+    // and the bank at the same clock edge (bank_l is registered alongside the
+    // *_l stage values) and carries the bank to the launch (bank_qq), so the
+    // values staged for a frame all belong to one generation of the row. The
+    // frame then reads every template beat from that bank (bank_f) -- the
+    // commit walk only ever writes the other one -- so each frame is wholly the
+    // old row or wholly the new one.
+    logic bank_l, bank_qq, bank_f;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            bank_l <= 1'b0; bank_qq <= 1'b0; bank_f <= 1'b0;
+        end else begin
+            bank_l  <= row_bank_i[pick_q];
+            bank_qq <= bank_l;
+            if (!active) bank_f <= bank_qq;
+        end
+    end
+    assign tmpl_bank_o = active ? bank_f : bank_qq;
 
     // One 16-bit patch source. (22 sources; unused codes read 0.)
     function automatic logic [15:0] psrc(input logic [4:0] s);

@@ -111,6 +111,7 @@ module tb_flow_gen_equiv;
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
         .flow_sched_i(f_sched), .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
         .tmpl_addr_o(dut_taddr), .tmpl_en_o(dut_ten), .tmpl_i(dut_tmpl),
+        .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(stats_clear), .stats_rd_addr_i(stat_addr),
         .tx_count_o(dut_txc), .tx_bytes_o(dut_txb),
         .m_tdata(dut_td), .m_tkeep(dut_tk), .m_tvalid(dut_tv), .m_tready(tready),
