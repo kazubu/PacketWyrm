@@ -175,7 +175,7 @@ VFLAGS := --binary -j 0 \
           --timing
 
 # (sim_ftb = flow table unit test; sim_equiv = old-vs-new generator equivalence)
-.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv
+.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv
 .PHONY: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_spi sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_all wave clean vectors
 
 sim: sim_build/data_plane
@@ -293,7 +293,7 @@ vectors_clean:
 sim_vec: sim_build/wire_vectors $(VECTORS)
 	./sim_build/wire_vectors
 
-sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv
+sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv
 
 wave: VFLAGS += --trace-fst
 wave: clean sim_build/data_plane
@@ -432,6 +432,13 @@ sim_build/fclass_equiv: $(FCLASS_EQUIV_SRC)
 	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_fclass_equiv -o fclass_equiv $(FCLASS_EQUIV_SRC)
 sim_fcequiv: sim_build/fclass_equiv
 	./sim_build/fclass_equiv $(FCEQUIV_ARGS)
+
+# Reference stats snapshot (sim/ref, frozen) vs production, cycle by cycle.
+STATS_EQUIV_SRC = ref/pw_stats_snapshot_ref.sv $(REPO)/rtl/phase3/pw_stats_snapshot.sv stats_equiv_tb/tb_stats_equiv.sv
+sim_build/stats_equiv: $(STATS_EQUIV_SRC)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_stats_equiv -o stats_equiv $(STATS_EQUIV_SRC)
+sim_sequiv: sim_build/stats_equiv
+	./sim_build/stats_equiv $(SEQUIV_ARGS)
 
 # Old generator (sim/ref, frozen) vs new generator, cycle by cycle.
 sim_build/flow_gen_equiv: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(FLOW_GEN_REF) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_EQUIV) $(FLOW_DPI_OBJ)
