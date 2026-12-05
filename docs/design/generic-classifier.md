@@ -171,7 +171,10 @@ and removed.
    verify) selects which bits participate, so a generator modifier can randomize
    the masked-out bits and the flow still classifies. Payload-agnostic, scaling
    to NUM_FLOWS. SW builds the mask (relaxing modifier/match bits) + a collision-
-   free seed. Data-plane precedence map > hash > field.
+   free seed. Data-plane precedence map > hash > field. The key is folded with
+   CRC-32 before the multiply (a plain XOR let field differences cancel), and
+   the table has a `WAYS` entries-per-bucket parameter (default 1) for denser
+   packing later.
 6. **[DONE]** Compiler: `classify: header` → hash entries (collision-free seed
    search); punt/forward → field comparators + rules; structured TEST_RX → map.
 

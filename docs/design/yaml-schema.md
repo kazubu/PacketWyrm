@@ -254,6 +254,9 @@ flows:
                                      #            the compiler finds a collision-
                                      #            free hash seed. (Punt/forward use
                                      #            the field+UDF classifier.)
+                                     #            Needs a bitstream with the CRC-32
+                                     #            hash table (capability HASH_GEOM);
+                                     #            an older one is refused at load.
 
     match:                           # optional: narrow the RX match for masked
       udp_dst: 0xff00                # field-comparator matching. bitwise mask

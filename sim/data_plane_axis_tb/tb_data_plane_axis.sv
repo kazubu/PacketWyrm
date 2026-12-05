@@ -291,6 +291,7 @@ module tb_data_plane_axis;
         .hash_mask_i      (hash_mask),
         .hash_wr_en_i     (hash_wr_en),
         .hash_wr_index_i  (hash_wr_index),
+        .hash_wr_way_i    (1'b0),
         .hash_wr_valid_i  (hash_wr_valid),
         .hash_wr_key_i    (hash_wr_key),
         .hash_wr_lfid_i   (hash_wr_lfid),
@@ -546,8 +547,14 @@ module tb_data_plane_axis;
     // Hash exact classifier: compute the bucket with the same hash as the DUT
     // (11 masked words). k is the already-masked 352-bit key.
     function automatic logic [HIDX_W-1:0] hash_idx(input logic [351:0] k);
-        logic [31:0] k32, prod; k32 = 0;
-        for (int i = 0; i < 11; i++) k32 ^= k[i*32 +: 32];
+        // fold = CRC-32 (reflected 0xEDB88320, init/xorout all-ones, key bit 0 first)
+        logic [31:0] k32, prod; logic crc_fb;
+        k32 = 32'hFFFF_FFFF;
+        for (int i = 0; i < 352; i++) begin
+            crc_fb = k32[0] ^ k[i];
+            k32    = {1'b0, k32[31:1]} ^ (crc_fb ? 32'hEDB8_8320 : 32'h0);
+        end
+        k32  = ~k32;
         prod = k32 * (hash_seed | 32'd1);
         return prod[31 -: HIDX_W];
     endfunction

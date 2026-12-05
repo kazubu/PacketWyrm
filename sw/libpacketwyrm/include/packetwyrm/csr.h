@@ -19,6 +19,10 @@ enum {
     PWFPGA_REG_NUM_LOGICAL_IFS      = 0x001c,
     PWFPGA_REG_NUM_CLASSIFIER       = 0x0020,
     PWFPGA_REG_NUM_HIST_BINS        = 0x0024,
+    /* Hash exact-table geometry (read-only; valid when CAPABILITIES has
+     * PWFPGA_CAP_HASH_GEOM): [7:0] log2(buckets), [15:8] entries per bucket,
+     * [23:16] fold id (PWFPGA_HASH_FOLD_*). */
+    PWFPGA_REG_HASH_GEOM            = 0x0028,
 
     PWFPGA_REG_GLOBAL_CONTROL       = 0x0100,
     PWFPGA_REG_GLOBAL_STATUS        = 0x0104,
@@ -135,11 +139,25 @@ enum {
  * control word @+0x2C {[31] valid, [lfw-1:0] local_flow_id} commits. A GLOBAL
  * key mask (PWFPGA_WIN_HASH_MASK, 11 words) is ANDed in before hashing + verify
  * -- mask out a field/bits the generator randomizes so the flow still classes. */
-#define PWFPGA_HASH_DEPTH          128u
+#define PWFPGA_HASH_DEPTH          128u   /* buckets */
+#define PWFPGA_HASH_WAYS           1u     /* entries per bucket (power of two) */
+#define PWFPGA_HASH_SLOTS          (PWFPGA_HASH_DEPTH * PWFPGA_HASH_WAYS)
+#define PWFPGA_HASH_WINDOW_SLOTS   128u   /* 0x3000..0x4FFF holds 128 x 64 B */
 #define PWFPGA_HASH_KEY_WORDS      11u
+/* An entry's slot in the window: bucket * WAYS + way. */
+#define PWFPGA_HASH_SLOT(bucket, way)    ((bucket) * PWFPGA_HASH_WAYS + (way))
 #define PWFPGA_HASH_KEY_WORD(base, i, w) ((base) + (i) * 64u + (w) * 4u)
 #define PWFPGA_HASH_CTRL(base, i)        ((base) + (i) * 64u + 0x2Cu)
 #define PWFPGA_HASH_CTRL_VALID           (1u << 31)
+/* PWFPGA_REG_HASH_GEOM fields + the geometry this library compiles for. */
+#define PWFPGA_HASH_FOLD_XOR             0u   /* pre-HASH_GEOM bitstreams (no register) */
+#define PWFPGA_HASH_FOLD_CRC32           1u
+#define PWFPGA_HASH_GEOM_LOG2_DEPTH(g)   ((g) & 0xFFu)
+#define PWFPGA_HASH_GEOM_WAYS(g)         (((g) >> 8) & 0xFFu)
+#define PWFPGA_HASH_GEOM_FOLD(g)         (((g) >> 16) & 0xFFu)
+#define PWFPGA_HASH_LOG2_DEPTH           7u   /* log2(PWFPGA_HASH_DEPTH) */
+#define PWFPGA_HASH_GEOM_EXPECTED \
+    ((PWFPGA_HASH_FOLD_CRC32 << 16) | (PWFPGA_HASH_WAYS << 8) | PWFPGA_HASH_LOG2_DEPTH)
 #define PWFPGA_HASH_MASK_WORD(base, w)   ((base) + (w) * 4u)
 /* Comparator source selectors (pw_field_classifier src_lane). 32-bit lanes. */
 enum pwfpga_fc_src {
@@ -243,6 +261,11 @@ enum {
      * decodes the old layout and MUST NOT be programmed by this library (and a
      * bitstream with it ignores old-layout rows: no row magic -> never valid). */
     PWFPGA_CAP_FLOW_TEMPLATE      = 1u << 7,
+    /* The hash exact table (classify: header) folds its key with CRC-32 and
+     * reports its geometry in PWFPGA_REG_HASH_GEOM. A bitstream without this
+     * bit XOR-folds the key: this library would compute different buckets, so
+     * it MUST NOT program header-classified flows into it. */
+    PWFPGA_CAP_HASH_GEOM          = 1u << 8,
 };
 
 /* Classifier actions. */

@@ -1422,8 +1422,254 @@ static void test_header_classify_mask_collision(void) {
     /* both flows differ only in src port, which is randomized + masked out ->
      * identical masked keys -> compile rejects with PW_E_INVAL. */
     PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strcmp(d.path, "card[0].hash") == 0);
+    PW_ASSERT(strstr(d.message, "flows 1 and 2 are indistinguishable") != NULL);
     pw_program_free(prog);
     pw_config_free(cfg);
+}
+
+/* The hash fold is CRC-32 (zlib crc32 over the 11 key words as little-endian
+ * bytes), identical to the RTL: a known key must land in the bucket that value
+ * gives. tb_hash_classifier pins the RTL to the same zlib numbers. */
+static void test_header_classify_fold_is_crc32(void) {
+    const char *yaml =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n"
+        "  - id: 1\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50001 }\n"
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n";
+    struct pw_config *cfg = pw_config_new();
+    struct pw_diag d = {0};
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    const struct pw_card_program *cp = &prog->per_card[0];
+    PW_ASSERT_EQ(cp->n_hash_entries, 1u);
+    /* key = {dst c0000202, src c0000201, ports c000c351, 0800, proto 17}:
+     * zlib crc32 = 0x654e971e; first seed 0x9e3779b2 -> (crc * (seed|1)) >> 25. */
+    PW_ASSERT_EQ(cp->hash_seed, 0x9E3779B2u);
+    PW_ASSERT_EQ(cp->hash_entries[0].index, (uint16_t)((0x654E971Eu * 0x9E3779B3u) >> 25));
+    PW_ASSERT_EQ(cp->hash_entries[0].way, 0u);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+}
+
+/* Header-classify flows whose fields are numbered together -- the shape that
+ * made the old XOR fold collapse many flows onto one value (the source address
+ * and the destination port both carry the flow number, or two addresses do) --
+ * must all be placed, each in its own table slot. */
+static void seq_flows_yaml(char *buf, size_t n, int kind) {
+    size_t o = (size_t)snprintf(buf, n,
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n");
+    for (int i = 0; i < 32 && o < n; i++) {
+        char src[32], dst[32]; unsigned dport;
+        if (kind == 0)      { snprintf(src, sizeof src, "192.0.2.%d", i);     snprintf(dst, sizeof dst, "198.51.100.2"); dport = 1000u + (unsigned)i; }
+        else if (kind == 1) { snprintf(src, sizeof src, "10.0.%d.1", i);      snprintf(dst, sizeof dst, "10.1.%d.1", i); dport = 50001u; }
+        else                { snprintf(src, sizeof src, "192.0.2.%d", 1 + i); snprintf(dst, sizeof dst, "198.51.100.2"); dport = 1000u + (unsigned)i; }
+        o += (size_t)snprintf(buf + o, n - o,
+            "  - id: %d\n"
+            "    classify: header\n"
+            "    tx_global_port: 0\n    rx_global_port: 1\n"
+            "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+            "    ipv4: { src: \"%s\", dst: \"%s\" }\n"
+            "    udp:  { src_port: 49152, dst_port: %u }\n"
+            "    traffic: { frame_len: 256, rate_bps: 100000000 }\n",
+            i + 1, src, dst, dport);
+    }
+}
+static void test_header_classify_sequential_flows(void) {
+    static char yaml[16384];
+    for (int kind = 0; kind < 3; kind++) {
+        seq_flows_yaml(yaml, sizeof yaml, kind);
+        struct pw_config *cfg = pw_config_new();
+        struct pw_diag d = {0};
+        PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+        struct pw_program *prog = pw_program_new();
+        PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+        const struct pw_card_program *cp = &prog->per_card[0];
+        PW_ASSERT_EQ(cp->n_hash_entries, 32u);
+        unsigned char used[PWFPGA_HASH_SLOTS];
+        memset(used, 0, sizeof used);
+        unsigned clash = 0;
+        for (size_t i = 0; i < cp->n_hash_entries; i++) {
+            PW_ASSERT(cp->hash_entries[i].index < PWFPGA_HASH_DEPTH);
+            PW_ASSERT(cp->hash_entries[i].way < PWFPGA_HASH_WAYS);
+            unsigned slot = PWFPGA_HASH_SLOT(cp->hash_entries[i].index, cp->hash_entries[i].way);
+            if (used[slot]) clash++;
+            used[slot] = 1;
+        }
+        PW_ASSERT_EQ(clash, 0u);
+        pw_program_free(prog);
+        pw_config_free(cfg);
+    }
+}
+
+/* More flows with the SAME fold than a bucket has entries cannot be placed by
+ * any seed (the seed only scales the fold). With CRC-32 that takes a
+ * constructed pair -- here two IPv6 destinations that differ by the CRC
+ * generator polynomial -- and the compiler must name both flows by the id the
+ * user wrote instead of failing with an empty message after the seed search. */
+static void fold_pair_yaml(char *buf, size_t n, const char *dst2, const char *extra) {
+    snprintf(buf, n,
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n"
+        "  - id: 11\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv6: { src: \"2001:db8:1::1\", dst: \"2001:db8:2::2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50001 }\n"
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n"
+        "  - id: 22\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:03\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv6: { src: \"2001:db8:1::1\", dst: \"%s\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50001 }\n"
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n"
+        "%s", dst2, extra ? extra : "");
+}
+static void test_header_classify_fold_collision(void) {
+    char yaml[2048];
+    /* ::1:db71:643 = ::2 ^ the generator (33 bits from key bit 0): same CRC-32. */
+    fold_pair_yaml(yaml, sizeof yaml, "2001:db8:2::1:db71:643", NULL);
+    struct pw_config *cfg = pw_config_new();
+    struct pw_diag d = {0};
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    memset(&d, 0, sizeof d);
+#if PWFPGA_HASH_WAYS == 1
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT_EQ(d.code, PW_E_INVAL);
+    PW_ASSERT(strcmp(d.path, "card[0].hash") == 0);
+    PW_ASSERT(strstr(d.message, "flows 11 and 22") != NULL);       /* user ids, not slots */
+    PW_ASSERT(strstr(d.message, "same CRC-32") != NULL);
+    PW_ASSERT(strstr(d.message, "classify: map") != NULL);
+    PW_ASSERT(strlen(d.message) < sizeof d.message - 1);            /* not truncated */
+#else
+    /* A wider bucket holds the pair: same bucket, different ways. */
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    PW_ASSERT_EQ(prog->per_card[0].hash_entries[0].index, prog->per_card[0].hash_entries[1].index);
+    PW_ASSERT(prog->per_card[0].hash_entries[0].way != prog->per_card[0].hash_entries[1].way);
+#endif
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* One address bit further the folds differ and the pair compiles. */
+    fold_pair_yaml(yaml, sizeof yaml, "2001:db8:2::1:db71:642", NULL);
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    PW_ASSERT_EQ(prog->per_card[0].n_hash_entries, 2u);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+#if PWFPGA_HASH_WAYS == 1
+    /* A third, unrelated flow does not hide the colliding pair. */
+    fold_pair_yaml(yaml, sizeof yaml, "2001:db8:2::1:db71:643",
+        "  - id: 33\n"
+        "    classify: header\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:05\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.9\", dst: \"198.51.100.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 2000 }\n"
+        "    traffic: { frame_len: 256, rate_bps: 100000000 }\n");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    prog = pw_program_new();
+    memset(&d, 0, sizeof d);
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "flows 11 and 22") != NULL);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+#endif
+}
+
+/* classify: header entries are placed with this library's hash. A bitstream
+ * that folds the key differently (no HASH_GEOM capability) or reports another
+ * table geometry would silently match nothing, so programming them is refused;
+ * a program WITHOUT hash entries does not depend on it. */
+static pw_status nogeom_card_info(void *ctx, struct pw_card_info *out) {
+    (void)ctx;
+    if (!out) return PW_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->num_local_ports = PW_PORTS_PER_CARD;
+    out->num_local_flows = 32;
+    out->capabilities    = 0xAD;  /* template bitstream with the XOR-fold hash table */
+    return PW_OK;
+}
+static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
+    (void)ctx;
+    if (!out) return PW_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->num_local_ports = PW_PORTS_PER_CARD;
+    out->num_local_flows = 32;
+    out->capabilities    = 0x1AD;
+    return PW_OK;
+}
+static pw_status (*orig_fake_read32)(void *, uint32_t, uint32_t *);
+static pw_status other_geom_read32(void *ctx, uint32_t off, uint32_t *out) {
+    if (off == PWFPGA_REG_HASH_GEOM) { *out = (PWFPGA_HASH_FOLD_CRC32 << 16) | (2u << 8) | 6u; return PW_OK; }
+    return orig_fake_read32(ctx, off, out);
+}
+static void test_program_hash_geometry(void) {
+    struct pw_card_backend b;
+    PW_ASSERT_EQ(pw_fake_backend_open("0000:03:00.0", &b), PW_OK);
+    struct pw_fc_hash_entry he = {0};
+    he.index = 5; he.way = 0; he.local_flow_id = 3; he.key_word[0] = 0xC0000202u;
+    struct pw_card_program cp = {0};
+    cp.card_id = 0; cp.hash_entries = &he; cp.n_hash_entries = 1; cp.hash_seed = 0x9E3779B2u;
+    for (int w = 0; w < 11; w++) cp.hash_mask[w] = 0xFFFFFFFFu;
+
+    /* The stock fake reports HASH_GEOM + the expected geometry. */
+    struct pw_diag d = {0};
+    PW_ASSERT_EQ(pw_program_card_tables_diag(b.ops, b.ctx, &cp, &d), PW_OK);
+
+    /* XOR-fold bitstream: refused, with the reason. */
+    struct pw_card_backend_ops old = *b.ops;
+    old.card_info = nogeom_card_info;
+    memset(&d, 0, sizeof d);
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&old, b.ctx, &cp, &d), PW_E_BACKEND);
+    PW_ASSERT(strstr(d.message, "HASH_GEOM") != NULL);
+    PW_ASSERT(strstr(d.message, "classify: map") != NULL);
+
+    /* ... but a program without hash entries still goes through on it. */
+    struct pw_card_program none = {0};
+    none.card_id = 0;
+    memset(&d, 0, sizeof d);
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&old, b.ctx, &none, &d), PW_OK);
+
+    /* Capability present but another geometry (2-way, 64 buckets): refused. */
+    struct pw_card_backend_ops other = *b.ops;
+    orig_fake_read32 = b.ops->read32;
+    other.card_info = geom_card_info;
+    other.read32    = other_geom_read32;
+    memset(&d, 0, sizeof d);
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&other, b.ctx, &cp, &d), PW_E_BACKEND);
+    PW_ASSERT(strstr(d.message, "geometry mismatch") != NULL);
+
+    /* An out-of-range way is rejected before any write. */
+    he.way = PWFPGA_HASH_WAYS;
+    PW_ASSERT_EQ(pw_program_card_tables(b.ops, b.ctx, &cp), PW_E_INVAL);
+    pw_card_backend_close(&b);
 }
 
 static void test_encap_flow_compiles(void) {
@@ -2748,6 +2994,10 @@ int main(void) {
         { "background_and_match_mask", test_background_and_match_mask },
         { "header_classify_compiles", test_header_classify_compiles },
         { "header_classify_mask_collision", test_header_classify_mask_collision },
+        { "header_classify_fold_collision", test_header_classify_fold_collision },
+        { "header_classify_fold_is_crc32", test_header_classify_fold_is_crc32 },
+        { "header_classify_sequential_flows", test_header_classify_sequential_flows },
+        { "program_hash_geometry", test_program_hash_geometry },
         { "encap_flow_compiles", test_encap_flow_compiles },
         { "frame_templates", test_frame_templates },
         { "frame_template_rejects", test_frame_template_rejects },

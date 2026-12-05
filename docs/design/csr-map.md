@@ -37,6 +37,9 @@ field bit definitions are owned by the `fpga/as02mc04/` sources and the matching
 0x001c  num_logical_interfaces R     classifier punt-tag depth
 0x0020  num_classifier_entries R
 0x0024  num_histogram_bins     R     per-flow latency histogram bins
+0x0028  hash_geometry          R     hash exact table (valid when CAP_HASH_GEOM):
+                                     [7:0] log2(buckets), [15:8] entries per
+                                     bucket, [23:16] fold id (1 = CRC-32)
 0x0028  capability_ext         R     reserved for future bits
 ```
 
@@ -176,13 +179,20 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
 # Hash exact table (pw_hash_classifier): header-keyed high-count TEST_RX. Bucket
 # = multiply-shift hash of an 11-word (masked) key {l3_dst,l3_src,l4_dst,l4_src,
 # vlan,ethertype,proto}; full-key verify on read. A global key mask is ANDed in
-# before hash + verify (mask out randomized/unwanted bits). SW finds a
-# collision-free seed + writes mem[bucket].
+# before hash + verify (mask out randomized/unwanted bits). The key is folded to
+# 32 bits with CRC-32 (zlib crc32 over the words as little-endian bytes), then
+# bucket = (fold * (seed|1)) >> (32 - log2 buckets). SW finds a seed that puts at
+# most HASH_WAYS keys in a bucket and writes each entry's slot. The geometry
+# (buckets, entries per bucket, fold) is readable at 0x0028; SW refuses to
+# program entries into a bitstream that reports another one.
 0x2f00..0x2f2b  hash_key_mask     RW    11 words: global key mask (word w @+w*4)
 0x2ffc          hash_seed         RW    hash multiplier seed (odd-forced in HW)
-0x3000..0x4fff  hash_table        HASH_DEPTH(128) x 64 B: key word w @+w*4
+0x3000..0x4fff  hash_table        128 entry slots x 64 B: key word w @+w*4
                                   (w=0..10), control {[31]valid,[lfw-1:0]lfid}
-                                  @+0x2C (commit). Indexed by the SW bucket.
+                                  @+0x2C (commit). slot = bucket * HASH_WAYS +
+                                  way; HASH_DEPTH(128) buckets x HASH_WAYS(1)
+                                  must fit the 128 slots (64 x 2, 32 x 4 also do;
+                                  more entries need a larger window).
 0x5000..0x9fff  flow_table_window         (32 rows @640 B; commit @+0x4FFC = 0x9FFC)
 0xa000..0xbfff  histogram_window          (per-flow @128 B = 16 bins; live read)
 0xc000..0xffff  stats_snapshot_window     (trigger @+0x3FFC, clear @+0x3FF8,
@@ -212,9 +222,10 @@ The former SLOW_RX/TX placeholders (0x8000 / 0x9000) were reclaimed.
 |   5 | CAP_HAS_MIRROR        | classifier `MIRROR_TO_HOST` implemented  |
 |   6 | CAP_HAS_PUNT          | (retired) CSR-window punt RX + TX-inject |
 |   7 | CAP_FLOW_TEMPLATE     | flow window uses the template + patch row format |
+|   8 | CAP_HASH_GEOM         | hash table folds with CRC-32 and reports its geometry at 0x0028 |
 
 > **Note:** the Phase 3 board top advertises `PW_PHASE3_CAPABILITIES`
-> = `0x0000_00AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE). `CAP_HAS_DMA`
+> = `0x0000_01AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM). `CAP_HAS_DMA`
 > replaces the retired `CAP_HAS_PUNT`: the slow path is now the PCIe-DMA
 > engine `pw_dma_slowpath` (XDMA AXI-Stream), not the CSR-window punt/inject
 > pair. MSI-X / cross-card timestamp sync stay clear. Software selects the
