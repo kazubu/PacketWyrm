@@ -228,6 +228,7 @@ module pwfpga_top_phase3 #(
     logic [63:0] inj_td_w;  logic [7:0] inj_tk_w;
     logic        inj_tv_w,  inj_tr_w,  inj_tl_w;
     logic [3:0]  inj_eg_w;
+    logic [63:0] inj_tx_ts_w;   // inject TX timestamp (latched in pw_dma_slowpath)
 
     pw_csr_full #(
         .ADDR_W          (ADDR_W),
@@ -241,7 +242,8 @@ module pwfpga_top_phase3 #(
         .NUDF            (NUM_UDF),
         .NRULE           (NUM_RULE),
         .HASH_DEPTH      (HASH_DEPTH),
-        .HASH_WAYS       (HASH_WAYS)
+        .HASH_WAYS       (HASH_WAYS),
+        .INJ_TS_EXT      (1'b1)
     ) u_csr (
         .s_axi_aclk          (clk),
         .s_axi_aresetn       (rst_n),
@@ -263,6 +265,7 @@ module pwfpga_top_phase3 #(
         .s_axi_rvalid        (s_axi_rvalid),
         .s_axi_rready        (s_axi_rready),
         .timestamp_i         (timestamp_i),
+        .inj_tx_ts_i         (inj_tx_ts_w),
         .global_control_o    (),
         .error_status_set_i  (32'h0),
         // Live LED/health readback (same clk domain, no CDC) + SYSMON telemetry.
@@ -371,7 +374,7 @@ module pwfpga_top_phase3 #(
     // (pw_inject_tx_window / pw_punt_rx_window), lifting the 512 B/2048 B frame
     // ceiling to jumbo. Bridges the 256 b @ axi_clk XDMA H2C/C2H streams to the
     // 64 b @ dp_clk (=clk) data-plane inject/punt AXIS (async CDC + width conv +
-    // 8-byte in-band metadata header). See docs/design/dma-slow-path.md (A2).
+    // 8-byte in-band metadata header, plus an rx_ts trailer on punt). See docs/design/dma-slow-path.md (A2).
     //   H2C (host->FPGA) -> inject: drives inj_*_w into the data plane.
     //   punt (data plane m_axis_punt) -> C2H (FPGA->host).
     pw_dma_slowpath #(
@@ -402,6 +405,8 @@ module pwfpga_top_phase3 #(
         // see pw_dma_slowpath); it is reset by dp_fifo_rst = power-on only.
         .dp_rst        (~rst_n | dp_soft_rst_w),
         .dp_fifo_rst   (~rst_n),
+        .timestamp_i   (timestamp_i),
+        .inj_tx_ts_o   (inj_tx_ts_w),
         // inject out -> data-plane inject AXIS (egress selected per-frame)
         .m_inj_tdata   (inj_td_w),
         .m_inj_tkeep   (inj_tk_w),

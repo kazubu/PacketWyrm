@@ -29,6 +29,18 @@ static void set_mac(uint8_t *d, uint64_t v) {
 }
 static void be16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = v & 0xff; }
 
+static uint64_t read_tx_ts(const struct pw_card_backend_ops *o, void *ctx) {
+    uint32_t lo = 0, hi = 0, hi2 = 0;
+    if (!o->read32) return 0;
+    /* two 32-bit reads: re-read the high half so a latch between them is seen */
+    do {
+        o->read32(ctx, PWFPGA_REG_INJECT_TX_TS_HIGH, &hi);
+        o->read32(ctx, PWFPGA_REG_INJECT_TX_TS_LOW,  &lo);
+        o->read32(ctx, PWFPGA_REG_INJECT_TX_TS_HIGH, &hi2);
+    } while (hi != hi2);
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <bdf>\n", argv[0]); return 2; }
     const char *bdf = argv[1];
@@ -79,17 +91,19 @@ int main(int argc, char **argv) {
     printf("inject %zu-byte UDP/0x%04x frame out egress 0 (PUNT back on ingress 1, lif=0x%x)\n",
            n, UDP_DST, LIF);
 
+    /* Egress (TX) wire timestamp of the injected frame (servo-facing). The FPGA
+     * latches it when the frame's first beat leaves for the MAC, a little after
+     * slow_path_tx() returns, so wait for the register to move off the value
+     * it held before this inject. */
+    uint64_t tx_ts_before = read_tx_ts(o, be.ctx);
+
     pw_status tr = o->slow_path_tx(be.ctx, f, n, 0 /*lif unused*/, 0 /*egress 0*/);
     if (tr != PW_OK) { fprintf(stderr, "slow_path_tx failed: %d\n", (int)tr); return 1; }
 
-    /* Egress (TX) wire timestamp of the injected frame (servo-facing). */
-    uint64_t tx_ts = 0;
-    if (o->read32) {
-        uint32_t lo = 0, hi = 0;
-        o->read32(be.ctx, PWFPGA_REG_INJECT_TX_TS_LOW,  &lo);
-        o->read32(be.ctx, PWFPGA_REG_INJECT_TX_TS_HIGH, &hi);
-        tx_ts = (uint64_t)lo | ((uint64_t)hi << 32);
-    }
+    uint64_t tx_ts = tx_ts_before;
+    for (long s = 0; s < 1000000L && tx_ts == tx_ts_before; s++)
+        tx_ts = read_tx_ts(o, be.ctx);
+    int tx_ts_new = (tx_ts != tx_ts_before);
 
     /* Drain the looped-back copy + its RX wire timestamp. */
     uint8_t rx[2048]; uint32_t got_lif = 0; int rn = 0; uint64_t rx_ts = 0;
@@ -116,10 +130,10 @@ int main(int argc, char **argv) {
     /* Servo-facing timestamps: egress (inject) + ingress (punt). On one card
      * both use the same counter, so the looped frame's rx_ts must exceed its
      * tx_ts by the loopback latency. */
-    int ts_ok = (tx_ts != 0) && (rx_ts > tx_ts);
-    printf("timestamps: tx_ts=%llu rx_ts=%llu (rx-tx=%lld) ts_ok=%d\n",
-           (unsigned long long)tx_ts, (unsigned long long)rx_ts,
-           (long long)(rx_ts - tx_ts), ts_ok);
+    int ts_ok = tx_ts_new && (tx_ts != 0) && (rx_ts > tx_ts);
+    printf("timestamps: tx_ts=%llu%s rx_ts=%llu (rx-tx=%lld) ts_ok=%d\n",
+           (unsigned long long)tx_ts, tx_ts_new ? "" : " (not updated by this inject)",
+           (unsigned long long)rx_ts, (long long)(rx_ts - tx_ts), ts_ok);
     printf("RESULT: %s\n", (len_ok && lif_ok && data_ok && ts_ok) ? "PASS" : "FAIL");
 
     pw_card_backend_close(&be);

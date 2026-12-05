@@ -187,6 +187,7 @@ module tb_csr_full;
         .s_axi_rvalid   (rvalid),
         .s_axi_rready   (rready),
         .timestamp_i    (ts),
+        .inj_tx_ts_i    (64'h0),
         .global_control_o    (),
         .error_status_set_i  (err_set),
         .status_err_i        (1'b0),

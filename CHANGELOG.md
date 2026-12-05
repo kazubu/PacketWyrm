@@ -8,6 +8,35 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
+
+**Needs a new bitstream for the timestamps** (capabilities unchanged, `0x1AD`).
+Old and new host software and bitstreams interoperate in every combination;
+only the timestamps need both sides new.
+
+- **Punt RX and inject TX wire timestamps work again with the DMA slow path.**
+  They had read 0 since the CSR punt/inject windows were replaced by XDMA
+  (`pw_phase3_inject` failed its `ts_ok` check). `pw_dma_slowpath` now appends
+  the punt `rx_ts` as an 8-byte trailer after each frame (header byte 7 bit 0
+  flags it; the frame's last beat is padded to 8 bytes with zeros) and latches
+  the inject TX timestamp at the frame's first payload beat, read at
+  `inject_tx_ts_lo/hi`. `slow_path_rx()` returns the trailer through
+  `out_rx_ts`. `pw_phase3_inject` waits for the TX timestamp register to change
+  instead of reading it once right after the transfer.
+- `pw_phase3_punt` now requires the RX timestamps to be non-zero and strictly
+  increasing; its "monotonic" check used to pass on all-zero stamps, which is
+  how the missing timestamps went unnoticed.
+- **`pktwyrm firmware update --boot` no longer reports "card did not
+  re-enumerate" after a successful reload.** `pw_vfio_bind()` built its sysfs
+  paths from the BDF as typed, so the short form (`--card 07:00.0`) never
+  re-bound the freshly rescanned device. It now normalizes the BDF like the
+  rest of the library; the command also retries the re-open for a few seconds.
+- **Removed `pw_sfp_test`.** It was the Phase 2 loopback check and wrote the
+  Phase 2 register addresses directly; on a Phase 3 bitstream those addresses
+  belong to the slice-classifier window. `pw_phase3_loopback` / `pw_rfc2544`
+  cover the same ground.
+- `pw_tcp_syn`: format-string warning fixed.
+
 ### Changed (header-classify hash table: CRC-32 fold, entries-per-bucket parameter)
 
 **Needs a new bitstream.** Phase 3 capabilities are now `0x1AD` (new bit

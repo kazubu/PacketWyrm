@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
     const struct pw_card_backend_ops *o = be.ops;
     if (!o->slow_path_tx) { fprintf(stderr, "backend lacks slow_path_tx\n"); return 1; }
 
-    printf("TCP SYN x%d -> %u.%u.%u.%u:%u out egress %u (slow-path inject)\n",
+    printf("TCP SYN x%ld -> %u.%u.%u.%u:%u out egress %u (slow-path inject)\n",
            count, (dst_ip>>24)&0xff,(dst_ip>>16)&0xff,(dst_ip>>8)&0xff,dst_ip&0xff,
            dst_port, egress);
 

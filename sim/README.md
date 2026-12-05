@@ -4,7 +4,7 @@ SystemVerilog testbenches driven by Verilator. The full sweep:
 
 ```sh
 cd sim
-make sim_all       # all 19 testbenches; ~441 assertions total
+make sim_all       # every testbench target (the list is `sim_all` in the Makefile)
 make wave          # rebuild sim with FST tracing -> sim_build/data_plane.fst
 make clean
 ```

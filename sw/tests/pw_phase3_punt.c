@@ -114,7 +114,9 @@ int main(int argc, char **argv) {
             if (n >= 60)        len_ok++;     /* a full test frame is well over 60 B */
             if ((size_t)n < min_len) min_len = (size_t)n;
             if ((size_t)n > max_len) max_len = (size_t)n;
-            if (got > 1 && rx_ts < prev_ts) ts_mono = 0;   /* RX timestamps must advance */
+            /* RX wire timestamps must be present and advance frame to frame
+             * (all-zero stamps used to pass this check unnoticed). */
+            if (rx_ts == 0 || (got > 1 && rx_ts <= prev_ts)) ts_mono = 0;
             prev_ts = rx_ts;
             if (got <= 4)
                 printf("  frame %d: %d bytes, lif=0x%x, rx_ts=%llu, first=%02x%02x%02x%02x\n",

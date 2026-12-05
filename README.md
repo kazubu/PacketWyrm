@@ -208,7 +208,6 @@ first (it holds the device).
 | Tool                 | What it does                                                        |
 |----------------------|---------------------------------------------------------------------|
 | `pw_card_probe`      | Read + verify the identity block (device_id / version / build / git). |
-| `pw_sfp_test`        | SFP+ link / block-lock status check.                                |
 | `pw_phase3_loopback` | Program one flow, loop SFP0<->SFP1 over a DAC, report loss/latency. |
 | `pw_phase3_forward`  | Validate the SAF `FORWARD_PORT` path; `[fwd_egress]` picks the port. |
 | `pw_phase3_punt`     | Validate the PUNT/slow-path: punt frames to the host, check lif + length. |

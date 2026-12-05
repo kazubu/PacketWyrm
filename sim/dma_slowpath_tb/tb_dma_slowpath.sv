@@ -3,7 +3,9 @@
 //   1. inject: push an H2C frame (256 b, first 8 B = {egress} header + payload);
 //      expect the header stripped, payload on m_inj (64 b), egress latched.
 //   2. punt: push an s_punt frame (64 b + tuser); expect an 8 B header beat
-//      ({lif_id,ingress}) prepended, then the payload, on m_c2h (256 b).
+//      ({lif_id,ingress,byte_len,flags}) prepended, then the payload padded to
+//      a whole beat, then an 8 B rx_ts trailer, on m_c2h (256 b).
+//   Also: the inject TX timestamp latched at the first payload beat.
 `timescale 1ns / 1ps
 `default_nettype none
 
@@ -29,6 +31,13 @@ module tb_dma_slowpath;
     logic [DP-1:0] s_punt_tdata; logic [DP/8-1:0] s_punt_tkeep;
     logic s_punt_tvalid, s_punt_tlast; wire s_punt_tready; logic [99:0] s_punt_tuser;
 
+    // free-running timestamp counter + the inject TX timestamp under test
+    logic [63:0] ts = 64'h0000_0001_0000_0000;
+    always @(posedge dp_clk) ts <= ts + 64'd1;
+    wire [63:0] inj_tx_ts;
+    logic [63:0] inj_sof_ts;       // counter value at each inject frame's first beat
+    logic        inj_sof = 1;
+
     // PORT_COUNT=8: existing scenarios use egress ids 2/3/5 (valid), the
     // invalid-egress scenario uses ids >= 8.
     pw_dma_slowpath #(.PORT_COUNT(8)) dut (
@@ -38,6 +47,7 @@ module tb_dma_slowpath;
         .m_c2h_tdata(m_c2h_tdata), .m_c2h_tkeep(m_c2h_tkeep),
         .m_c2h_tvalid(m_c2h_tvalid), .m_c2h_tready(m_c2h_tready), .m_c2h_tlast(m_c2h_tlast),
         .dp_clk(dp_clk), .dp_rst(dp_rst), .dp_fifo_rst(dp_fifo_rst),
+        .timestamp_i(ts), .inj_tx_ts_o(inj_tx_ts),
         .m_inj_tdata(m_inj_tdata), .m_inj_tkeep(m_inj_tkeep),
         .m_inj_tvalid(m_inj_tvalid), .m_inj_tready(m_inj_tready), .m_inj_tlast(m_inj_tlast),
         .m_inj_egress(m_inj_egress),
@@ -61,6 +71,8 @@ module tb_dma_slowpath;
             for (int b = 0; b < DP/8; b++)
                 if (m_inj_tkeep[b]) inj_bytes.push_back(m_inj_tdata[b*8 +: 8]);
             inj_egr_seen = m_inj_egress;
+            if (inj_sof) inj_sof_ts = ts;
+            inj_sof = m_inj_tlast;
             if (m_inj_tlast) inj_frames++;
         end
     end
@@ -135,10 +147,12 @@ module tb_dma_slowpath;
             for (int i = 0; i < 16; i++) if (inj_bytes[i] != 8'(i+1)) ok = 0;
             check("inject: payload bytes correct", ok);
         end
+        check("inject: TX timestamp = counter at the first payload beat",
+              inj_tx_ts == inj_sof_ts && inj_tx_ts != 64'd0);
 
         // ---- Test 2: punt one frame ----
         // s_punt frame: 16 bytes payload over two 64-b beats; tuser lif=0x1234, ingress=1
-        s_punt_tuser = {64'd0, 4'd1, 32'h0000_1234};  // {rx_ts, ingress[3:0], lif_id[31:0]}
+        s_punt_tuser = {64'h1122_3344_5566_7788, 4'd1, 32'h0000_1234};  // {rx_ts, ingress[3:0], lif_id[31:0]}
         begin
             // Drive beats on the negedge (mid-cycle) and advance only when the
             // always@(posedge) accept-counter confirms the beat was consumed --
@@ -157,9 +171,9 @@ module tb_dma_slowpath;
         end
         repeat (400) @(posedge axi_clk);
         check("punt: one frame emitted", c2h_frames == 1);
-        // expect 8 (header) + 16 (payload) = 24 bytes
-        check("punt: 24 bytes (8 hdr + 16 payload)", c2h_bytes.size() == 24);
-        if (c2h_bytes.size() == 24) begin
+        // expect 8 (header) + 16 (payload) + 8 (rx_ts trailer) = 32 bytes
+        check("punt: 32 bytes (8 hdr + 16 payload + 8 rx_ts)", c2h_bytes.size() == 32);
+        if (c2h_bytes.size() == 32) begin
             // header: lif_id[31:0] little-endian in bytes 0..3, ingress in byte 4
             logic [31:0] lif = {c2h_bytes[3],c2h_bytes[2],c2h_bytes[1],c2h_bytes[0]};
             check("punt: header lif_id = 0x1234", lif == 32'h0000_1234);
@@ -169,6 +183,11 @@ module tb_dma_slowpath;
                   ({c2h_bytes[6], c2h_bytes[5]}) == 16'd16);
             check("punt: payload byte[0]=0x01", c2h_bytes[8] == 8'h01);
             check("punt: payload byte[15]=0x10", c2h_bytes[23] == 8'h10);
+            check("punt: header flags = trailer present", c2h_bytes[7] == 8'h01);
+            check("punt: rx_ts trailer",
+                  {c2h_bytes[31], c2h_bytes[30], c2h_bytes[29], c2h_bytes[28],
+                   c2h_bytes[27], c2h_bytes[26], c2h_bytes[25], c2h_bytes[24]}
+                  == 64'h1122_3344_5566_7788);
         end
 
         // ---- Test 3: header-only H2C frame must be dropped, no FSM desync ----
@@ -213,7 +232,7 @@ module tb_dma_slowpath;
         // is the guard the summary review asked for (a max-length case here would
         // trip any host DMA-buffer cap that is < MAC max + header).
         c2h_bytes = {}; c2h_frames = 0;
-        s_punt_tuser = {64'd0, 4'd2, 32'h0000_00AA};  // lif=0xAA, ingress=2
+        s_punt_tuser = {64'hA5A5_0000_DEAD_BEEF, 4'd2, 32'h0000_00AA};  // lif=0xAA, ingress=2
         fork
             drive_punt(100);                          // 12 full beats + 4-byte tail
             begin : bp                                // backpressure the C2H sink
@@ -226,8 +245,8 @@ module tb_dma_slowpath;
         join
         repeat (200) @(posedge axi_clk);
         check("punt big: one frame emitted", c2h_frames == 1);
-        check("punt big: 108 bytes (8 hdr + 100 payload)", c2h_bytes.size() == 108);
-        if (c2h_bytes.size() == 108) begin
+        check("punt big: 120 bytes (8 hdr + 100 payload + 4 pad + 8 rx_ts)", c2h_bytes.size() == 120);
+        if (c2h_bytes.size() == 120) begin
             logic [31:0] lif = {c2h_bytes[3],c2h_bytes[2],c2h_bytes[1],c2h_bytes[0]};
             logic ok = 1;
             check("punt big: header lif = 0xAA", lif == 32'h0000_00AA);
@@ -236,6 +255,12 @@ module tb_dma_slowpath;
                   ({c2h_bytes[6], c2h_bytes[5]}) == 16'd100);
             for (int i = 0; i < 100; i++) if (c2h_bytes[8+i] != 8'(i & 8'hFF)) ok = 0;
             check("punt big: payload pattern intact under backpressure", ok);
+            check("punt big: pad bytes after the frame are zero",
+                  {c2h_bytes[111], c2h_bytes[110], c2h_bytes[109], c2h_bytes[108]} == 32'd0);
+            check("punt big: rx_ts trailer at 8 + roundup8(len)",
+                  {c2h_bytes[119], c2h_bytes[118], c2h_bytes[117], c2h_bytes[116],
+                   c2h_bytes[115], c2h_bytes[114], c2h_bytes[113], c2h_bytes[112]}
+                  == 64'hA5A5_0000_DEAD_BEEF);
         end
 
         // ---- Test 5: oversize punt frame is dropped without desync ----
@@ -251,8 +276,8 @@ module tb_dma_slowpath;
         drive_punt(24);                               // a normal frame right after
         repeat (300) @(posedge axi_clk);
         check("punt oversize: next frame emitted (no desync)", c2h_frames == 1);
-        check("punt oversize: next frame 32 bytes (8 hdr + 24)", c2h_bytes.size() == 32);
-        if (c2h_bytes.size() == 32)
+        check("punt oversize: next frame 40 bytes (8 hdr + 24 + 8 rx_ts)", c2h_bytes.size() == 40);
+        if (c2h_bytes.size() == 40)
             check("punt oversize: next byte_len = 24",
                   ({c2h_bytes[6], c2h_bytes[5]}) == 16'd24);
 
@@ -380,8 +405,8 @@ module tb_dma_slowpath;
             drive_punt(100);
             repeat (400) @(posedge dp_clk);
             check("soft reset: next frame delivered once", c2h_frames == c2h_base + 1);
-            check("soft reset: next frame is header + 100 bytes", c2h_bytes.size() == 108);
-            if (c2h_bytes.size() == 108) begin
+            check("soft reset: next frame is header + 100 bytes (+ pad, trailer)", c2h_bytes.size() == 120);
+            if (c2h_bytes.size() == 120) begin
                 logic ok = 1;
                 if ({c2h_bytes[3], c2h_bytes[2], c2h_bytes[1], c2h_bytes[0]} != 32'h0000_0777) ok = 0;
                 if ({c2h_bytes[6], c2h_bytes[5]} != 16'd100) ok = 0;
@@ -417,15 +442,15 @@ module tb_dma_slowpath;
                 s_punt_tuser = {64'h0, 4'd3, 32'h0000_0B00};
                 drive_punt(64);
                 repeat (300) @(posedge dp_clk);
-                if (c2h_frames != c2h_base + 2 || c2h_bytes.size() != (8 + 640) + (8 + 64)) begin
+                if (c2h_frames != c2h_base + 2 || c2h_bytes.size() != (16 + 640) + (16 + 64)) begin
                     $display("[FAIL] reset %0d cycles into the hand-off: %0d frames, %0d bytes (want 2, %0d)",
-                             at, c2h_frames - c2h_base, c2h_bytes.size(), (8 + 640) + (8 + 64));
+                             at, c2h_frames - c2h_base, c2h_bytes.size(), (16 + 640) + (16 + 64));
                     errors++;
                 end else begin
                     logic ok = 1;
                     for (int i = 0; i < 640; i++) if (c2h_bytes[8 + i] != 8'(i)) ok = 0;
-                    for (int i = 0; i < 64; i++)  if (c2h_bytes[656 + i] != 8'(i)) ok = 0;
-                    if ({c2h_bytes[6], c2h_bytes[5]} != 16'd640 || {c2h_bytes[654], c2h_bytes[653]} != 16'd64) ok = 0;
+                    for (int i = 0; i < 64; i++)  if (c2h_bytes[664 + i] != 8'(i)) ok = 0;
+                    if ({c2h_bytes[6], c2h_bytes[5]} != 16'd640 || {c2h_bytes[662], c2h_bytes[661]} != 16'd64) ok = 0;
                     if (!ok) begin $display("[FAIL] reset %0d cycles into the hand-off: frame contents", at); errors++; end
                 end
             end
@@ -455,8 +480,8 @@ module tb_dma_slowpath;
             drive_punt(96);
             repeat (300) @(posedge dp_clk);
             check("soft reset mid-receive: next frame delivered once, whole",
-                  c2h_frames == c2h_base + 1 && c2h_bytes.size() == 104);
-            if (c2h_bytes.size() == 104) begin
+                  c2h_frames == c2h_base + 1 && c2h_bytes.size() == 112);
+            if (c2h_bytes.size() == 112) begin
                 logic ok = 1;
                 for (int i = 0; i < 96; i++) if (c2h_bytes[8 + i] != 8'(i)) ok = 0;
                 check("soft reset mid-receive: next frame payload correct", ok);
@@ -519,9 +544,9 @@ module tb_dma_slowpath;
                     s_h2c_tvalid = 0; s_h2c_tlast = 0;
                 end
                 repeat (800) @(posedge dp_clk);
-                if (c2h_frames != cb + 1 || c2h_bytes.size() != 68 ||
+                if (c2h_frames != cb + 1 || c2h_bytes.size() != 80 ||
                     inj_frames != ib + 1 || inj_bytes.size() != 24) begin
-                    $display("[FAIL] after reset pattern %0d (parity %0d): punt %0d frame(s) / %0d bytes (want 1 / 68), inject %0d / %0d (want 1 / 24)",
+                    $display("[FAIL] after reset pattern %0d (parity %0d): punt %0d frame(s) / %0d bytes (want 1 / 80), inject %0d / %0d (want 1 / 24)",
                              pat, par, c2h_frames - cb, c2h_bytes.size(), inj_frames - ib, inj_bytes.size());
                     errors++;
                 end else begin

@@ -146,6 +146,10 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
   0x0d04  inject_info  W:[13:0]byte_len [19:16]egress_port
   0x0d08  inject_tx_ts_lo R: egress wire timestamp [31:0] (counter latched at the
   0x0d0c  inject_tx_ts_hi R: injected frame's first egress beat -- servo TX time)
+                           With the DMA slow path the frame is injected over
+                           XDMA H2C, not through this window; these two
+                           registers then report the latch in pw_dma_slowpath
+                           (first payload beat accepted by the TX arbiter).
   0x0d40  inject_data  W: frame word i at +i*4 (little-endian; up to 512 B)
 
 # Punt / slow-path RX window (FPGA -> host, BAR-polled; pw_punt_rx_window)
@@ -158,6 +162,9 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
   0x1014  punt_rx_ts_hi R: clock at the frame's SOF = true wire arrival, carried
                            through the RX FIFO; servo-facing PTP RX event time.
                            Same stamp the RX checker uses for wire-to-wire latency.)
+                           With the DMA slow path this window is retired (reads
+                           0); the same stamp travels as an 8-byte trailer after
+                           each punted frame on XDMA C2H (dma-slow-path.md §9).
   0x1020  punt_data    R: frame word i at +i*4 (little-endian; up to 2 KB)
 
 # Wide table windows (64 flows / 64 classifier rows max). The
