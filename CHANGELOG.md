@@ -8,6 +8,16 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (parser: index the held header by word offset)
+
+- **Parser stages A2 / B read "inner start + c" through a word index.** The
+  inner L3, L4 and payload starts are always 14 + 4·k bytes into the frame, so
+  the parser now carries k and selects among the reachable positions instead of
+  muxing over the whole 176-byte capture with a 16-bit byte offset (stages A2
+  and B were 7,833 + 3,704 of a parser's 12,347 LUT cells). Parser outputs are
+  unchanged; `sim_pequiv` compares against the frozen reference parser.
+  **Not synthesized yet.**
+
 ### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
 
 **Needs a new bitstream for the timestamps** (capabilities unchanged, `0x1AD`).

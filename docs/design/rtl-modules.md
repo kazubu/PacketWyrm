@@ -120,6 +120,20 @@ depth rather than congestion; with one place-and-route run per build the WNS
 change itself is not significant. Cumulative from `1599772`: total LUT 153,149 →
 110,935 (94.12% → 68.18%). What remains of a parser is stages A2 and B, both
 reading bytes at a variable offset out of the held header.
+
+**Stages A2 and B index the header by word offset.** The inner L3 start is
+always 14 + 4·k (L2 header 14 / 18 / 22 bytes, outer IP header 4·IHL or 40,
+tunnel header 0 / 4 / 16), and so are the inner L4 start and the payload start
+(+ 4·IHL or 40, + 8 or 20). Stage A registers k (`eff_kA`, 5 bits) next to
+`eff_offA`, stage A2 derives the L4 and payload indices from it, and every
+"inner start + c" read goes through `hsel(h, k, c)` = `h[14 + 4k + c]`. A read
+then selects among the few dozen reachable positions instead of all HDR_BYTES
+positions a 16-bit byte offset could name. The byte offsets themselves are
+still computed and used for the length guards and for `base_o`, unchanged.
+Outputs are identical (`sim_pequiv`, 450,000 frames over three seeds against the
+frozen reference). **Not synthesized yet** -- an earlier parser refactor on this
+project (see `parser-lut-reduction.md`) saved nothing and hurt timing, so the
+effect of this one has to be measured, not assumed.
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
 any two rules depends only on the programmed priorities, so it is kept in a

@@ -1,5 +1,11 @@
 # Design memo: parser LUT reduction (to make room for TCP / Part C)
 
+> **Later note.** The conclusion below ("the parser is NOT a LUT lever") did not
+> hold for the header *capture*: rewriting it to write by beat number took a
+> parser from 21,908 to 12,347 LUT cells (measured; see `rtl-modules.md`). The
+> variable-offset *reads* this memo is about were revisited after that by
+> indexing with a word offset; whether that one pays off is recorded there too.
+
 **Status: SUPERSEDED — this refactor is NOT what unblocked TCP, and the variant
 that was tried did not work.** Stateless TCP (Part C) has SHIPPED and is
 HW-validated. The LUT lever that freed the room was NOT the parser refactor below
