@@ -244,6 +244,7 @@ module tb_wire_vectors;
         .hash_mask_o         (),
         .hash_wr_en_o        (),
         .hash_wr_index_o     (),
+        .hash_wr_way_o       (),
         .hash_wr_valid_o     (),
         .hash_wr_key_o       (),
         .hash_wr_lfid_o      (),

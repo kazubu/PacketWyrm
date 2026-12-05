@@ -61,10 +61,12 @@ struct pw_fc_rule {
 };
 
 /* Hash exact-table entry (pw_hash_classifier): a header-keyed TEST_RX flow.
- * key_word[0..5] are the 6 CSR words of the 168-bit key (== the bucket the HW
- * computes); index is the bucket the SW chose with the collision-free seed. */
+ * key_word[] are the 11 CSR words of the masked key (what the HW folds + verifies);
+ * index is the bucket the seed search placed it in (the same bucket the HW
+ * computes) and way its entry within that bucket (< PWFPGA_HASH_WAYS). */
 struct pw_fc_hash_entry {
     uint16_t index;
+    uint16_t way;
     uint32_t key_word[11];      /* already masked (key & hash_mask) */
     uint32_t local_flow_id;
 };

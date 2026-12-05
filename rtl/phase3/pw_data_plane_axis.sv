@@ -58,6 +58,7 @@ module pw_data_plane_axis #(
     parameter int NRULE             = 32,    // classifier combine rules
     parameter int SLICE_WIN         = 48,    // UDF match window depth
     parameter int HASH_DEPTH        = 128,   // hash exact-table buckets (header-keyed)
+    parameter int HASH_WAYS         = 1,     // hash entries per bucket (power of two)
     parameter int SAF_DEPTH_BEATS   = 512,   // per-ingress forward buffer (x8 bytes)
     parameter int FLOW_ADDR_W       = 16,    // CSR address width for the flow window
     parameter logic [15:0] FLOW_WIN_BASE      = 16'h5000,   // matches pw_csr_full
@@ -190,6 +191,7 @@ module pw_data_plane_axis #(
     input  wire [351:0]                      hash_mask_i,   // global key mask (11 words)
     input  wire                              hash_wr_en_i,
     input  wire [$clog2(HASH_DEPTH)-1:0]     hash_wr_index_i,
+    input  wire [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_i,
     input  wire                              hash_wr_valid_i,
     input  wire [351:0]                      hash_wr_key_i,
     input  wire [$clog2(PW_NUM_FLOWS)-1:0]   hash_wr_lfid_i,
@@ -420,11 +422,11 @@ module pw_data_plane_axis #(
             // stages); the map and field results are realigned to +4 to match.
             logic                            hcv;
             logic [$clog2(PW_NUM_FLOWS)-1:0] hcl;
-            pw_hash_classifier #(.NUM_FLOWS(PW_NUM_FLOWS), .DEPTH(HASH_DEPTH)) u_hclass (
+            pw_hash_classifier #(.NUM_FLOWS(PW_NUM_FLOWS), .DEPTH(HASH_DEPTH), .WAYS(HASH_WAYS)) u_hclass (
                 .clk(clk), .rst_n(rst_n),
                 .key_i(rx_key[gp]), .key_valid_i(rx_kv[gp]), .seed_i(hash_seed_i),
                 .mask_i(hash_mask_i),
-                .wr_en(hash_wr_en_i), .wr_index(hash_wr_index_i), .wr_valid(hash_wr_valid_i),
+                .wr_en(hash_wr_en_i), .wr_index(hash_wr_index_i), .wr_way(hash_wr_way_i), .wr_valid(hash_wr_valid_i),
                 .wr_key(hash_wr_key_i), .wr_lfid(hash_wr_lfid_i),
                 .valid_o(hcv), .local_flow_id_o(hcl)
             );

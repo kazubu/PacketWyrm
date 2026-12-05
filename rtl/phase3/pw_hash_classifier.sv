@@ -17,15 +17,28 @@
 // classify. (The mask must be global -- the lookup masks the frame key to find
 // the bucket before it can read any per-entry state.)
 //
-// Direct-indexed BRAM hash table (1 read + 1 masked-key verify, NOT an N-way
+// Bucketed BRAM hash table (1 read + WAYS masked-key verifies, NOT a NUM_FLOWS-way
 // parallel match, so it routes):
-//   k32   = XOR-fold of the 11 masked words
+//   k32   = CRC-32 of the 11 masked words (reflected 0xEDB88320, init/xorout
+//           all-ones; == zlib crc32 over the words as little-endian bytes, word 0
+//           first). It only COMPRESSES the 352-bit key to the multiplier's width.
+//           A plain XOR of the words was used before: differences in two fields
+//           then cancelled (src .1/.3 with dst port 1000/1002), and since the seed
+//           only scales k32 those flows shared a bucket for EVERY seed. CRC-32
+//           separates any two keys that differ in a few bits.
 //   index = (k32 * (seed|1))[31:0] >> (32 - IDX_W)   (Dietzfelbinger multiply-
 //           shift; the seed changes the collision pattern, so SW can place the
-//           configured keys collision-free)
-//   mem[index] = {valid, stored_key(11 words), local_flow_id}
-//   hit    = valid && stored_key == masked_frame_key   (exact, no misclassify;
-//            SW stores the already-masked key, HW masks the frame key)
+//           configured keys with at most WAYS per bucket)
+//   mem[way][index] = {valid, stored_key(11 words), local_flow_id}
+//   hit    = any way: valid && stored_key == masked_frame_key   (exact, no
+//            misclassify; SW stores the already-masked key, HW masks the frame
+//            key, and never stores one key in two ways)
+//
+// WAYS (entries per bucket, a power of two, default 1) is the knob for packing
+// more flows into the table later: every way is one more copy of the entry RAM
+// (the RAM is WIDTH-bound, ~5 RAMB36 per way) and one more 352-bit comparator,
+// read at the same index in the same cycle, so the latency does not change. With
+// WAYS = 1 this is exactly the direct-indexed table.
 //
 // Latency is 4 clocks measured from the cycle key_i/key_valid_i are presented
 // to the cycle valid_o/local_flow_id_o are valid: cycle 0 captures the masked
@@ -45,7 +58,8 @@ import pw_classifier_pkg::*;
 
 module pw_hash_classifier #(
     parameter int NUM_FLOWS = 32,
-    parameter int DEPTH     = 128
+    parameter int DEPTH     = 128,   // buckets
+    parameter int WAYS      = 1      // entries per bucket (power of two)
 ) (
     input  wire                          clk,
     input  wire                          rst_n,
@@ -55,10 +69,12 @@ module pw_hash_classifier #(
     input  wire [31:0]                   seed_i,        // (seed|1) is the multiplier
     input  wire [351:0]                  mask_i,        // global key mask (11 words)
 
-    // Table programming: mem[wr_index] = {wr_valid, wr_key, wr_lfid}. wr_key is
-    // the already-masked key; SW computes wr_index with the same hash.
+    // Table programming: mem[wr_way][wr_index] = {wr_valid, wr_key, wr_lfid}.
+    // wr_key is the already-masked key; SW computes wr_index with the same hash
+    // and picks a free way of that bucket.
     input  wire                          wr_en,
     input  wire [$clog2(DEPTH)-1:0]      wr_index,
+    input  wire [((WAYS > 1) ? $clog2(WAYS) : 1)-1:0] wr_way,
     input  wire                          wr_valid,
     input  wire [351:0]                  wr_key,
     input  wire [$clog2(NUM_FLOWS)-1:0]  wr_lfid,
@@ -87,11 +103,52 @@ module pw_hash_classifier #(
     endfunction
 
     // ---- hash split into two pipelineable halves ----
-    // fold: XOR-fold the 11 masked words to 32b (a shallow XOR tree).
+    // fold: CRC-32 of the masked key, bit 0 of word 0 first. A CRC is affine over
+    // GF(2): k32[j] = ^(mkey & FOLD_ROW[j]) ^ FOLD_C[j]. The rows are worked out
+    // once at elaboration (the bit-serial CRC of each single key bit), so
+    // synthesis sees 32 plain reduction-XORs (balanced trees over about half the
+    // key bits each) and no 352-step serial chain.
+    localparam logic [31:0] CRC_POLY = 32'hEDB8_8320;   // reflected CRC-32
+    // Linear part of the CRC for a key with only bit `pos` set (zero init, no
+    // final inversion): the 32 output bits that key bit `pos` toggles.
+    function automatic logic [31:0] fold_unit(input int pos);
+        logic [31:0] c;
+        logic        fb;
+        c = 32'h0;
+        for (int i = 0; i < KB; i++) begin
+            fb = c[0] ^ (i == pos);
+            c  = {1'b0, c[31:1]} ^ (fb ? CRC_POLY : 32'h0);
+        end
+        return c;
+    endfunction
+    // FOLD_ROW[j*KB + i] = 1 when key bit i feeds output bit j.
+    function automatic logic [32*KB-1:0] fold_rows();
+        logic [32*KB-1:0] r;
+        logic [31:0]      u;
+        /* verilator lint_off WIDTHCONCAT */
+        r = '0;
+        /* verilator lint_on WIDTHCONCAT */
+        for (int i = 0; i < KB; i++) begin
+            u = fold_unit(i);
+            for (int j = 0; j < 32; j++) r[j*KB + i] = u[j];
+        end
+        return r;
+    endfunction
+    function automatic logic [31:0] fold_const();        // CRC of the all-zero key
+        logic [31:0] c;
+        logic        fb;
+        c = 32'hFFFF_FFFF;
+        for (int i = 0; i < KB; i++) begin
+            fb = c[0];
+            c  = {1'b0, c[31:1]} ^ (fb ? CRC_POLY : 32'h0);
+        end
+        return ~c;
+    endfunction
+    localparam logic [32*KB-1:0] FOLD_ROW = fold_rows();
+    localparam logic [31:0]      FOLD_C   = fold_const();
     function automatic logic [31:0] fold(input logic [KB-1:0] mkey);
         logic [31:0] k32;
-        k32 = 32'b0;
-        for (int i = 0; i < KW; i++) k32 ^= mkey[i*32 +: 32];
+        for (int j = 0; j < 32; j++) k32[j] = (^(mkey & FOLD_ROW[j*KB +: KB])) ^ FOLD_C[j];
         return k32;
     endfunction
     // mulshift: Dietzfelbinger multiply-shift to IDX_W bits (the 32x32 DSP).
@@ -114,12 +171,12 @@ module pw_hash_classifier #(
         if (!rst_n) kv1 <= 1'b0; else kv1 <= key_valid_i;
     end
 
-    // ---- stage 1b: register the XOR-fold result (k32_q) on its OWN cycle, and
+    // ---- stage 1b: register the fold result (k32_q) on its OWN cycle, and
     // carry the full masked key (key_q1b) + valid (kv1b) alongside. This is the
     // dp_clk timing fix: previously fold+multiply+BRAM-address were one combinational
     // cone (mkey_q1 -> XOR-fold -> 32x32 multiply -> BRAM ADDR) and that was THE
     // dp_clk-critical path (post-route WNS went negative on a full resynth). Splitting
-    // the fold off into its own register leaves stage 1b = just the shallow XOR tree
+    // the fold off into its own register leaves stage 1b = just the fold's XOR trees
     // and stage 2 = just multiply->BRAM-address, both comfortably short; it also gives
     // the multiply a clean registered A operand (k32_q) so the DSP can pack its input
     // register (clears the DPIR-2 / SYNTH-10 hints). Costs one cycle of latency
@@ -133,18 +190,24 @@ module pw_hash_classifier #(
         if (!rst_n) kv1b <= 1'b0; else kv1b <= kv1;
     end
 
-    // ---- BRAM table: write port + registered read port (stage 2). The read
-    // address is now just the multiply-shift of the registered fold (no fold in
-    // this cone), so the path k32_q -> multiply -> BRAM ADDR is short. ----
-    (* ram_style = "block" *) logic [EW-1:0] mem [DEPTH];
-    initial for (int i = 0; i < DEPTH; i++) mem[i] = '0;
-
+    // ---- BRAM table: one entry RAM per way, each with a write port + a
+    // registered read port (stage 2). The read address is just the multiply-shift
+    // of the registered fold (no fold in this cone), so the path k32_q ->
+    // multiply -> BRAM ADDR is short. All ways are read at the same index. ----
     wire [IDX_W-1:0] rd_index = mulshift(k32_q, seed_i);
-    logic [EW-1:0]   rd_q;
-    always_ff @(posedge clk) begin
-        if (wr_en) mem[wr_index] <= {wr_valid, wr_key, wr_lfid[LFW-1:0]};
-        rd_q <= mem[rd_index];
-    end
+    logic [EW-1:0]   rd_q [WAYS];
+    generate
+        genvar gw;
+        for (gw = 0; gw < WAYS; gw++) begin : g_way
+            (* ram_style = "block" *) logic [EW-1:0] mem [DEPTH];
+            initial for (int i = 0; i < DEPTH; i++) mem[i] = '0;
+            wire we = wr_en && ((WAYS == 1) || (int'(wr_way) == gw));
+            always_ff @(posedge clk) begin
+                if (we) mem[wr_index] <= {wr_valid, wr_key, wr_lfid[LFW-1:0]};
+                rd_q[gw] <= mem[rd_index];
+            end
+        end
+    endgenerate
 
     // ---- stage 2: hold the masked key + valid alongside the BRAM read ----
     logic [KB-1:0] key_q;
@@ -154,16 +217,30 @@ module pw_hash_classifier #(
         else        begin key_q <= key_q1b; kv_q <= kv1b; end
     end
 
-    // ---- stage 3: masked-key verify + register result ----
-    wire           e_valid = rd_q[EW-1];
-    wire [KB-1:0]  e_key   = rd_q[EW-2 -: KB];
-    wire [LFW-1:0] e_lfid  = rd_q[LFW-1:0];
-    wire           hit_c   = kv_q && e_valid && (e_key == key_q);
+    // ---- stage 3: masked-key verify per way + register result. SW never stores
+    // one key in two ways, so at most one way hits and the lfids can be OR-ed. ----
+    logic           hit_c;
+    logic [LFW-1:0] lfid_c;
+    always_comb begin
+        hit_c  = 1'b0;
+        lfid_c = '0;
+        for (int w = 0; w < WAYS; w++)
+            if (rd_q[w][EW-1] && (rd_q[w][EW-2 -: KB] == key_q)) begin
+                hit_c  = 1'b1;
+                lfid_c = lfid_c | rd_q[w][LFW-1:0];
+            end
+        // One way: pass the stored lfid straight through (don't-care on a miss),
+        // exactly the direct-indexed table's output register.
+        if (WAYS == 1) lfid_c = rd_q[0][LFW-1:0];
+    end
+    initial begin
+        if (WAYS < 1 || (WAYS & (WAYS - 1)) != 0) $error("pw_hash_classifier: WAYS must be a power of two");
+    end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin valid_o <= 1'b0; local_flow_id_o <= '0; end
         else begin
-            valid_o         <= hit_c;
-            local_flow_id_o <= e_lfid;
+            valid_o         <= kv_q && hit_c;
+            local_flow_id_o <= lfid_c;
         end
     end
 

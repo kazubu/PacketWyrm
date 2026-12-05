@@ -32,6 +32,7 @@ module pwfpga_top_phase3 #(
     parameter int          NUM_RULE        = 32,   // field-classifier combine rules
     parameter int          SLICE_WIN       = 48,   // UDF match window depth
     parameter int          HASH_DEPTH      = 128,   // hash exact-table buckets
+    parameter int          HASH_WAYS       = 1,     // hash entries per bucket (power of two; DEPTH*WAYS <= 128)
     parameter int          SAF_DEPTH_BEATS = 512    // per-ingress forward/punt SAF (x8 B); 2048 = 16 KB for jumbo
 ) (
     input  wire              clk,
@@ -239,7 +240,8 @@ module pwfpga_top_phase3 #(
         .NCMP            (NUM_CMP),
         .NUDF            (NUM_UDF),
         .NRULE           (NUM_RULE),
-        .HASH_DEPTH      (HASH_DEPTH)
+        .HASH_DEPTH      (HASH_DEPTH),
+        .HASH_WAYS       (HASH_WAYS)
     ) u_csr (
         .s_axi_aclk          (clk),
         .s_axi_aresetn       (rst_n),
@@ -338,6 +340,7 @@ module pwfpga_top_phase3 #(
         .hash_mask_o         (hash_mask_w),
         .hash_wr_en_o        (hash_wr_en_w),
         .hash_wr_index_o     (hash_wr_index_w),
+        .hash_wr_way_o       (hash_wr_way_w),
         .hash_wr_valid_o     (hash_wr_valid_w),
         .hash_wr_key_o       (hash_wr_key_w),
         .hash_wr_lfid_o      (hash_wr_lfid_w),
@@ -461,6 +464,7 @@ module pwfpga_top_phase3 #(
     logic [351:0]                  hash_mask_w;
     logic                          hash_wr_en_w;
     logic [$clog2(HASH_DEPTH)-1:0] hash_wr_index_w;
+    logic [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_w;
     logic                          hash_wr_valid_w;
     logic [351:0]                  hash_wr_key_w;
     logic [$clog2(NUM_FLOWS)-1:0]  hash_wr_lfid_w;
@@ -477,6 +481,7 @@ module pwfpga_top_phase3 #(
         .NRULE         (NUM_RULE),
         .SLICE_WIN     (SLICE_WIN),
         .HASH_DEPTH    (HASH_DEPTH),
+        .HASH_WAYS     (HASH_WAYS),
         .SAF_DEPTH_BEATS(SAF_DEPTH_BEATS)
     ) u_dp (
         .clk               (clk),
@@ -546,6 +551,7 @@ module pwfpga_top_phase3 #(
         .hash_mask_i       (hash_mask_w),
         .hash_wr_en_i      (hash_wr_en_w),
         .hash_wr_index_i   (hash_wr_index_w),
+        .hash_wr_way_i     (hash_wr_way_w),
         .hash_wr_valid_i   (hash_wr_valid_w),
         .hash_wr_key_i     (hash_wr_key_w),
         .hash_wr_lfid_i    (hash_wr_lfid_w),

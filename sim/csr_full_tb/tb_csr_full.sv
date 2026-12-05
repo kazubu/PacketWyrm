@@ -138,6 +138,8 @@ module tb_csr_full;
     logic                     hash_wr_en; logic [6:0] hash_wr_index;
     logic                     hash_wr_valid; logic [351:0] hash_wr_key;
     logic [$clog2(NUM_FLOWS)-1:0] hash_wr_lfid;
+    logic                     hash_wr_way;   // HASH_WAYS = 1: always 0
+    logic                     cap_hash_way;
     logic                     hash_seen = 0; logic [6:0] cap_hash_idx;
     logic                     cap_hash_valid; logic [351:0] cap_hash_key;
     logic [$clog2(NUM_FLOWS)-1:0] cap_hash_lfid;
@@ -153,6 +155,7 @@ module tb_csr_full;
         end
         if (hash_wr_en) begin
             hash_seen <= 1; cap_hash_idx <= hash_wr_index; cap_hash_valid <= hash_wr_valid;
+            cap_hash_way <= hash_wr_way;
             cap_hash_key <= hash_wr_key; cap_hash_lfid <= hash_wr_lfid;
         end
     end
@@ -260,6 +263,7 @@ module tb_csr_full;
         .hash_mask_o         (),
         .hash_wr_en_o        (hash_wr_en),
         .hash_wr_index_o     (hash_wr_index),
+        .hash_wr_way_o       (hash_wr_way),
         .hash_wr_valid_o     (hash_wr_valid),
         .hash_wr_key_o       (hash_wr_key),
         .hash_wr_lfid_o      (hash_wr_lfid),
@@ -410,6 +414,9 @@ module tb_csr_full;
             check_eq("version",   v, 32'h00010000);
             axi_read(REG_NUM_FLOWS, v);
             check_eq("num_flows", v, NUM_FLOWS);
+            // hash table geometry: fold 1 (CRC-32), 1 entry per bucket, 2^7 buckets
+            axi_read(16'h0028, v);
+            check_eq("hash_geom", v, 32'h0001_0107);
         end
 
         // ---- sticky error register: external set + W1C clear ----
@@ -491,6 +498,7 @@ module tb_csr_full;
             repeat (4) @(posedge clk);
             check_eq("hash_wr_en pulsed",         hash_seen ? 1 : 0, 1);
             check_eq("hash_wr_index",             cap_hash_idx, bucket);
+            check_eq("hash_wr_way (1 entry/bucket)", cap_hash_way ? 1 : 0, 0);
             check_eq("hash_wr_valid",             cap_hash_valid ? 1 : 0, 1);
             check_eq("hash_wr_lfid",              cap_hash_lfid, 6);
             // the whole 352-bit key must reflect all 11 staged words (pipeline drained)

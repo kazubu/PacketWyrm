@@ -40,7 +40,8 @@ module pw_csr_full #(
     parameter int          NCMP            = 12,
     parameter int          NUDF            = 2,
     parameter int          NRULE           = 32,
-    parameter int          HASH_DEPTH      = 128
+    parameter int          HASH_DEPTH      = 128,   // hash buckets
+    parameter int          HASH_WAYS       = 1      // hash entries per bucket (power of two)
 ) (
     input  wire              s_axi_aclk,
     input  wire              s_axi_aresetn,
@@ -184,6 +185,7 @@ module pw_csr_full #(
     output logic [351:0]                  hash_mask_o,   // global key mask (11 words)
     output logic                          hash_wr_en_o,
     output logic [$clog2(HASH_DEPTH)-1:0] hash_wr_index_o,
+    output logic [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_o,
     output logic                          hash_wr_valid_o,
     output logic [351:0]                  hash_wr_key_o,
     output logic [$clog2(NUM_FLOWS)-1:0]  hash_wr_lfid_o,
@@ -244,6 +246,12 @@ module pw_csr_full #(
     localparam logic [15:0] REG_NUM_LOG_IFS    = 16'h001C;
     localparam logic [15:0] REG_NUM_CLS        = 16'h0020;
     localparam logic [15:0] REG_NUM_HIST_BINS  = 16'h0024;
+    // Hash exact-table geometry (read-only; valid when CAPABILITIES has
+    // PW_CAP_HASH_GEOM): [7:0] log2(buckets), [15:8] entries per bucket,
+    // [23:16] fold id (PW_HASH_FOLD_CRC32). Software refuses to program the
+    // table when this differs from what it compiled for.
+    localparam logic [15:0] REG_HASH_GEOM      = 16'h0028;
+    localparam int          HASH_WAY_W         = (HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 0;
     localparam logic [15:0] REG_GLOBAL_CONTROL = 16'h0100;
     localparam logic [15:0] REG_GLOBAL_STATUS  = 16'h0104;
     localparam logic [15:0] REG_TIMESTAMP_LOW  = 16'h0108;
@@ -291,6 +299,13 @@ module pw_csr_full #(
     localparam logic [15:0] REG_HASH_SEED     = 16'h2FFC;
     localparam logic [15:0] WIN_HASH_BASE     = 16'h3000;  // 0x3000.. HASH_DEPTH x 64B
     localparam logic [15:0] WIN_HASH_END      = 16'h5000;
+    // The window holds (0x5000-0x3000)/64 = 128 entry slots: bucket*WAYS + way.
+    initial begin
+        if (HASH_DEPTH * HASH_WAYS * 64 > 16'h2000)
+            $error("pw_csr_full: HASH_DEPTH*HASH_WAYS exceeds the 128-slot hash window");
+        if (HASH_WAYS < 1 || (HASH_WAYS & (HASH_WAYS - 1)) != 0)
+            $error("pw_csr_full: HASH_WAYS must be a power of two");
+    end
     localparam logic [15:0] WIN_FLOW_BASE      = 16'h5000;  // 0x5000..0x9FFF (32 x 640 B template rows; commit @0x9FFC)
     localparam logic [15:0] WIN_FIDMAP_BASE    = 16'h0400;  // 0x0400..0x07FF (TEST_RX flow-id map)
     localparam logic [15:0] WIN_FIDMAP_END     = 16'h0800;
@@ -560,7 +575,11 @@ module pw_csr_full #(
                         hk_data_q <= s_axi_wdata;
                     end else if (sub == 16'h2C) begin
                         hash_wr_en_o    <= 1'b1;
-                        hash_wr_index_o <= ($clog2(HASH_DEPTH))'((awaddr_q - WIN_HASH_BASE) >> 6);
+                        // slot = (addr-base)>>6 = bucket * HASH_WAYS + way
+                        hash_wr_index_o <= ($clog2(HASH_DEPTH))'((awaddr_q - WIN_HASH_BASE) >> (6 + HASH_WAY_W));
+                        hash_wr_way_o   <= (HASH_WAYS > 1)
+                            ? ($bits(hash_wr_way_o))'(((awaddr_q - WIN_HASH_BASE) >> 6) & 16'(HASH_WAYS - 1))
+                            : '0;
                         hash_wr_valid_o <= s_axi_wdata[31];
                         hash_wr_key_o   <= hash_acc_key;
                         hash_wr_lfid_o  <= s_axi_wdata[$clog2(NUM_FLOWS)-1:0];
@@ -787,6 +806,8 @@ module pw_csr_full #(
                             REG_NUM_LOG_IFS:    s_axi_rdata <= NUM_LOGICAL_IFS[31:0];
                             REG_NUM_CLS:        s_axi_rdata <= NUM_CLASSIFIER[31:0];
                             REG_NUM_HIST_BINS:  s_axi_rdata <= NUM_HIST_BINS[31:0];
+                            REG_HASH_GEOM:      s_axi_rdata <= {8'd0, 8'(PW_HASH_FOLD_CRC32),
+                                                                8'(HASH_WAYS), 8'($clog2(HASH_DEPTH))};
                             REG_GLOBAL_CONTROL: s_axi_rdata <= global_control_q;
                             // bit0=READY(1), bit3=err_sticky (GSTAT_ERROR, drives
                             // the front-panel LED), bit5=activity. bits1/2/4

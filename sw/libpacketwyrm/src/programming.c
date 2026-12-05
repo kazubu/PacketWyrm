@@ -24,6 +24,15 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+/* The hash window (0x3000..0x4FFF) holds PWFPGA_HASH_WINDOW_SLOTS entries, and
+ * the bucket/way split must agree with PWFPGA_HASH_LOG2_DEPTH. */
+_Static_assert(PWFPGA_HASH_SLOTS <= PWFPGA_HASH_WINDOW_SLOTS,
+               "hash buckets x ways exceed the 128-slot CSR window");
+_Static_assert((1u << PWFPGA_HASH_LOG2_DEPTH) == PWFPGA_HASH_DEPTH,
+               "PWFPGA_HASH_LOG2_DEPTH != log2(PWFPGA_HASH_DEPTH)");
+_Static_assert((PWFPGA_HASH_WAYS & (PWFPGA_HASH_WAYS - 1u)) == 0u && PWFPGA_HASH_WAYS >= 1u,
+               "PWFPGA_HASH_WAYS must be a power of two");
+
 /* Local diag setter (config.c's diag_set is file-static). Fills the concrete
  * numbers behind a programming rejection so the caller can show them. */
 static void prog_diag(struct pw_diag *d, pw_status code,
@@ -56,7 +65,7 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
     if (cp->n_fc_cmps      > PWFPGA_NUM_CMP)          return PW_E_INVAL;
     if (cp->n_fc_udfs      > PWFPGA_NUM_UDF)          return PW_E_INVAL;
     if (cp->n_fc_rules     > PWFPGA_NUM_RULE)         return PW_E_INVAL;
-    if (cp->n_hash_entries > PWFPGA_HASH_DEPTH)       return PW_E_INVAL;
+    if (cp->n_hash_entries > PWFPGA_HASH_SLOTS)       return PW_E_INVAL;
     if (cp->n_flow_rows    && !cp->flow_rows)         return PW_E_INVAL;
     if (cp->n_map_entries  && !cp->map_entries)       return PW_E_INVAL;
     if (cp->n_fc_cmps      && !cp->fc_cmps)           return PW_E_INVAL;
@@ -66,7 +75,8 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
     for (size_t m = 0; m < cp->n_map_entries; m++)
         if (cp->map_entries[m].flow_id >= PWFPGA_FLOWID_MAP_DEPTH) return PW_E_INVAL;
     for (size_t i = 0; i < cp->n_hash_entries; i++)
-        if (cp->hash_entries[i].index >= PWFPGA_HASH_DEPTH)        return PW_E_INVAL;
+        if (cp->hash_entries[i].index >= PWFPGA_HASH_DEPTH ||
+            cp->hash_entries[i].way   >= PWFPGA_HASH_WAYS)         return PW_E_INVAL;
 
     /* Enforce the card's REAL flow capacity, not just the BAR-window ceiling
      * checked above: PWFPGA_FLOW_TABLE_ROWS is how many rows the CSR
@@ -110,6 +120,40 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
                   "(or use the matching older host software)",
                   (unsigned)info.capabilities, (unsigned)PWFPGA_CAP_FLOW_TEMPLATE);
         return PW_E_BACKEND;
+    }
+
+    /* Header-classified flows are placed with THIS library's hash (CRC-32 fold,
+     * PWFPGA_HASH_DEPTH buckets x PWFPGA_HASH_WAYS). A bitstream that folds or
+     * sizes the table differently would look in other buckets and silently
+     * classify none of them, so refuse when the card does not report exactly
+     * that geometry. Only when there are hash entries to write: a configuration
+     * without classify: header flows does not depend on it. */
+    if (have_info && info.num_local_flows != 0 && cp->n_hash_entries > 0) {
+        char path[32];
+        snprintf(path, sizeof(path), "card%u", (unsigned)cp->card_id);
+        uint32_t geom = 0;
+        if (!(info.capabilities & PWFPGA_CAP_HASH_GEOM)) {
+            prog_diag(diag, PW_E_BACKEND, path,
+                      "bitstream predates the CRC-32 hash table (capabilities "
+                      "0x%08x lacks HASH_GEOM 0x%08x): classify: header flows "
+                      "would not match -- update the bitstream, or use "
+                      "classify: map for these flows",
+                      (unsigned)info.capabilities, (unsigned)PWFPGA_CAP_HASH_GEOM);
+            return PW_E_BACKEND;
+        }
+        if (!ops->read32 || ops->read32(ctx, PWFPGA_REG_HASH_GEOM, &geom) != PW_OK ||
+            geom != PWFPGA_HASH_GEOM_EXPECTED) {
+            prog_diag(diag, PW_E_BACKEND, path,
+                      "hash table geometry mismatch: bitstream reports 0x%06x "
+                      "(fold %u, %u-way, 2^%u buckets), this host software is "
+                      "built for 0x%06x (fold %u, %u-way, 2^%u buckets)",
+                      (unsigned)geom, (unsigned)PWFPGA_HASH_GEOM_FOLD(geom),
+                      (unsigned)PWFPGA_HASH_GEOM_WAYS(geom),
+                      (unsigned)PWFPGA_HASH_GEOM_LOG2_DEPTH(geom),
+                      (unsigned)PWFPGA_HASH_GEOM_EXPECTED, (unsigned)PWFPGA_HASH_FOLD_CRC32,
+                      (unsigned)PWFPGA_HASH_WAYS, (unsigned)PWFPGA_HASH_LOG2_DEPTH);
+            return PW_E_BACKEND;
+        }
     }
 
     #define CHK(call) do { \
@@ -184,10 +228,10 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
             }
         }
 
-        /* Hash exact table: invalidate every bucket, then (if any) write the
+        /* Hash exact table: invalidate every entry slot, then (if any) write the
          * mask + seed + configured entries. Buckets are sparse-indexed, so a
-         * shrunk config must clear all DEPTH buckets, not just the new ones. */
-        for (unsigned b = 0; b < PWFPGA_HASH_DEPTH; b++)
+         * shrunk config must clear all DEPTH x WAYS slots, not just the new ones. */
+        for (unsigned b = 0; b < PWFPGA_HASH_SLOTS; b++)
             CHK(ops->write32(ctx, PWFPGA_HASH_CTRL(PWFPGA_WIN_FC_HASH, b), 0u));
         if (cp->n_hash_entries > 0) {
             for (unsigned w = 0; w < PWFPGA_HASH_KEY_WORDS; w++)
@@ -196,10 +240,11 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
             CHK(ops->write32(ctx, PWFPGA_REG_HASH_SEED, cp->hash_seed));
             for (size_t i = 0; i < cp->n_hash_entries; i++) {
                 const struct pw_fc_hash_entry *he = &cp->hash_entries[i];
+                unsigned slot = PWFPGA_HASH_SLOT(he->index, he->way);
                 for (unsigned w = 0; w < PWFPGA_HASH_KEY_WORDS; w++)
-                    CHK(ops->write32(ctx, PWFPGA_HASH_KEY_WORD(PWFPGA_WIN_FC_HASH, he->index, w),
+                    CHK(ops->write32(ctx, PWFPGA_HASH_KEY_WORD(PWFPGA_WIN_FC_HASH, slot, w),
                                      he->key_word[w]));
-                CHK(ops->write32(ctx, PWFPGA_HASH_CTRL(PWFPGA_WIN_FC_HASH, he->index),
+                CHK(ops->write32(ctx, PWFPGA_HASH_CTRL(PWFPGA_WIN_FC_HASH, slot),
                                  PWFPGA_HASH_CTRL_VALID | he->local_flow_id));
             }
         }

@@ -24,6 +24,11 @@ package pw_pkg;
     localparam logic [31:0] PW_CAP_HAS_PUNT           = 32'h0000_0040;
     // Flow table uses the template + patch row format (640 B rows at 0x5000).
     localparam logic [31:0] PW_CAP_FLOW_TEMPLATE      = 32'h0000_0080;
+    // The hash exact table reports its geometry in PW_REG_HASH_GEOM and folds
+    // the key with CRC-32 (a bitstream without this bit XOR-folds and has no
+    // geometry register).
+    localparam logic [31:0] PW_CAP_HASH_GEOM          = 32'h0000_0100;
+    localparam logic [7:0]  PW_HASH_FOLD_CRC32        = 8'd1;
 
     // Phase 1 advertises no optional features. Each phase OR's its
     // contribution into PW_CAPABILITIES via a build-time override.
@@ -37,7 +42,7 @@ package pw_pkg;
     localparam logic [31:0] PW_PHASE3_CAPABILITIES =
         PW_CAP_HAS_DMA       | PW_CAP_HAS_HISTOGRAM |
         PW_CAP_HAS_QINQ_PARSER | PW_CAP_HAS_MIRROR |
-        PW_CAP_FLOW_TEMPLATE;                         // = 0x0000_00AD
+        PW_CAP_FLOW_TEMPLATE | PW_CAP_HASH_GEOM;      // = 0x0000_01AD
 
     // BAR0 register offsets (see docs/design/csr-map.md).
     localparam logic [11:0] PW_REG_DEVICE_ID      = 12'h000;
@@ -50,6 +55,7 @@ package pw_pkg;
     localparam logic [11:0] PW_REG_NUM_LOG_IFS    = 12'h01c;
     localparam logic [11:0] PW_REG_NUM_CLS        = 12'h020;
     localparam logic [11:0] PW_REG_NUM_HIST_BINS  = 12'h024;
+    localparam logic [11:0] PW_REG_HASH_GEOM      = 12'h028;
 
     localparam logic [11:0] PW_REG_GLOBAL_CONTROL = 12'h100;
     localparam logic [11:0] PW_REG_GLOBAL_STATUS  = 12'h104;
