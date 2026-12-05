@@ -65,7 +65,7 @@ device supports <M> (num_local_flows); reduce measured flows or mark some
 background"` — rather than silently programming a dead row past the implemented
 generator/checker slots. Comparators / rules / hash / map are separately bounded
 by `PWFPGA_NUM_CMP` (12) / `PWFPGA_NUM_UDF` (2) / `PWFPGA_NUM_RULE` (32) /
-`PWFPGA_HASH_DEPTH` (128) / `PWFPGA_FLOWID_MAP_DEPTH` (256).
+`PWFPGA_HASH_DEPTH` (128 buckets) x `PWFPGA_HASH_WAYS` (1) / `PWFPGA_FLOWID_MAP_DEPTH` (256).
 
 ### 3. Build TX flow row
 
@@ -150,19 +150,29 @@ picks one of two RX-identification paths, selected per flow by `classify:`:
   in a non-randomized field are rejected with a diagnostic (make a field
   differ, or use `classify: map`).
 
-  The bucket is `(k32 * (seed | 1)) >> (32 - IDX_W)` where `k32` is the XOR of
-  the 11 masked key words, so the seed only scales the fold: two flows with
-  **different keys but the same fold** share a bucket for every seed. The
-  address words and the port word fold at the same bit positions, so this needs
-  no exotic input -- IPv4 sources `.1` / `.3` with destination ports 1000 / 1002
-  (both differ by `0x2`) cancel. The post-pass compares the folds of every pair
-  before the seed search and rejects such a pair with `PW_E_INVAL`, naming the
-  two flows by their `id:` ("collide for every hash seed"); changing any one
-  field so the differences no longer cancel (a port by 1), or `classify: map`,
-  resolves it. A seed search that still finds no collision-free placement
-  reports `PW_E_NO_RESOURCES` with the flow and bucket counts. Removing the
-  restriction itself would take a non-linear fold in both this function and
-  `pw_hash_classifier.sv` (a new bitstream).
+  The bucket is `(k32 * (seed | 1)) >> (32 - IDX_W)` where `k32` is the
+  **CRC-32** of the 11 masked key words (`pw_fc_hash_fold()`, bit-identical to
+  `fold()` in `pw_hash_classifier.sv`; zlib `crc32` over the words as
+  little-endian bytes). The seed only scales the fold, so flows with different
+  keys but the **same fold** share a bucket for every seed, and a bucket holds
+  `PWFPGA_HASH_WAYS` (1) entries. With CRC-32 that is a 2^-32 accident: keys
+  that differ in a few bits always fold differently, so configurations that
+  number several fields together (source address and destination port, or two
+  addresses) place without trouble. (The fold was a plain XOR before, where
+  such differences cancelled and whole configurations folded to one value.)
+  The post-pass still compares the folds before the seed search and rejects
+  more than `PWFPGA_HASH_WAYS` flows with one fold with `PW_E_INVAL`, naming two
+  of them by their `id:` ("collide for every hash seed"); a seed search that
+  finds no placement reports `PW_E_NO_RESOURCES` with the flow, bucket and way
+  counts. Each entry gets a bucket (`index`) and a `way`.
+
+  Programming (`pw_program_card_tables`) writes entry slot
+  `index * PWFPGA_HASH_WAYS + way` and first checks the card: the bitstream must
+  advertise `CAP_HASH_GEOM` and report exactly the geometry the library was
+  built for in `PWFPGA_REG_HASH_GEOM` (fold id, entries per bucket, log2
+  buckets), otherwise a program with hash entries is refused -- an older
+  XOR-fold bitstream would look in other buckets and classify none of them. A
+  program without `classify: header` flows is not affected.
 
 Action: `TEST_RX`. Tags: `local_flow_id` (RX), `logical_if_id` (for
 diagnostics / tooling; not used for forwarding).

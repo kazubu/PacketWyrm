@@ -254,13 +254,9 @@ flows:
                                      #            the compiler finds a collision-
                                      #            free hash seed. (Punt/forward use
                                      #            the field+UDF classifier.)
-                                     #            Two header flows on one RX card
-                                     #            are rejected if their header
-                                     #            differences cancel in the hash
-                                     #            fold (e.g. src IP and dst port
-                                     #            both differ by the same value);
-                                     #            the error names both flow ids --
-                                     #            change one field of either.
+                                     #            Needs a bitstream with the CRC-32
+                                     #            hash table (capability HASH_GEOM);
+                                     #            an older one is refused at load.
 
     match:                           # optional: narrow the RX match for masked
       udp_dst: 0xff00                # field-comparator matching. bitwise mask

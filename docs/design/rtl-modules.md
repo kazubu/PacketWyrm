@@ -648,14 +648,35 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
 - Header-keyed exact classification scaling to `NUM_FLOWS`, payload-agnostic
   (no test `flow_id`). Lifts the header-defined-flow cap from the field
   classifier's ~`NCMP` to the checker ceiling.
-- Direct-indexed BRAM hash table — **1 read + 1 compare**, not an N-way parallel
-  match, so it routes: assemble a **wide** key — 11 field-aligned 32-bit words
-  covering the full IPv4/IPv6 5-tuple + VLAN + ethertype — from the parser's
-  canonical fields; AND a **global key mask**; XOR-fold to 32 bits; bucket =
-  `(k32 * (seed|1)) >> (32-log2 DEPTH)` (Dietzfelbinger multiply-shift); read
-  `mem[bucket]`; hit = `valid && stored_key == masked_key` (FULL masked-key
-  verify, so no misclassification — the hash only picks the bucket). Latency 4:
-  register stages split key→assemble→mask | →XOR-fold | →multiply→BRAM-address so
+- Bucketed BRAM hash table — **1 read + `WAYS` compares**, not a NUM_FLOWS-way
+  parallel match, so it routes: assemble a **wide** key — 11 field-aligned 32-bit
+  words covering the full IPv4/IPv6 5-tuple + VLAN + ethertype — from the parser's
+  canonical fields; AND a **global key mask**; fold to 32 bits with **CRC-32**;
+  bucket = `(k32 * (seed|1)) >> (32-log2 DEPTH)` (Dietzfelbinger multiply-shift);
+  read every way of `mem[bucket]`; hit = any way `valid && stored_key ==
+  masked_key` (FULL masked-key verify, so no misclassification — the hash only
+  picks the bucket).
+- The fold only compresses the key to the multiplier's width, and the seed only
+  scales it, so two keys with the same fold share a bucket for every seed. It
+  was a plain XOR of the words until `05cf63b`: differences in two fields
+  cancelled (source `.1`/`.3` with destination port 1000/1002), and a
+  configuration that numbered two fields together folded 32 flows onto a
+  handful of values — or one — which the compiler could not place. CRC-32
+  (reflected `0xEDB88320`, init/xorout all-ones = zlib `crc32` over the words as
+  little-endian bytes) separates any keys that differ in a few bits. The RTL
+  derives the 32 XOR rows at elaboration (`fold_rows()`), so the stage is 32
+  reduction-XOR trees, not a 352-step serial chain.
+- `WAYS` (entries per bucket, a power of two, default 1) is the knob for packing
+  more flows in later: each way is one more entry RAM (the RAM is width-bound,
+  about 5 RAMB36 per way per port) and one more 352-bit comparator, read at the
+  same index in the same cycle, so the latency does not change; with `WAYS = 1`
+  it is the direct-indexed table. `HASH_WAYS` is a board-top parameter next to
+  `HASH_DEPTH`; the CSR window addresses `bucket * WAYS + way` and holds 128
+  slots, so `DEPTH * WAYS <= 128` needs no map change. The host constants
+  `PWFPGA_HASH_DEPTH` / `PWFPGA_HASH_WAYS` must match: the geometry register
+  (`0x0028`, capability `HASH_GEOM`) lets the library refuse a mismatch.
+- Latency 4:
+  register stages split key→assemble→mask | →fold | →multiply→BRAM-address so
   no two of those land in one dp_clk cone (the fold+multiply→BRAM cone was the
   dp_clk-critical path); the data plane realigns the field + flow-id-map results
   to match.
@@ -663,7 +684,7 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
   participate; masking a field/bits lets a generator **modifier randomize** them
   while the flow still classifies. SW computes the identical hash + key + mask,
   builds the mask (relaxing modifier-randomized / match-narrowed bits), and
-  searches a **seed** that places the masked keys collision-free. The compiler
+  searches a **seed** that places the masked keys at most `WAYS` to a bucket. The compiler
   routes `classify: header` flows here; the field classifier carries punt/
   forward. CSR: `PWFPGA_WIN_FC_HASH` @ 0x3000 + mask window @ 0x2F00 + seed reg.
 

@@ -8,26 +8,65 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
-### Fixed (flow compiler: header-classify hash collisions are explained)
+### Changed (header-classify hash table: CRC-32 fold, entries-per-bucket parameter)
 
-- **A pair of `classify: header` flows that no hash seed can separate is now
-  reported, by flow id.** The hash bucket is the seed-scaled XOR-fold of the 11
-  key words, so two flows with different keys but the same fold share a bucket
-  for every seed. Ordinary configurations hit this -- IPv4 sources `.1` / `.3`
-  with destination ports 1000 / 1002 (both differ by `0x2`) -- and the compiler
-  used to fail after its 4096-seed search with an empty message
-  (`compile error at :`). It now checks the folds first and rejects the pair
-  with `PW_E_INVAL` at `card[N].hash`: "header-classify flows A and B collide
-  for every hash seed ... change a field of either (e.g. a port by 1) or use
-  classify: map". A seed search that still fails reports the flow and bucket
-  counts instead of nothing, and the existing identical-key message names the
-  flows by `id:` rather than by RX slot.
-- Host-only: no RTL or wire-format change, so it works with the current
-  bitstream. The restriction itself (the fold is linear) is unchanged and
-  documented in `docs/design/flow-compiler.md`; lifting it needs a new fold in
-  `pw_hash_classifier.sv` and the compiler together.
-- New unit test `header_classify_fold_collision` (rejection with both ids, the
-  one-port-value-apart pair that compiles, a third unrelated flow).
+**Needs a new bitstream.** Phase 3 capabilities are now `0x1AD` (new bit
+`HASH_GEOM` = `0x100`). This host software refuses to program
+`classify: header` flows into an older bitstream; flows using the default
+`classify: map` work on both.
+
+- **The hash key is folded with CRC-32 instead of a plain XOR**
+  (`pw_hash_classifier.sv` and the flow compiler, bit-identical; zlib `crc32`
+  over the 11 key words as little-endian bytes). The fold only compresses the
+  352-bit key to the multiplier's width and the seed only scales it, so flows
+  with the same fold share a bucket for every seed. Under XOR, differences in
+  two fields cancelled: 32 flows that number the source address and the
+  destination port together folded onto 3 values (the largest group 16), two
+  addresses numbered together onto **one**, and the compiler failed -- with an
+  empty message (`compile error at :`). Under CRC-32 those configurations all
+  fold to 32 distinct values and place.
+- **`WAYS` (entries per bucket) parameter, default 1.** One entry RAM and one
+  key comparator per way, read at the same index in the same cycle (latency
+  unchanged). `HASH_WAYS` is a board-top parameter next to `HASH_DEPTH`; the CSR
+  window addresses `bucket * WAYS + way` and holds 128 slots, so
+  `DEPTH * WAYS <= 128` needs no map change. The host constants
+  `PWFPGA_HASH_DEPTH` / `PWFPGA_HASH_WAYS` must match.
+- **Geometry register** `0x0028` (read-only: log2 buckets, entries per bucket,
+  fold id) behind capability `HASH_GEOM`. `pw_program_card_tables` refuses a
+  program with hash entries when the bit is missing ("bitstream predates the
+  CRC-32 hash table ...") or the geometry differs ("hash table geometry
+  mismatch ...").
+- **Diagnostics.** More than `PWFPGA_HASH_WAYS` flows with one fold are rejected
+  before the seed search with `PW_E_INVAL` at `card[N].hash`, naming two flows
+  by their `id:` ("collide for every hash seed (their keys have the same
+  CRC-32 ...)"); with CRC-32 that takes a constructed pair. A seed search that
+  finds no placement reports the flow / bucket / way counts, and the
+  identical-key message names flows by `id:` instead of RX slot.
+- **Measured (`05cf63b`, build_id `0x6b1458da`, same flow, one run):** total LUT
+  96,676 -> 97,366 (59.84%), FF 87,808, block RAM 200 tiles and DSP 6
+  unchanged; each `pw_hash_classifier` 823 -> 1,783 LUT (FF 983, 5 RAMB36,
+  3 DSP unchanged); WNS +0.272 ns (worst paths in the generator and the PCIe
+  IP; the hash classifier's tightest path is the existing seed -> multiply ->
+  RAM address at +0.81 ns). Warning counts identical. Out-of-context synthesis
+  of the classifier alone: XOR 428 CLB LUTs; CRC-32 1,408 with `WAYS` = 1,
+  1,511 with 2 (10 RAMB36), 1,760 with 4 (20 RAMB36); the fold stage goes from
+  2 to 3-4 LUT levels with > 4 ns estimated slack.
+- **Validated on hardware (arran 07:00.0):** identity `0x6b1458da`, capabilities
+  `0x1AD`, geometry `0x010107`. Four 32-flow `classify: header` configurations
+  numbered together (three of which the XOR compiler rejected) run with every
+  flow received and loss / dup / out-of-order 0; the two pairs from the
+  original report run; a constructed equal-CRC pair is refused by flow id with
+  the running configuration kept. With the previous bitstream (`0x6b13de35`)
+  the new daemon ran a map-classified configuration and refused a
+  header-classified one with the reason. Regression: the 11 example
+  configurations, 156 generator patterns through the daemon and byte-exact
+  against the host model, and the direct tools (see the hardware log).
+- Tests: `tb_hash_classifier` pins the fold to zlib values, reads the DUT's
+  fold register, and runs a 2-way instance (two keys in one bucket, a
+  way-1-only entry, invalidating one way); `tb_csr_full` reads the geometry
+  register; unit tests `header_classify_fold_is_crc32`,
+  `header_classify_sequential_flows`, `header_classify_fold_collision`,
+  `program_hash_geometry`.
 
 ### Changed (generator: host-built template + FPGA patch engine)
 
