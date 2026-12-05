@@ -184,7 +184,33 @@ For where work is going next, see `NEXT-STEPS.md`.
   simulation, not observed on hardware) is fixed as well: `rx_rst` also resets
   the read side, 8 cycles later so the FIFO first terminates a frame it is
   delivering. `sim_cdc` gained scenarios for both (reproduced before the fix).
-  **Not synthesized, not on hardware yet.**
+  **Measured and validated (`854a983`, build_id `0x6b13de35`):** total LUT
+  96,676 (59.41%), FF 87,833, block RAM 200 tiles, WNS +0.305 ns; the added
+  reset synchronizers appear in the CDC report as taxi reset-synchronizer
+  preset inputs covered by the existing false paths. On hardware, where the
+  previous image (`3da6eb6`) retransmitted on every open: reopening the card
+  with a 100 Mbit/s flow running leaves port 1 RX at 0 (was 124); a read-only
+  process after a drained run receives 0 frames (was 27-29); 24 consecutive
+  runs in separate processes are all clean (14 were contaminated).
+  `pw_phase3_inject` now returns its frame after punt traffic in every sequence
+  that failed before, and port counters match (8 sent / 8 received, was
+  0 / 64) -- so the inject failures were this FIFO too, though the DMA bridge
+  fix is in the same image and the two were not separated. Eleven tools run
+  back to back without a reboot all pass with nothing stale discarded. Full
+  regression repeated: loopback, 14.206 Mpps line rate, RFC 2544, forward,
+  punt, soft-reset recovery, the 11 daemon configurations, statistics,
+  re-commit of transmitting flows, rule priority, 6-minute 32-flow soak. The
+  RX-side case (a PHY RX reset alone) was not produced on hardware.
+  Cumulative from `1599772`: LUT 153,149 → 96,676, FF 125,845 → 87,833.
+- **Still open after validation (none introduced by this work):** DMA receive
+  returns `rx_ts = 0`, so `pw_phase3_inject` / punt timestamp checks fail; a
+  host that falls behind the 16-descriptor C2H ring can see 1-2 duplicate
+  frames; `pktwyrm firmware update --boot` reports "did not re-enumerate"
+  although the card did (it is not re-bound to vfio-pci); the flow-id map and
+  checker state survive a soft reset, so direct tools depend on what ran before
+  them; the bitstream / daemon mismatch refusal is covered by unit tests only.
+  The unit-test count differs by user: 4631 assertions as root, 4615 otherwise
+  (two tests that create a TAP device are skipped).
 - **Hardware test tools start from a quiet card.** `pw_phase3_modgen`,
   `pw_phase3_ipv6gen`, `pw_phase3_punt` and `pw_phase3_inject` now commit
   all-disabled flow rows and discard punt frames until none has arrived for
