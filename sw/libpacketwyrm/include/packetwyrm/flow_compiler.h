@@ -128,4 +128,10 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
                                       void *ctx, const struct pw_card_program *cp,
                                       struct pw_diag *diag);
 
+/* Fill the frame-shaping part of a flow's structured generator spec (headers,
+ * encapsulation, template, modifiers, frame lengths) from the config flow.
+ * `row` should be zero-initialised; scheduling fields and enable bits are left
+ * to the caller. One definition shared by pw_compile and `flow preview`. */
+void pw_flow_fill_frame_spec(const struct pw_flow *f, struct pwfpga_flow_config *row);
+
 #endif

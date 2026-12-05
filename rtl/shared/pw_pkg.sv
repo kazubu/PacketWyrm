@@ -22,6 +22,8 @@ package pw_pkg;
     localparam logic [31:0] PW_CAP_HAS_TIMESTAMP_SYNC = 32'h0000_0010;
     localparam logic [31:0] PW_CAP_HAS_MIRROR         = 32'h0000_0020;
     localparam logic [31:0] PW_CAP_HAS_PUNT           = 32'h0000_0040;
+    // Flow table uses the template + patch row format (640 B rows at 0x5000).
+    localparam logic [31:0] PW_CAP_FLOW_TEMPLATE      = 32'h0000_0080;
 
     // Phase 1 advertises no optional features. Each phase OR's its
     // contribution into PW_CAPABILITIES via a build-time override.
@@ -34,7 +36,8 @@ package pw_pkg;
     // (MSI-X / cross-card timestamp sync are not implemented -> bits clear.)
     localparam logic [31:0] PW_PHASE3_CAPABILITIES =
         PW_CAP_HAS_DMA       | PW_CAP_HAS_HISTOGRAM |
-        PW_CAP_HAS_QINQ_PARSER | PW_CAP_HAS_MIRROR;   // = 0x0000_002D
+        PW_CAP_HAS_QINQ_PARSER | PW_CAP_HAS_MIRROR |
+        PW_CAP_FLOW_TEMPLATE;                         // = 0x0000_00AD
 
     // BAR0 register offsets (see docs/design/csr-map.md).
     localparam logic [11:0] PW_REG_DEVICE_ID      = 12'h000;

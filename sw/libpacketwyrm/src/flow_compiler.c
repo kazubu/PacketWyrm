@@ -2,6 +2,7 @@
  * records. See docs/design/flow-compiler.md. */
 
 #include "packetwyrm/flow_compiler.h"
+#include "packetwyrm/flow_template.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -272,6 +273,94 @@ static uint32_t pw_flow_min_legal_frame(const struct pw_flow *f) {
 
 static void mac_set(uint8_t *dst, const uint8_t *src) { memcpy(dst, src, 6); }
 
+/* Everything about a flow that shapes the BYTES of its generated frames
+ * (addresses, VLAN, encapsulation, L4, template, modifiers, lengths), as the
+ * structured spec the template builder consumes (flow_template.c). Shared by
+ * the compiler (below) and `flow preview` (frame_preview.c) so both describe
+ * the same frame; scheduling fields (rate, burst, slot ids) are NOT set here. */
+void pw_flow_fill_frame_spec(const struct pw_flow *f, struct pwfpga_flow_config *row) {
+    row->global_flow_id = f->id;
+    mac_set(row->src_mac, f->l2.src_mac);
+    mac_set(row->dst_mac, f->l2.dst_mac);
+    row->vlan_enable = f->l2.vlan_set ? 1 : 0;
+    row->vlan_id = f->l2.vlan;
+    row->pcp = f->l2.pcp;
+    if (f->ipv6.present) {
+        row->ip_version = 6;
+        memcpy(row->ipv6_src, f->ipv6.src, 16);
+        memcpy(row->ipv6_dst, f->ipv6.dst, 16);
+        row->ttl = f->ipv6.hop_limit;
+        row->dscp = f->ipv6.dscp;
+    } else {
+        row->ip_version = 4;
+        row->src_ipv4 = f->ipv4.src;
+        row->dst_ipv4 = f->ipv4.dst;
+        row->ttl = f->ipv4.ttl;
+        row->dscp = f->ipv4.dscp;
+    }
+    /* Encapsulation: outer L3 + tunnel header wrapping the inner frame. */
+    if (f->encap.present) {
+        row->encap_type = f->encap.type;
+        row->rx_expect  = f->rx_expect;
+        if (f->encap.outer_ipv6.present) {
+            row->outer_ip_version = 6;
+            memcpy(row->outer_ipv6_src, f->encap.outer_ipv6.src, 16);
+            memcpy(row->outer_ipv6_dst, f->encap.outer_ipv6.dst, 16);
+            row->outer_ttl  = f->encap.outer_ipv6.hop_limit;
+            row->outer_dscp = f->encap.outer_ipv6.dscp;
+        } else {
+            row->outer_ip_version = 4;
+            row->outer_src_ipv4 = f->encap.outer_ipv4.src;
+            row->outer_dst_ipv4 = f->encap.outer_ipv4.dst;
+            row->outer_ttl  = f->encap.outer_ipv4.ttl;
+            row->outer_dscp = f->encap.outer_ipv4.dscp;
+        }
+        /* EtherIP inner Ethernet MAC: explicit inner_l2, or reuse the flow MAC. */
+        mac_set(row->inner_src_mac, f->encap.inner_mac_set ? f->encap.inner_src_mac : f->l2.src_mac);
+        mac_set(row->inner_dst_mac, f->encap.inner_mac_set ? f->encap.inner_dst_mac : f->l2.dst_mac);
+    }
+    row->udp_src_port = f->udp.src_port;
+    row->udp_dst_port = f->udp.dst_port;
+    row->l4_proto     = f->udp.l4_proto ? f->udp.l4_proto : 17;  /* 6 TCP / 17 UDP */
+    row->tcp_flags    = f->udp.tcp_flags;
+    /* Frame template + L2RAW ethertype (default 0 => IP-family default). */
+    row->frame_template = f->traffic.frame_template;
+    row->l2_ethertype   = f->l2.ethertype;
+    /* Per-field modifiers (DUT-facing flow diversification). */
+    row->src_ipv4_mod  = f->mod.src_ipv4.mode; row->src_ipv4_mask = (uint32_t)f->mod.src_ipv4.mask;
+    row->dst_ipv4_mod  = f->mod.dst_ipv4.mode; row->dst_ipv4_mask = (uint32_t)f->mod.dst_ipv4.mask;
+    /* IPv6 full-128 mask: low 32 bits are in src/dst_ipv4_mask (above); the high
+     * 96 bits go to *_ipv6_mask_hi. config mask is MSB-first (mask[0]=[127:120]);
+     * the wire hi array is little-endian by byte (index 0 = address [39:32]), so
+     * hi[i] = mask[11-i]. Zero for v4 flows. */
+    if (f->ipv6.present) {
+        for (int i = 0; i < 12; i++) {
+            row->src_ipv6_mask_hi[i] = f->mod.src_ipv6_mask[11 - i];
+            row->dst_ipv6_mask_hi[i] = f->mod.dst_ipv6_mask[11 - i];
+        }
+    }
+    row->udp_src_mod   = f->mod.udp_src.mode;  row->udp_src_mask  = (uint16_t)f->mod.udp_src.mask;
+    row->udp_dst_mod   = f->mod.udp_dst.mode;  row->udp_dst_mask  = (uint16_t)f->mod.udp_dst.mask;
+    /* MAC masks are 6 bytes, MSB-first (byte 0 = address bits 47..40). */
+    row->src_mac_mod = f->mod.src_mac.mode;
+    row->dst_mac_mod = f->mod.dst_mac.mode;
+    for (int i = 0; i < 6; i++) {
+        row->src_mac_mask[i] = (uint8_t)(f->mod.src_mac.mask >> (8 * (5 - i)));
+        row->dst_mac_mask[i] = (uint8_t)(f->mod.dst_mac.mask >> (8 * (5 - i)));
+    }
+    row->vlan_mod  = f->mod.vlan.mode;
+    row->vlan_mask = (uint16_t)(f->mod.vlan.mask & 0x0FFF);
+    if (f->traffic.frame_len_fixed_set) {
+        row->frame_len_min = f->traffic.frame_len_fixed;
+        row->frame_len_max = f->traffic.frame_len_fixed;
+        row->frame_len_step = 1;
+    } else {
+        row->frame_len_min = f->traffic.frame_len_min;
+        row->frame_len_max = f->traffic.frame_len_max;
+        row->frame_len_step = f->traffic.frame_len_step ? f->traffic.frame_len_step : 1;
+    }
+}
+
 static pw_status compile_one_flow(struct pw_program *out,
                                   const struct pw_config *cfg,
                                   const struct pw_flow *f,
@@ -313,88 +402,9 @@ static pw_status compile_one_flow(struct pw_program *out,
      * populated row must set enable=1. */
     tx_row.enable = 1;
     tx_row.egress_local_port = tx.local_port_id;
-    tx_row.global_flow_id = f->id;
     tx_row.local_flow_id = tx_lfid;
     tx_row.logical_if_id = f->logical_if_id;
-    mac_set(tx_row.src_mac, f->l2.src_mac);
-    mac_set(tx_row.dst_mac, f->l2.dst_mac);
-    tx_row.vlan_enable = f->l2.vlan_set ? 1 : 0;
-    tx_row.vlan_id = f->l2.vlan;
-    tx_row.pcp = f->l2.pcp;
-    if (f->ipv6.present) {
-        tx_row.ip_version = 6;
-        memcpy(tx_row.ipv6_src, f->ipv6.src, 16);
-        memcpy(tx_row.ipv6_dst, f->ipv6.dst, 16);
-        tx_row.ttl = f->ipv6.hop_limit;
-        tx_row.dscp = f->ipv6.dscp;
-    } else {
-        tx_row.ip_version = 4;
-        tx_row.src_ipv4 = f->ipv4.src;
-        tx_row.dst_ipv4 = f->ipv4.dst;
-        tx_row.ttl = f->ipv4.ttl;
-        tx_row.dscp = f->ipv4.dscp;
-    }
-    /* Encapsulation: outer L3 + tunnel header wrapping the inner frame. */
-    if (f->encap.present) {
-        tx_row.encap_type = f->encap.type;
-        tx_row.rx_expect  = f->rx_expect;
-        if (f->encap.outer_ipv6.present) {
-            tx_row.outer_ip_version = 6;
-            memcpy(tx_row.outer_ipv6_src, f->encap.outer_ipv6.src, 16);
-            memcpy(tx_row.outer_ipv6_dst, f->encap.outer_ipv6.dst, 16);
-            tx_row.outer_ttl  = f->encap.outer_ipv6.hop_limit;
-            tx_row.outer_dscp = f->encap.outer_ipv6.dscp;
-        } else {
-            tx_row.outer_ip_version = 4;
-            tx_row.outer_src_ipv4 = f->encap.outer_ipv4.src;
-            tx_row.outer_dst_ipv4 = f->encap.outer_ipv4.dst;
-            tx_row.outer_ttl  = f->encap.outer_ipv4.ttl;
-            tx_row.outer_dscp = f->encap.outer_ipv4.dscp;
-        }
-        /* EtherIP inner Ethernet MAC: explicit inner_l2, or reuse the flow MAC. */
-        mac_set(tx_row.inner_src_mac, f->encap.inner_mac_set ? f->encap.inner_src_mac : f->l2.src_mac);
-        mac_set(tx_row.inner_dst_mac, f->encap.inner_mac_set ? f->encap.inner_dst_mac : f->l2.dst_mac);
-    }
-    tx_row.udp_src_port = f->udp.src_port;
-    tx_row.udp_dst_port = f->udp.dst_port;
-    tx_row.l4_proto     = f->udp.l4_proto ? f->udp.l4_proto : 17;  /* 6 TCP / 17 UDP */
-    tx_row.tcp_flags    = f->udp.tcp_flags;
-    /* Frame template + L2RAW ethertype (default 0 => IP-family default). */
-    tx_row.frame_template = f->traffic.frame_template;
-    tx_row.l2_ethertype   = f->l2.ethertype;
-    /* Per-field modifiers (DUT-facing flow diversification). */
-    tx_row.src_ipv4_mod  = f->mod.src_ipv4.mode; tx_row.src_ipv4_mask = (uint32_t)f->mod.src_ipv4.mask;
-    tx_row.dst_ipv4_mod  = f->mod.dst_ipv4.mode; tx_row.dst_ipv4_mask = (uint32_t)f->mod.dst_ipv4.mask;
-    /* IPv6 full-128 mask: low 32 bits are in src/dst_ipv4_mask (above); the high
-     * 96 bits go to *_ipv6_mask_hi. config mask is MSB-first (mask[0]=[127:120]);
-     * the wire hi array is little-endian by byte (index 0 = address [39:32]), so
-     * hi[i] = mask[11-i]. Zero for v4 flows. */
-    if (f->ipv6.present) {
-        for (int i = 0; i < 12; i++) {
-            tx_row.src_ipv6_mask_hi[i] = f->mod.src_ipv6_mask[11 - i];
-            tx_row.dst_ipv6_mask_hi[i] = f->mod.dst_ipv6_mask[11 - i];
-        }
-    }
-    tx_row.udp_src_mod   = f->mod.udp_src.mode;  tx_row.udp_src_mask  = (uint16_t)f->mod.udp_src.mask;
-    tx_row.udp_dst_mod   = f->mod.udp_dst.mode;  tx_row.udp_dst_mask  = (uint16_t)f->mod.udp_dst.mask;
-    /* MAC masks are 6 bytes, MSB-first (byte 0 = address bits 47..40). */
-    tx_row.src_mac_mod = f->mod.src_mac.mode;
-    tx_row.dst_mac_mod = f->mod.dst_mac.mode;
-    for (int i = 0; i < 6; i++) {
-        tx_row.src_mac_mask[i] = (uint8_t)(f->mod.src_mac.mask >> (8 * (5 - i)));
-        tx_row.dst_mac_mask[i] = (uint8_t)(f->mod.dst_mac.mask >> (8 * (5 - i)));
-    }
-    tx_row.vlan_mod  = f->mod.vlan.mode;
-    tx_row.vlan_mask = (uint16_t)(f->mod.vlan.mask & 0x0FFF);
-    if (f->traffic.frame_len_fixed_set) {
-        tx_row.frame_len_min = f->traffic.frame_len_fixed;
-        tx_row.frame_len_max = f->traffic.frame_len_fixed;
-        tx_row.frame_len_step = 1;
-    } else {
-        tx_row.frame_len_min = f->traffic.frame_len_min;
-        tx_row.frame_len_max = f->traffic.frame_len_max;
-        tx_row.frame_len_step = f->traffic.frame_len_step ? f->traffic.frame_len_step : 1;
-    }
+    pw_flow_fill_frame_spec(f, &tx_row);
     tx_row.rate_bps = f->traffic.rate_bps;
     tx_row.rate_pps = f->traffic.rate_pps;
     tx_row.burst_size = f->traffic.burst_size;
@@ -458,6 +468,12 @@ static pw_status compile_one_flow(struct pw_program *out,
     tx_row.tx_enable = 1;
     /* Background (load) flows generate TX only -- no RX check, no classifier. */
     tx_row.rx_check_enable = (same_card && !f->background) ? 1 : 0;
+    /* The card is programmed with the template row built from this spec; fail
+     * the compile (not the later flow_write) if it cannot be built. */
+    {
+        struct pwfpga_flow_row wire;
+        if ((r = pwfpga_flow_row_build(&tx_row, &wire)) != PW_OK) return r;
+    }
     if ((r = append_flow(tx_cp, &tx_row)) != PW_OK) return r;
 
     /* Populate flow_meta HERE (before the background early-return): the daemon

@@ -64,6 +64,9 @@ module pw_dma_slowpath #(
     // ---- data-plane domain (dp_clk, 156.25 MHz; dp_rst active-high) ----
     input  wire                        dp_clk,
     input  wire                        dp_rst,
+    // Power-on reset of the dp domain WITHOUT the CSR soft reset. The punt
+    // async FIFO is reset by this one only -- see the punt section.
+    input  wire                        dp_fifo_rst,
     // inject out -> TX arbiter (egress port selected per-frame from the header)
     output wire [DP_DATA_W-1:0]        m_inj_tdata,
     output wire [DP_DATA_W/8-1:0]      m_inj_tkeep,
@@ -81,6 +84,29 @@ module pw_dma_slowpath #(
 );
 
     localparam int DP_KEEP_W = DP_DATA_W/8;
+
+    // ================================================================
+    // FIFO resets are always TWO-SIDED.
+    // ================================================================
+    // The frame-mode taxi async FIFO does not survive a reset of only one of its
+    // clock domains: the far side's read pointer / commit pointer copies are
+    // left inconsistent (which copy depends on the side, and on the parity of
+    // the commit handshake), the FIFO looks non-empty, and frames that already
+    // went through are read out of its RAM again. Seen on hardware in both
+    // directions' terms: punt frames replayed to the host, stale inject frames
+    // replayed into the data plane. So whenever either domain's reset asserts,
+    // both sides of both FIFOs are reset: each domain's reset is synchronized
+    // into the other and ORed in. (The CSR soft reset is not one of these: the
+    // punt FIFO does not take it at all -- see the punt section -- and the
+    // inject FIFO takes it on its read side only, where the FIFO's own
+    // registers are reset directly.)
+    wire axi_rst_dp;        // axi_rst seen in dp_clk
+    wire dp_hard_rst_axi;   // dp_fifo_rst seen in axi_clk
+    taxi_sync_reset #(.N(4)) u_rst_axi2dp (.clk(dp_clk),  .rst(axi_rst),     .out(axi_rst_dp));
+    taxi_sync_reset #(.N(4)) u_rst_dp2axi (.clk(axi_clk), .rst(dp_fifo_rst), .out(dp_hard_rst_axi));
+    wire fifo_rst_axi = axi_rst     | dp_hard_rst_axi;   // both FIFOs, XDMA side
+    wire fifo_rst_dp  = dp_fifo_rst | axi_rst_dp;        // both FIFOs, dp side (hard)
+    wire dp_rst_all   = dp_rst      | axi_rst_dp;        // dp-side logic incl. the soft reset
 
     // ================================================================
     // INJECT: H2C (256@axi) --async+downsize--> 64@dp --strip header--> m_inj
@@ -104,8 +130,8 @@ module pw_dma_slowpath #(
         .FRAME_FIFO     (1'b1),          // frame mode: clean per-frame boundaries
         .DROP_OVERSIZE_FRAME (1'b1)      // drop frames larger than the FIFO
     ) u_inj_fifo (
-        .s_clk   (axi_clk), .s_rst (axi_rst), .s_axis (inj_xd),
-        .m_clk   (dp_clk),  .m_rst (dp_rst),  .m_axis (inj_dp)
+        .s_clk   (axi_clk), .s_rst (fifo_rst_axi), .s_axis (inj_xd),
+        .m_clk   (dp_clk),  .m_rst (dp_rst_all),   .m_axis (inj_dp)
     );
 
     // Header-strip FSM (dp domain): the first 64 b beat of each frame is the
@@ -126,7 +152,7 @@ module pw_dma_slowpath #(
     wire inj_hdr_egress_bad = (inj_dp.tdata[7:0] >= 8'(PORT_COUNT));
 
     always_ff @(posedge dp_clk) begin
-        if (dp_rst) begin
+        if (dp_rst_all) begin
             inj_state    <= S_HDR;
             inj_egress_q <= '0;
         end else begin
@@ -209,8 +235,23 @@ module pw_dma_slowpath #(
     // read stays aligned with psaf_rd).
     wire [PAW-1:0] rd_nxt = drain_acc ? (psaf_rd + 1'b1) : psaf_rd;
 
+    // Soft reset (dp_rst without dp_fifo_rst) and the punt path. The frame-mode
+    // taxi async FIFO must NOT take a dp-side-only reset: that zeroes its read
+    // pointer in the XDMA domain but not the synchronized commit pointer, so the
+    // FIFO looks non-empty and frames already delivered are read out of its RAM
+    // again (seen on hardware after DP_RESET). So the FIFO is reset by
+    // the hard resets only (fifo_rst_dp), and this stage keeps it consistent
+    // across a soft reset:
+    //   - a frame still being RECEIVED (PS_FILL / PS_DROP) is discarded -- the
+    //     data plane feeding it is reset too and restarts at a frame boundary;
+    //   - a frame being HANDED to the FIFO (PS_HDR / PS_DRAIN) is completed. It
+    //     was received whole before the reset, and stopping mid-frame would
+    //     leave an unterminated frame in the FIFO for the next one to be glued
+    //     onto.
+    // Complete frames already queued in the FIFO are delivered, not flushed.
+    wire psaf_receiving = (psaf_st == PS_FILL) || (psaf_st == PS_DROP);
     always_ff @(posedge dp_clk) begin
-        if (dp_rst) begin
+        if (fifo_rst_dp || (dp_rst && psaf_receiving)) begin
             psaf_st <= PS_FILL; psaf_wr <= '0; psaf_rd <= '0; psaf_n <= '0;
             psaf_len_acc <= '0;
         end else begin
@@ -273,8 +314,8 @@ module pw_dma_slowpath #(
         .FRAME_FIFO     (1'b1),
         .DROP_OVERSIZE_FRAME (1'b1)
     ) u_punt_fifo (
-        .s_clk   (dp_clk),  .s_rst (dp_rst),  .s_axis (punt_dp),
-        .m_clk   (axi_clk), .m_rst (axi_rst), .m_axis (punt_xd)
+        .s_clk   (dp_clk),  .s_rst (fifo_rst_dp),  .s_axis (punt_dp),
+        .m_clk   (axi_clk), .m_rst (fifo_rst_axi), .m_axis (punt_xd)
     );
 
     assign m_c2h_tdata   = punt_xd.tdata;

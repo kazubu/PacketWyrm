@@ -40,15 +40,26 @@ module tb_flow_gen_multi;
         f_sched[s].frame_template = f_rows[s].frame_template;
     end
     logic [$clog2(SLOTS)-1:0] rd_addr;
-    pw_flow_row_t             rd_row;
-    logic [47:0]              gtxc [SLOTS];
-    logic [63:0]              gtxb [SLOTS];
-    always_ff @(posedge clk) rd_row <= f_rows[rd_addr];
+    pw_flow_desc_t            rd_desc;
+    logic [$clog2(SLOTS)+PW_FLOW_BEAT_AW-1:0] tmpl_addr;
+    logic                     tmpl_en;
+    pw_flow_tmpl_t            tmpl;
+    logic [47:0]              gtxc0;   // TX counters of slot 0
+    logic [63:0]              gtxb0;
+    // The generator consumes template rows: the model builds them from f_rows
+    // with the real host builder (DPI) and serves them with the table's timing.
+    pw_flow_table_model #(.SLOTS(SLOTS)) tbl (
+        .clk(clk), .f_rows_i(f_rows), .flow_sched_o(),
+        .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
+        .tmpl_addr_i(tmpl_addr), .tmpl_en_i(tmpl_en), .tmpl_o(tmpl)
+    );
 
-    pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS), .FRAME_LEN_PAYLOAD(32)) gen (
+    pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) gen (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
-        .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_row_i(rd_row),
-        .stats_clear_i(1'b0), .tx_count_o(gtxc), .tx_bytes_o(gtxb),
+        .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
+        .tmpl_addr_o(tmpl_addr), .tmpl_en_o(tmpl_en), .tmpl_i(tmpl),
+        .row_bank_i('0), .tmpl_bank_o(),
+        .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(gtxc0), .tx_bytes_o(gtxb0),
         .m_tdata(td), .m_tkeep(tk), .m_tvalid(tv), .m_tready(1'b1), .m_tlast(tl),
         .m_tstampable(tstamp)
     );
@@ -466,10 +477,10 @@ module tb_flow_gen_multi;
         // fixed_len -> bytes divides evenly by frames and the quotient is a sane
         // L2 frame length. Proves the per-slot byte counter tracks emitted bytes.
         begin
-            automatic longint L0 = (gtxc[0] != 0) ? (gtxb[0] / gtxc[0]) : 0;
+            automatic longint L0 = (gtxc0 != 0) ? (gtxb0 / gtxc0) : 0;
             chk("tx_bytes[0] = frames * fixed_len",
-                gtxc[0] != 0 && (gtxb[0] % gtxc[0] == 0) && L0 >= 60 && L0 <= 1600);
-            chk("tx_bytes[0] nonzero", gtxb[0] > 0);
+                gtxc0 != 0 && (gtxb0 % gtxc0 == 0) && L0 >= 60 && L0 <= 1600);
+            chk("tx_bytes[0] nonzero", gtxb0 > 0);
         end
         chk("flow_id 1 sequence monotonic", ok_a);
         chk("flow_id 3 sequence monotonic", ok_b);

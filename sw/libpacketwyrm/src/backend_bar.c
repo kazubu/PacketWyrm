@@ -13,6 +13,7 @@
 
 #include "packetwyrm/backend.h"
 #include "packetwyrm/csr.h"
+#include "packetwyrm/flow_template.h"
 #include "packetwyrm/pci.h"
 #include "packetwyrm/vfio.h"
 
@@ -145,8 +146,10 @@ static pw_status bar_card_info(void *vctx, struct pw_card_info *out) {
  * window row stride. */
 _Static_assert(sizeof(struct pwfpga_classifier_entry) <= PWFPGA_CLASSIFIER_STRIDE,
                "classifier_entry exceeds PWFPGA_CLASSIFIER_STRIDE");
-_Static_assert(sizeof(struct pwfpga_flow_config) <= PWFPGA_FLOW_STRIDE,
-               "flow_config exceeds PWFPGA_FLOW_STRIDE");
+_Static_assert(sizeof(struct pwfpga_flow_row) == PWFPGA_FLOW_STRIDE,
+               "flow wire row must be exactly PWFPGA_FLOW_STRIDE");
+_Static_assert(PWFPGA_FLOW_ROW_USED_WORDS * 4u <= PWFPGA_FLOW_STRIDE - 4u,
+               "flow row payload must leave the commit register's dword free");
 _Static_assert(sizeof(struct pwfpga_xdma_desc) == 32,
                "XDMA SG descriptor must be exactly 32 bytes (PG195)");
 
@@ -194,15 +197,21 @@ static pw_status bar_flow_write(void *vctx, uint32_t row,
                                 const struct pwfpga_flow_config *f) {
     struct bar_ctx *c = vctx;
     if (!f) return PW_E_INVAL;
-    uint64_t base = (uint64_t)PWFPGA_WIN_FLOW_TABLE + (uint64_t)row * PWFPGA_FLOW_STRIDE;
-    /* Keep the write inside the flow-table window: its actual extent (sizeof(*f),
-     * NOT the full stride) must not reach the flow-commit register -- which sits
-     * in the unused tail of the last row's slot -- nor spill into the histogram
-     * window past it. Checking the real size (not the stride) keeps the final
-     * row (63) usable while still refusing row 64 and any struct-growth overrun. */
-    if (base + sizeof(*f) > PWFPGA_REG_FLOW_COMMIT) return PW_E_OUT_OF_RANGE;
-    if (!csr_range_ok(c, base, sizeof(*f))) return PW_E_OUT_OF_RANGE;
-    bar_copy_words(reg_at(c, (uint32_t)base), f, sizeof(*f));
+    /* The structured flow spec never reaches the wire: it is compiled here into
+     * the template + patch row the generator consumes (flow_template.c). */
+    struct pwfpga_flow_row wire;
+    pw_status r = pwfpga_flow_row_build(f, &wire);
+    if (r != PW_OK) return r;
+    uint64_t base  = (uint64_t)PWFPGA_WIN_FLOW_TABLE + (uint64_t)row * PWFPGA_FLOW_STRIDE;
+    size_t   bytes = (size_t)PWFPGA_FLOW_ROW_USED_WORDS * 4u;
+    /* Keep the write inside the flow-table window: its actual extent (the used
+     * words, NOT the full stride) must not reach the flow-commit register --
+     * which sits in the unused tail of the last row's slot -- nor spill into the
+     * histogram window past it. Checking the real size (not the stride) keeps
+     * the final row (31) usable while still refusing row 32. */
+    if (base + bytes > PWFPGA_REG_FLOW_COMMIT) return PW_E_OUT_OF_RANGE;
+    if (!csr_range_ok(c, base, bytes)) return PW_E_OUT_OF_RANGE;
+    bar_copy_words(reg_at(c, (uint32_t)base), wire.w, bytes);
     return PW_OK;
 }
 
@@ -213,7 +222,7 @@ static pw_status bar_flow_commit(void *vctx) {
     /* Make commit SYNCHRONOUS w.r.t. the hardware commit walk. The BRAM-staged
      * flow table (pw_flow_table_bram) reads its staging one 32-bit word per
      * dp_clk cycle on commit, so the walk takes num_flows * (PWFPGA_FLOW_STRIDE/4)
-     * cycles -- worst case 32 * 64 = 2048 cycles ~= 13.1 us at 156.25 MHz. Unlike
+     * cycles -- worst case 32 * 160 = 5120 cycles ~= 32.8 us at 156.25 MHz. Unlike
      * the old register double-buffer (atomic shadow->live promote), the staging
      * is BOTH the write target and the walk source, so a flow_write() that lands
      * DURING the walk would tear the in-flight commit (unwalked rows pick up the

@@ -60,8 +60,8 @@ module pw_data_plane_axis #(
     parameter int HASH_DEPTH        = 128,   // hash exact-table buckets (header-keyed)
     parameter int SAF_DEPTH_BEATS   = 512,   // per-ingress forward buffer (x8 bytes)
     parameter int FLOW_ADDR_W       = 16,    // CSR address width for the flow window
-    parameter logic [15:0] FLOW_WIN_BASE      = 16'h6000,   // matches pw_csr_full
-    parameter logic [15:0] FLOW_COMMIT_OFFSET = 16'h3FFC
+    parameter logic [15:0] FLOW_WIN_BASE      = 16'h5000,   // matches pw_csr_full
+    parameter logic [15:0] FLOW_COMMIT_OFFSET = 16'h4FFC
 ) (
     input  wire                   clk,
     input  wire                   rst_n,
@@ -769,8 +769,8 @@ module pw_data_plane_axis #(
                 if (pmaxl[p] > mx) mx = pmaxl[p];
                 if (pjmin[p][31:0] < jmn) jmn = pjmin[p][31:0];
                 if (pjmax[p][31:0] > jmx) jmx = pjmax[p][31:0];
-                txacc  += gen_tx_count[p][flow_rd_addr_d1];
-                txbacc += gen_tx_bytes[p][flow_rd_addr_d1];   // per-flow tx_bytes
+                txacc  += gen_tx_count[p];
+                txbacc += gen_tx_bytes[p];   // per-flow tx_bytes
             end
             flow_rd_addr_d1 <= flow_rd_addr_i;
             flow_rx <= rx; flow_lost <= lost; flow_dup <= dup; flow_ooo <= ooo;
@@ -979,15 +979,19 @@ module pw_data_plane_axis #(
     // ------------------------------------------------------------
     pw_flow_sched_t flow_sched [PW_NUM_FLOWS];
     logic [$clog2(PW_NUM_FLOWS)-1:0] gen_rd_addr [PW_PORTS];
-    pw_flow_row_t                    gen_rd_row  [PW_PORTS];
-    logic [47:0]                     gen_tx_count [PW_PORTS][PW_NUM_FLOWS];
-    logic [63:0]                     gen_tx_bytes [PW_PORTS][PW_NUM_FLOWS];
+    pw_flow_desc_t                   gen_rd_desc [PW_PORTS];
+    logic [$clog2(PW_NUM_FLOWS)+PW_FLOW_BEAT_AW-1:0] gen_tmpl_addr [PW_PORTS];
+    logic                            gen_tmpl_en [PW_PORTS];
+    logic                            gen_tmpl_bank [PW_PORTS];
+    logic [PW_NUM_FLOWS-1:0]         flow_row_bank;
+    pw_flow_tmpl_t                   gen_tmpl    [PW_PORTS];
+    logic [47:0]                     gen_tx_count [PW_PORTS];   // of slot flow_rd_addr_d1
+    logic [63:0]                     gen_tx_bytes [PW_PORTS];
 
     pw_flow_table_bram #(
         .ADDR_W           (FLOW_ADDR_W),
         .DEPTH            (PW_NUM_FLOWS),
         .PORTS            (PW_PORTS),
-        .FRAME_LEN_PAYLOAD(FRAME_LEN_PAYLOAD),
         .WIN_BASE         (FLOW_WIN_BASE),
         .COMMIT_OFFSET    (FLOW_COMMIT_OFFSET)
     ) u_flow_table (
@@ -998,7 +1002,12 @@ module pw_data_plane_axis #(
         .wr_data         (flow_wr_data_i),
         .flow_sched_o   (flow_sched),
         .rd_addr_i      (gen_rd_addr),
-        .rd_row_o       (gen_rd_row),
+        .rd_desc_o      (gen_rd_desc),
+        .tmpl_addr_i    (gen_tmpl_addr),
+        .tmpl_en_i      (gen_tmpl_en),
+        .tmpl_bank_i    (gen_tmpl_bank),
+        .row_bank_o     (flow_row_bank),
+        .tmpl_o         (gen_tmpl),
         .commit_pulse_o ()
     );
 
@@ -1017,19 +1026,24 @@ module pw_data_plane_axis #(
             // One multi-flow generator per egress port: it emits every flow
             // row whose egress == gp, round-robin, each with its own flow_id
             // / sequence / token bucket. Schedules from flow_sched[]; reads the
-            // picked row's wide content from the table BRAM via its read port.
+            // picked slot's descriptor + header template from the table BRAMs.
             pw_flow_gen_multi #(
                 .EGRESS_PORT      (gp),
-                .NUM_SLOTS        (PW_NUM_FLOWS),
-                .FRAME_LEN_PAYLOAD(FRAME_LEN_PAYLOAD)
+                .NUM_SLOTS        (PW_NUM_FLOWS)
             ) u_gen (
                 .clk         (clk),
                 .rst_n       (dp_rst_n),   // soft-reset clears wedged generator
                 .timestamp_i (timestamp_i),
                 .flow_sched_i(flow_sched),
                 .rd_addr_o   (gen_rd_addr[gp]),
-                .rd_row_i    (gen_rd_row[gp]),
+                .rd_desc_i   (gen_rd_desc[gp]),
+                .tmpl_addr_o (gen_tmpl_addr[gp]),
+                .tmpl_en_o   (gen_tmpl_en[gp]),
+                .row_bank_i  (flow_row_bank),
+                .tmpl_bank_o (gen_tmpl_bank[gp]),
+                .tmpl_i      (gen_tmpl[gp]),
                 .stats_clear_i(stats_clear_i),
+                .stats_rd_addr_i(flow_rd_addr_d1),
                 .tx_count_o  (gen_tx_count[gp]),
                 .tx_bytes_o  (gen_tx_bytes[gp]),
                 .m_tdata     (gen_td[gp]),
@@ -1043,7 +1057,8 @@ module pw_data_plane_axis #(
     endgenerate
 
     // (Per-flow TX count is read in the registered checker-merge block above:
-    // flow_tx <= sum_p gen_tx_count[p][flow_rd_addr_d1], aligned with the
+    // flow_tx <= sum_p gen_tx_count[p] (each generator's counter RAM read at
+    // flow_rd_addr_d1), aligned with the
     // checker fields. Each slot is emitted by exactly one generator, so the
     // others' count for that slot stays 0 and the sum picks out the owner.
     // Slot index == flow row index == tx_local_flow_id.)

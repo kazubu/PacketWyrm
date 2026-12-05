@@ -80,28 +80,45 @@ module pw_parser_axis #(
         return n;
     endfunction
 
+    // Header capture. A frame's beats are all full except possibly the last
+    // (AXI-Stream as the MAC RX FIFO delivers it), so beat n always carries
+    // frame bytes 8n..8n+7: byte b is written from lane b%8 during beat b/8.
+    // Each header byte therefore has ONE data source and a write enable -- no
+    // per-byte 8:1 data mux and no 16-bit offset compare (the former
+    // hdr[byte_off + k] indexing cost ~8 LUTs per captured bit). The beat
+    // counter saturates past the capture depth. hdr has no reset (it is not
+    // cleared between frames either; the parse stages guard on frame length).
+    localparam int CAP_BEATS = (HDR_BYTES + 7) / 8;
+    localparam int BEATW     = $clog2(CAP_BEATS + 1);
+    logic [BEATW-1:0] beat_q;   // index of the beat arriving now (saturating)
+
+    always_ff @(posedge clk) begin
+        if (rst_n && s_tvalid && s_tready)
+            for (int b = 0; b < HDR_BYTES; b++)
+                if (beat_q == BEATW'(b / 8) && s_tkeep[b % 8])
+                    hdr[b] <= s_tdata[(b % 8)*8 +: 8];
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             byte_off <= '0; frame_len_q <= '0; eof_q <= 1'b0; ingress_q <= '0;
-            wts_q <= '0;
+            wts_q <= '0; beat_q <= '0;
         end else begin
             eof_q <= 1'b0;
             if (s_tvalid && s_tready) begin
-                for (int k = 0; k < 8; k++) begin
-                    if (s_tkeep[k] && ((byte_off + k[15:0]) < HDR_BYTES[15:0]))
-                        hdr[byte_off + k[15:0]] <= s_tdata[k*8 +: 8];
-                end
                 if (s_tlast) begin
                     frame_len_q <= byte_off + 16'(popk(s_tkeep));
                     ingress_q   <= ingress_port_i;
                     eof_q       <= 1'b1;
                     byte_off    <= '0;
+                    beat_q      <= '0;
                     // rx_wire_ts_i is frame-constant (held on tuser by the RX
                     // FIFO), so latching it at the EOF beat captures this frame's
                     // wire arrival time unambiguously (no SOF/next-frame race).
                     wts_q       <= rx_wire_ts_i;
                 end else begin
                     byte_off <= byte_off + 16'(popk(s_tkeep));
+                    if (beat_q != BEATW'(CAP_BEATS)) beat_q <= beat_q + 1'b1;
                 end
             end
         end

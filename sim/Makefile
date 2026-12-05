@@ -155,6 +155,17 @@ CHK_RTL := \
 
 VECTORS := vectors/bar_image.hex
 
+# Template + patch flow rows in simulation. Testbenches build generator rows
+# with the REAL host builder (sw/libpacketwyrm/src/flow_template.c) through a
+# small DPI bridge, so there is no SV copy of the header layout to drift.
+SW_INC       := $(REPO)/sw/libpacketwyrm/include
+FLOW_DPI_OBJ := $(CURDIR)/sim_build/pw_flow_template.o $(CURDIR)/sim_build/pw_flow_dpi.o
+FLOW_SIM     := $(REPO)/sim/common/pw_flow_sim_pkg.sv $(REPO)/sim/common/pw_flow_table_model.sv
+FLOW_GEN_REF := $(REPO)/sim/ref/pw_flow_gen_multi_ref.sv
+TB_EQUIV     := flow_gen_equiv_tb/tb_flow_gen_equiv.sv
+EQUIV_ARGS   ?=
+
+
 VFLAGS := --binary -j 0 \
           -Wall \
           -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
@@ -163,6 +174,8 @@ VFLAGS := --binary -j 0 \
           -Wno-PINCONNECTEMPTY \
           --timing
 
+# (sim_ftb = flow table unit test; sim_equiv = old-vs-new generator equivalence)
+.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit
 .PHONY: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_spi sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_all wave clean vectors
 
 sim: sim_build/data_plane
@@ -212,6 +225,9 @@ sim_fgm: sim_build/flow_gen_multi
 
 sim_fge: sim_build/flow_gen_encap
 	./sim_build/flow_gen_encap
+
+sim_equiv: sim_build/flow_gen_equiv
+	./sim_build/flow_gen_equiv $(EQUIV_ARGS)
 
 sim_ftb: sim_build/flow_table_bram
 	./sim_build/flow_table_bram
@@ -266,7 +282,7 @@ sim_top: sim_build/phase3_top
 # the generator binary by path so re-running this also captures
 # any change to csr.h that lands in the host stack.
 $(VECTORS): $(REPO)/sw/build/gen_bar_vectors | vectors
-	$(REPO)/sw/build/gen_bar_vectors $(VECTORS)
+	$(REPO)/sw/build/gen_bar_vectors $(VECTORS) vectors/flow_frames.hex
 
 vectors:
 	mkdir -p $@
@@ -277,7 +293,7 @@ vectors_clean:
 sim_vec: sim_build/wire_vectors $(VECTORS)
 	./sim_build/wire_vectors
 
-sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec
+sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit
 
 wave: VFLAGS += --trace-fst
 wave: clean sim_build/data_plane
@@ -386,14 +402,58 @@ sim_build/parser_bounds: $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/pha
 sim_build/flow_gen_axis: $(REPO)/rtl/phase3/pw_flow_gen_axis.sv flow_gen_axis_tb/tb_flow_gen_axis.sv
 	$(VERILATOR) $(VFLAGS) -Mdir sim_build --top-module tb_flow_gen_axis -o flow_gen_axis $(REPO)/rtl/phase3/pw_flow_gen_axis.sv flow_gen_axis_tb/tb_flow_gen_axis.sv
 
-sim_build/flow_gen_multi: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_multi_tb/tb_flow_gen_multi.sv
-	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_gen_multi -o flow_gen_multi $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_multi_tb/tb_flow_gen_multi.sv
+sim_build/flow_gen_multi: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_multi_tb/tb_flow_gen_multi.sv $(FLOW_DPI_OBJ)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_gen_multi -o flow_gen_multi $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_multi_tb/tb_flow_gen_multi.sv $(FLOW_DPI_OBJ)
 
-sim_build/flow_gen_encap: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_encap_tb/tb_flow_gen_encap.sv
-	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_gen_encap -o flow_gen_encap $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_encap_tb/tb_flow_gen_encap.sv
+sim_build/flow_gen_encap: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_encap_tb/tb_flow_gen_encap.sv $(FLOW_DPI_OBJ)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_gen_encap -o flow_gen_encap $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(REPO)/rtl/phase3/pw_parser_axis.sv flow_gen_encap_tb/tb_flow_gen_encap.sv $(FLOW_DPI_OBJ)
 
-sim_build/flow_table_bram: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/shared/pw_csr_window.sv $(REPO)/rtl/phase3/pw_flow_table_bram.sv flow_table_bram_tb/tb_flow_table_bram.sv
-	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_table_bram -o flow_table_bram $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/shared/pw_csr_window.sv $(REPO)/rtl/phase3/pw_flow_table_bram.sv flow_table_bram_tb/tb_flow_table_bram.sv
+sim_build/flow_table_bram: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_flow_table_bram.sv flow_table_bram_tb/tb_flow_table_bram.sv $(FLOW_DPI_OBJ)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_table_bram -o flow_table_bram $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_flow_table_bram.sv flow_table_bram_tb/tb_flow_table_bram.sv $(FLOW_DPI_OBJ)
+
+$(CURDIR)/sim_build/pw_flow_template.o: $(REPO)/sw/libpacketwyrm/src/flow_template.c $(wildcard $(SW_INC)/packetwyrm/*.h)
+	mkdir -p sim_build
+	$(CC) -std=c11 -O2 -fPIC -Wall -I$(SW_INC) -c -o $@ $<
+
+$(CURDIR)/sim_build/pw_flow_dpi.o: $(REPO)/sim/common/pw_flow_dpi.c $(wildcard $(SW_INC)/packetwyrm/*.h)
+	mkdir -p sim_build
+	$(CC) -std=c11 -O2 -fPIC -Wall -I$(SW_INC) -c -o $@ $<
+
+# Reference parser (sim/ref, frozen) vs production parser, cycle by cycle.
+PARSER_EQUIV_SRC = $(REPO)/rtl/phase3/pw_classifier_pkg.sv ref/pw_parser_axis_ref.sv $(REPO)/rtl/phase3/pw_parser_axis.sv parser_equiv_tb/tb_parser_equiv.sv
+sim_build/parser_equiv: $(PARSER_EQUIV_SRC)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_parser_equiv -o parser_equiv $(PARSER_EQUIV_SRC)
+sim_pequiv: sim_build/parser_equiv
+	./sim_build/parser_equiv $(PEQUIV_ARGS)
+
+# Reference field classifier (sim/ref, frozen) vs production, cycle by cycle.
+FCLASS_EQUIV_SRC = $(REPO)/rtl/phase3/pw_classifier_pkg.sv $(REPO)/rtl/phase3/pw_slice_match.sv ref/pw_field_classifier_ref.sv $(REPO)/rtl/phase3/pw_field_classifier.sv fclass_equiv_tb/tb_fclass_equiv.sv
+sim_build/fclass_equiv: $(FCLASS_EQUIV_SRC)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_fclass_equiv -o fclass_equiv $(FCLASS_EQUIV_SRC)
+sim_fcequiv: sim_build/fclass_equiv
+	./sim_build/fclass_equiv $(FCEQUIV_ARGS)
+
+# Reference stats snapshot (sim/ref, frozen) vs production, cycle by cycle.
+STATS_EQUIV_SRC = ref/pw_stats_snapshot_ref.sv $(REPO)/rtl/phase3/pw_stats_snapshot.sv stats_equiv_tb/tb_stats_equiv.sv
+sim_build/stats_equiv: $(STATS_EQUIV_SRC)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_stats_equiv -o stats_equiv $(STATS_EQUIV_SRC)
+sim_sequiv: sim_build/stats_equiv
+	./sim_build/stats_equiv $(SEQUIV_ARGS)
+
+# Re-commit a transmitting flow's row: every frame must be wholly old or new.
+RECOMMIT_SRC = $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(REPO)/rtl/phase3/pw_flow_table_bram.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv flow_recommit_tb/tb_flow_recommit.sv
+sim_build/flow_recommit: $(RECOMMIT_SRC) $(FLOW_DPI_OBJ)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_recommit -o flow_recommit $(RECOMMIT_SRC) $(FLOW_DPI_OBJ)
+sim_recommit: sim_build/flow_recommit
+	./sim_build/flow_recommit $(RECOMMIT_ARGS)
+
+# Old generator (sim/ref, frozen) vs new generator, cycle by cycle.
+sim_build/flow_gen_equiv: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(FLOW_GEN_REF) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_EQUIV) $(FLOW_DPI_OBJ)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Wno-BLKANDNBLK -Wno-MULTIDRIVEN \
+	    -Mdir sim_build --top-module tb_flow_gen_equiv -o flow_gen_equiv \
+	    $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(FLOW_GEN_REF) \
+	    $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_EQUIV) $(FLOW_DPI_OBJ)
+
 
 sim_build/frame_saf: $(REPO)/rtl/phase3/pw_frame_saf.sv $(TB_SAF)
 	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET \
@@ -427,34 +487,37 @@ sim_build/dma_slowpath: $(REPO)/rtl/phase3/pw_dma_slowpath.sv $(TB_DMA)
 	    -o dma_slowpath \
 	    $(REPO)/rtl/phase3/pw_dma_slowpath.sv $(TB_DMA)
 
-sim_build/data_plane_axis: $(DPA_RTL) $(TB_DPA)
+sim_build/data_plane_axis: $(DPA_RTL) $(FLOW_SIM) $(TB_DPA) $(FLOW_DPI_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET \
 	    -Mdir sim_build \
 	    --top-module tb_data_plane_axis \
 	    -o data_plane_axis \
-	    $(DPA_RTL) $(TB_DPA)
+	    $(DPA_RTL) $(FLOW_SIM) $(TB_DPA) $(FLOW_DPI_OBJ)
 
 # The core now instantiates pw_dma_slowpath (taxi async-FIFO+adapter), resolved
 # from the taxi rtl dirs via -y. SYNCASYNCNET/MULTIDRIVEN/UNOPTFLAT are expected
 # for the CDC FIFO (same as the standalone sim_dma rule).
-sim_build/phase3_top: $(TOP_RTL) $(TB_TOP)
+sim_build/phase3_top: $(TOP_RTL) $(FLOW_SIM) $(TB_TOP) $(FLOW_DPI_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Wno-MULTIDRIVEN -Wno-UNOPTFLAT \
 	    -Wno-PINMISSING -Wno-TIMESCALEMOD \
 	    -y $(TAXI_AXIS) -y $(TAXI_SYNC) -y $(TAXI_LIB) \
 	    -Mdir sim_build \
 	    --top-module tb_phase3_top \
 	    -o phase3_top \
-	    $(TOP_RTL) $(TB_TOP)
+	    $(TOP_RTL) $(FLOW_SIM) $(TB_TOP) $(FLOW_DPI_OBJ)
 
-sim_build/wire_vectors: $(FULL_RTL) $(TB_VEC)
+sim_build/wire_vectors: $(FULL_RTL) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_VEC)
 	$(VERILATOR) $(VFLAGS) \
 	    -Mdir sim_build \
 	    --top-module tb_wire_vectors \
 	    -o wire_vectors \
-	    $(FULL_RTL) $(TB_VEC)
+	    $(FULL_RTL) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_VEC)
 
-# Tell the C generator to live under sw/.
-$(REPO)/sw/build/gen_bar_vectors:
+# Tell the C generator to live under sw/. Always re-run the sub-make so a change
+# to csr.h / flow_template.c rebuilds it (and thereby regenerates the vectors).
+.PHONY: FORCE
+FORCE:
+$(REPO)/sw/build/gen_bar_vectors: FORCE
 	$(MAKE) -C $(REPO)/sw gen_bar_vectors
 
 clean:

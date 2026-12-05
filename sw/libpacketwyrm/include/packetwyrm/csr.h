@@ -104,7 +104,7 @@ enum {
     PWFPGA_WIN_HASH_MASK            = 0x2F00,  /* 11 words: global key mask */
     PWFPGA_REG_HASH_SEED            = 0x2FFC,
     PWFPGA_WIN_FC_HASH              = 0x3000,  /* HASH_DEPTH x 64 B (0x3000..0x4FFF) */
-    PWFPGA_WIN_FLOW_TABLE           = 0x6000,  /* 0x6000..0x9FFF */
+    PWFPGA_WIN_FLOW_TABLE           = 0x5000,  /* 0x5000..0x9FFF (32 x 640 B template rows) */
     PWFPGA_WIN_HISTOGRAM            = 0xA000,  /* 0xA000..0xBFFF (8 KB) */
     PWFPGA_WIN_STATS_SNAPSHOT       = 0xC000,  /* 0xC000..0xFFFF */
 };
@@ -237,6 +237,12 @@ enum {
     PWFPGA_CAP_HAS_TIMESTAMP_SYNC = 1u << 4,
     PWFPGA_CAP_HAS_MIRROR         = 1u << 5,
     PWFPGA_CAP_HAS_PUNT           = 1u << 6,  /* slow-path RX/TX windows */
+    /* The flow table takes host-built TEMPLATE rows (struct pwfpga_flow_row,
+     * 640 B at PWFPGA_WIN_FLOW_TABLE = 0x5000) instead of the structured
+     * 256-byte pwfpga_flow_config rows at 0x6000. A bitstream without this bit
+     * decodes the old layout and MUST NOT be programmed by this library (and a
+     * bitstream with it ignores old-layout rows: no row magic -> never valid). */
+    PWFPGA_CAP_FLOW_TEMPLATE      = 1u << 7,
 };
 
 /* Classifier actions. */
@@ -311,6 +317,19 @@ enum pwfpga_payload_mode {
  * dp_clk or the generated line rate will be off by the ratio. */
 #define PWFPGA_DATA_PLANE_CLOCK_HZ  156250000u
 
+/* Structured description of ONE generator flow: the host-side input of the
+ * template builder (pwfpga_flow_row_build, flow_template.c). This is what the
+ * flow compiler, the daemon and the standalone HW tools fill in and hand to
+ * backend->flow_write().
+ *
+ * It is NOT the flow-table wire format any more. Up to the structured-row
+ * bitstreams the FPGA decoded this very struct (256-byte stride at 0x6000) and
+ * did the frame layout + checksums itself; the template bitstreams
+ * (PWFPGA_CAP_FLOW_TEMPLATE) take a host-built struct pwfpga_flow_row instead.
+ * The packed byte layout below is still FROZEN (static asserts): it is the
+ * input format of the simulation-only reference generator
+ * (sim/ref/pw_flow_gen_multi_ref.sv, via pw_decode_flow_row) that the
+ * old-vs-new byte-equivalence testbench drives, and of the sim DPI bridge. */
 struct pwfpga_flow_config {
     uint8_t  enable;
     uint8_t  egress_local_port;
@@ -381,7 +400,7 @@ struct pwfpga_flow_config {
 
     /* IPv6 addresses (used when ip_version == 6; the row is then emitted as
      * an IPv6/UDP frame with a correct UDP checksum). Network byte order.
-     * These push the row past 128 B, so PWFPGA_FLOW_STRIDE is 256. */
+     * (These pushed the legacy structured row past 128 B.) */
     uint8_t  ipv6_src[16];       /* bytes 108..123 */
     uint8_t  ipv6_dst[16];       /* bytes 124..139 */
 
@@ -457,6 +476,114 @@ _Static_assert(offsetof(struct pwfpga_flow_config, frame_template) == 240,
                "frame_template must be at wire byte 240");
 _Static_assert(offsetof(struct pwfpga_flow_config, l2_ethertype) == 242,
                "l2_ethertype must be at wire byte 242");
+
+/* ------------------------------------------------------------------------
+ * Flow-table WIRE row: host-built header template + patch microcode.
+ *
+ * The FPGA no longer knows any protocol. For each flow the host writes one
+ * row of little-endian 32-bit words (stride PWFPGA_FLOW_STRIDE = 640 B):
+ *
+ *   words 0..31    descriptor (scheduling + per-frame arithmetic operands)
+ *   words 32..151  template: PWFPGA_FLOW_TMPL_BEATS (24) beats x 5 words
+ *   words 152..159 unused (word 159 of row 31 is the commit register)
+ *
+ * Template beat b (frame bytes 8b..8b+7; byte k of the frame is bits
+ * [8(k%8) +: 8] of the 64-bit beat, exactly as on the 64-bit AXIS bus):
+ *   +0,+1  T   64-bit template data (the finished header bytes)
+ *   +2,+3  M   64-bit patch mask (1 = this bit is rewritten per frame)
+ *   +4     SEL 4 x 5-bit source selectors, one per 16-bit lane (lane l =
+ *              frame bytes 8b+2l, 8b+2l+1); enum pwfpga_patch_src
+ *
+ * Per frame the generator emits, for every beat of the header region,
+ *
+ *     out = T ^ (M & D)          D = the four selected 16-bit sources, each
+ *                                    placed big-endian in its lane
+ *
+ * and zeros beyond the template. So a patched bit carries D XOR the template
+ * bit under it: the host stores 0 there for a plain overwrite, or a constant
+ * to XOR in (the per-field / per-lane "salt" of a random IPv6 modifier --
+ * xorshift32 is GF(2)-linear, so scramble(seq ^ salt) == scramble(seq) ^
+ * scramble(salt)). A static field simply has M = 0.
+ *
+ * Dynamic fields must start on an even frame offset (16-bit lanes). Every
+ * source is available on every lane, so a header may shift 16-bit parity
+ * (e.g. a 14-byte inner Ethernet) without an RTL change.
+ *
+ * Per-frame values (all derived from the flow's sequence number `seq`, the
+ * launch timestamp, and `paylen` = swept frame length - ovh, floored at 32 for
+ * the TEST template):
+ *   SEQ0..3   seq[15:0] .. seq[63:48]
+ *   SEQ1P1..3 seq[31:16] + (1..3 << 12)      (increment mode of v6 lanes 1..3)
+ *   SCR0/1    xorshift32(seq[31:0]) low / high 16 bits
+ *   SCRH0     xorshift32(seq[63:32]) low 16 bits  (random MAC high word)
+ *   SCRP      xorshift32(seq[31:0])[18:3]         (random VLAN / L4 port)
+ *   TS0..3    64-bit launch timestamp words
+ *   LEN0..2   len_base[k] + paylen
+ *   CSUM0     ~fold(csum_base[0] + paylen)             (static-address IPv4 hdr)
+ *   CSUM1     ~fold(csum_base[1] + paylen + A4)        (modifier-aware IPv4 hdr)
+ *   L4CSUM    ~fold(l4_base + l4_len_mul*paylen + A + P [+ seq words])
+ *             -- the PARTIAL L4 checksum (tx timestamp excluded; pw_ts_insert
+ *             folds the departure stamp in at egress)
+ * where the checksum operands that change per frame are recomputed from the
+ * descriptor's eight 32-bit "address lanes" and two 16-bit "port lanes":
+ *   lane i value = mask[i] & (rand[i] ? xorshift32(seq[31:0]) ^ k[i]
+ *                                     : seq[31:0] + (off[i] << 28))
+ *   A  = sum of the 16 half-words of all eight lanes;  A4 = lanes 0 and 4 only
+ *   port j value = pmask[j] & (prand[j] ? SCRP : SEQ0);  P = port0 + port1
+ * Everything static is pre-summed by the host into the 16-bit folded bases.
+ * ---------------------------------------------------------------------- */
+#define PWFPGA_FLOW_ROW_WORDS        160u   /* stride / 4 */
+#define PWFPGA_FLOW_ROW_USED_WORDS   152u   /* descriptor + template */
+#define PWFPGA_FLOW_DESC_WORDS       32u
+#define PWFPGA_FLOW_TMPL_BEATS       24u
+#define PWFPGA_FLOW_TMPL_BYTES       (PWFPGA_FLOW_TMPL_BEATS * 8u)   /* 192 */
+#define PWFPGA_FLOW_BEAT_WORDS       5u
+#define PWFPGA_FLOW_ROW_MAGIC        0x50575431u   /* "PWT1": row format id */
+#define PWFPGA_FLOW_ADDR_LANES       8u
+#define PWFPGA_FLOW_PORT_LANES       2u
+#define PWFPGA_FLOW_LEN_SLOTS        3u
+
+/* Descriptor word indices and fields. */
+enum {
+    /* [0] valid  [7:4] egress port  [9:8] frame template (payload floor /
+     * stampable: 0 = TEST)  [27:16] ovh = header bytes of a 0-payload frame */
+    PWFPGA_FLOW_W_CTRL     = 0,
+    PWFPGA_FLOW_W_TOKENS   = 1,   /* Q16.16 bytes/cycle */
+    PWFPGA_FLOW_W_BUCKET   = 2,   /* [15:0] burst cap bytes  [31:16] frame cost bytes */
+    PWFPGA_FLOW_W_LEN      = 3,   /* [15:0] frame_len_min    [31:16] frame_len_max */
+    PWFPGA_FLOW_W_STEP_L4  = 4,   /* [15:0] frame_len_step   [31:16] l4_base */
+    PWFPGA_FLOW_W_LENB01   = 5,   /* [15:0] len_base[0]      [31:16] len_base[1] */
+    PWFPGA_FLOW_W_LENB2    = 6,   /* [15:0] len_base[2] */
+    PWFPGA_FLOW_W_CSUMB    = 7,   /* [15:0] csum_base[0]     [31:16] csum_base[1] */
+    PWFPGA_FLOW_W_PMASK    = 8,   /* [15:0] port lane 0 mask [31:16] port lane 1 mask */
+    /* [7:0] address-lane rand  [23:8] address-lane inc offset (2 b each)
+     * [24] port0 rand [25] port1 rand [27:26] l4_len_mul (0..2)
+     * [28] L4 sum += seq[63:0] words (test header)  [29] += seq[31:0] words (TCP seq) */
+    PWFPGA_FLOW_W_FLAGS    = 9,
+    PWFPGA_FLOW_W_MAGIC    = 15,  /* PWFPGA_FLOW_ROW_MAGIC, else the row is never valid */
+    PWFPGA_FLOW_W_LANE_MASK = 16, /* 8 words */
+    PWFPGA_FLOW_W_LANE_K    = 24, /* 8 words */
+    PWFPGA_FLOW_W_TMPL      = 32, /* 24 beats x {T lo, T hi, M lo, M hi, SEL} */
+};
+
+/* Per-lane patch source selector (5 bits). MUST match pw_axis_pkg.sv. */
+enum pwfpga_patch_src {
+    PWFPGA_PSRC_NONE   = 0,
+    PWFPGA_PSRC_SEQ0   = 1,  PWFPGA_PSRC_SEQ1 = 2, PWFPGA_PSRC_SEQ2 = 3, PWFPGA_PSRC_SEQ3 = 4,
+    PWFPGA_PSRC_SEQ1P1 = 5,  PWFPGA_PSRC_SEQ1P2 = 6, PWFPGA_PSRC_SEQ1P3 = 7,
+    PWFPGA_PSRC_SCR0   = 8,  PWFPGA_PSRC_SCR1 = 9, PWFPGA_PSRC_SCRH0 = 10, PWFPGA_PSRC_SCRP = 11,
+    PWFPGA_PSRC_TS0    = 12, PWFPGA_PSRC_TS1 = 13, PWFPGA_PSRC_TS2 = 14, PWFPGA_PSRC_TS3 = 15,
+    PWFPGA_PSRC_LEN0   = 16, PWFPGA_PSRC_LEN1 = 17, PWFPGA_PSRC_LEN2 = 18,
+    PWFPGA_PSRC_CSUM0  = 19, PWFPGA_PSRC_CSUM1 = 20,
+    PWFPGA_PSRC_L4CSUM = 21,
+    PWFPGA_PSRC__COUNT = 22,
+};
+
+struct pwfpga_flow_row {
+    uint32_t w[PWFPGA_FLOW_ROW_WORDS];
+};
+_Static_assert(sizeof(struct pwfpga_flow_row) == 640,
+               "pwfpga_flow_row must be exactly one flow-table stride (640 B)");
 
 enum pwfpga_encap_type {
     PWFPGA_ENCAP_NONE    = 0,
@@ -643,7 +770,7 @@ struct pwfpga_xdma_poll_wb {
  *     flow[N] base:   PWFPGA_WIN_HISTOGRAM + N * PWFPGA_FLOW_HIST_STRIDE
  */
 #define PWFPGA_CLASSIFIER_STRIDE       128u
-#define PWFPGA_FLOW_STRIDE             256u   /* 256 (was 128): IPv6 addrs push the row past 128 B */
+#define PWFPGA_FLOW_STRIDE             640u   /* one template row (struct pwfpga_flow_row) */
 #define PWFPGA_PORT_STATS_STRIDE       128u
 #define PWFPGA_FLOW_STATS_STRIDE       128u
 #define PWFPGA_FLOW_HIST_STRIDE        128u   /* 16 * 8 bytes = 16 buckets */
@@ -655,13 +782,10 @@ struct pwfpga_xdma_poll_wb {
  * address before its stride would carry the access OUT of its own window and
  * alias the neighbouring one (which is still inside the BAR, so a bare
  * "within BAR" bound would not catch it). Derived from the window map above:
- *  - flow-table rows fill the window up to the histogram window (0xA000): 64
- *    stride slots. The flow-commit register sits in the UNUSED tail of the
- *    last slot (row 63 data is sizeof(pwfpga_flow_config)=244 B, ending at
- *    0x9FF4, before commit at 0x9FFC), so all 64 rows are usable -- bounding
- *    by the commit register would wrongly reject row 63. bar_flow_write()
- *    additionally checks the actual 244-B extent vs the commit register, so a
- *    future struct growth can't silently overrun it.
+ *  - flow-table rows fill the window (0x5000) up to the histogram window
+ *    (0xA000): 32 stride slots of 640 B. The flow-commit register is the LAST
+ *    dword of row 31's slot (0x9FFC); a row only occupies its first
+ *    PWFPGA_FLOW_ROW_USED_WORDS dwords, so all 32 rows are usable.
  *  - histogram slots end where the stats-snapshot window begins (0xC000);
  *  - flow-stats slots (inside the snapshot window, above the port blocks) end
  *    at the window's control registers (DP_RESET at window + 0x3FF4).
@@ -678,7 +802,10 @@ struct pwfpga_xdma_poll_wb {
 /* Commit/trigger/clear registers sit above each window's 8 KB data
  * region (64 rows * 128 B), at window + 0x3FFC / 0x3FF8. */
 #define PWFPGA_REG_CLASSIFIER_COMMIT       (PWFPGA_WIN_CLASSIFIER + 0x3FFCu)
-#define PWFPGA_REG_FLOW_COMMIT             (PWFPGA_WIN_FLOW_TABLE + 0x3FFCu)
+/* The flow window is 0x5000..0x9FFF (20 KB = 32 rows x 640 B); its commit
+ * register keeps its historical absolute address 0x9FFC, i.e. the LAST dword
+ * of row 31's slot (a row only uses PWFPGA_FLOW_ROW_USED_WORDS of its 160). */
+#define PWFPGA_REG_FLOW_COMMIT             (PWFPGA_WIN_FLOW_TABLE + 0x4FFCu)
 #define PWFPGA_REG_STATS_SNAPSHOT_TRIGGER  (PWFPGA_WIN_STATS_SNAPSHOT + 0x3FFCu)
 /* Write 1: soft-clear all RX checker counters + re-baseline sequence
  * tracking (no rst_n). `test arm` uses this so a measurement run starts

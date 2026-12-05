@@ -69,7 +69,7 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
         if (cp->hash_entries[i].index >= PWFPGA_HASH_DEPTH)        return PW_E_INVAL;
 
     /* Enforce the card's REAL flow capacity, not just the BAR-window ceiling
-     * checked above: PWFPGA_FLOW_TABLE_ROWS (64) is how many rows the CSR
+     * checked above: PWFPGA_FLOW_TABLE_ROWS is how many rows the CSR
      * window can address, but the bitstream only implements num_local_flows
      * (32 on the shipping build) generator/checker slots. A row programmed
      * past that writes back fine yet drives nothing, so the flow would look
@@ -90,6 +90,26 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
                   "(num_local_flows); reduce measured flows or mark some background",
                   cp->n_flow_rows, (unsigned)info.num_local_flows);
         return PW_E_NO_RESOURCES;
+    }
+
+    /* Flow rows are written in the template + patch wire format
+     * (flow_template.c). A bitstream that predates it decodes the flow window
+     * as the old structured rows at a different base, so programming it would
+     * silently produce no (or garbage) traffic: refuse with the concrete reason
+     * instead. Only checked when there is something to program, so a daemon
+     * can still clear / inspect an old card; and, like the capacity check
+     * above, only when card_info is real (num_local_flows != 0). */
+    if (have_info && info.num_local_flows != 0 && cp->n_flow_rows > 0 &&
+        !(info.capabilities & PWFPGA_CAP_FLOW_TEMPLATE)) {
+        char path[32];
+        snprintf(path, sizeof(path), "card%u", (unsigned)cp->card_id);
+        prog_diag(diag, PW_E_BACKEND, path,
+                  "bitstream does not advertise the template flow-table format "
+                  "(capabilities 0x%08x lacks FLOW_TEMPLATE 0x%08x); this host "
+                  "software cannot program its generator -- update the bitstream "
+                  "(or use the matching older host software)",
+                  (unsigned)info.capabilities, (unsigned)PWFPGA_CAP_FLOW_TEMPLATE);
+        return PW_E_BACKEND;
     }
 
     #define CHK(call) do { \

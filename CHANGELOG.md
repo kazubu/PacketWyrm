@@ -8,6 +8,240 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator: host-built template + FPGA patch engine)
+
+Commit ids in this section name the commit whose `rtl/` and `fpga/` trees were
+built and measured. The builds themselves were made from a development branch
+with the same trees but different commit ids, so the git id embedded in each
+bitstream is the development one:
+
+| commit here | change | built as | build_id |
+|---|---|---|---|
+| `9fbb236` | template + patch generator | `f6bb75c` | `0x6b11adfa` |
+| `542997e` | TX counters in distributed RAM | `50d091a` | `0x6b12171d` |
+| `0d5c4d7` | parser capture by beat number | `d4be153` | `0x6b122933` |
+| `df24ffc` | classifier priority matrix | `06633f1` | `0x6b124b56` |
+| `faa343e` | stats shadow in distributed RAM | `0c978e3` | `0x6b12cae6` |
+| `1476622` | reset on a global buffer | `2581ef7` | `0x6b12d275` |
+| `e44176b` | atomic row replacement | `9e557f4` | `0x6b13093b` |
+| `44747d2` | punt FIFO out of the soft reset (+ tools) | `3da6eb6` | `0x6b132f16` |
+| `6f9cec1` | DMA bridge and MAC CDC FIFO resets | `854a983` | `0x6b13de35` |
+
+
+- **`pw_flow_gen_multi` no longer builds headers.** The host compiles each flow
+  into a finished header image (24 × 64-bit beats) plus per-16-bit-lane patch
+  selectors and checksum bases (`flow_template.c`, `pwfpga_flow_row_build`); the
+  generator streams the image from block RAM and emits `T ^ (M & D)` with `D`
+  chosen per lane from 22 per-frame sources (sequence number, its xorshift32
+  scrambles, launch timestamp, length fields, IPv4 header checksums, partial L4
+  checksum). No header byte buffer, no variable-offset muxing. Scheduling
+  (round-robin, token bucket, pipeline priming, seq commit at launch) and the
+  `pw_ts_insert` checksum contract are unchanged. All generator features are
+  kept and are bit-identical to the previous generator.
+- **One frame-layout implementation.** `flow preview` runs the same row builder
+  and a C model of the patch engine (`pwfpga_flow_row_emit`), replacing its
+  separate layout code.
+- **Flow window wire format changed (not backward compatible).** The window
+  moved `0x6000 → 0x5000` (commit register stays at `0x9FFC`), the row stride is
+  640 B (160 words, 152 used) and the window holds 32 rows. A new capability bit
+  `CAP_FLOW_TEMPLATE` (0x80; Phase 3 capabilities `0x2D → 0xAD`) marks the
+  format; `pw_program_card()` refuses to program TX flows into a card without it
+  ("bitstream ... FLOW_TEMPLATE"), and rows carry a magic word so old-format
+  rows are inert on a new bitstream. **Daemon and bitstream must be updated
+  together.**
+- **Commit walk** is now 160 words per row: ≈ 33 µs for 32 rows (was ≈ 13 µs);
+  `bar_flow_commit()`'s 200 µs wait still covers it.
+- **Row liveness guard.** A row is live only if valid, magic-tagged and written
+  whole, in ascending word order, since reset. Previously unwritten *words* were
+  substituted with zero; now a partially rewritten row is inert.
+- **Raw L2/L3 template + encapsulation** is rejected with `PW_E_INVAL` at
+  compile / `flow_write` (the validator already forbade it; the old RTL would
+  have emitted a frame for a hand-built row).
+- **`flow preview` now shows exactly the generator's bytes** (except that it
+  still fills in the UDP/IPv4 checksum the wire carries as 0). Visible
+  differences from the old preview: VLAN PCP is 0 (the generator never emitted
+  the configured PCP), an `ip`-template frame carries the flow's L4 protocol
+  number, and an explicit `ttl: 0` / `tcp_flags: 0` is shown as 0 rather than
+  a default.
+- **Measured (AS02MC04, Vivado v2025.2, default strategies, post-route, one
+  run each; `1599772` → `9fbb236`):** total LUT 153,149 (94.12%) → 132,000
+  (81.12%); generator 19,548 / 18,585 → 11,230 / 9,530 LUT per port; flow table
+  4,982 → 3,319 LUT and 44 → 35.5 block RAM tiles; total FF 125,845 → 119,590.
+  Timing met in both (WNS +0.045 → +0.054 ns, not a significant difference).
+  Details in `docs/design/rtl-modules.md`.
+- **Generator TX counters moved to a distributed RAM.** The per-slot frame /
+  byte counters (3,584 FF and a 32:1 read mux per generator) are now a RAM read
+  one slot at a time by the stats walk; a per-slot flag emulates the one-cycle
+  `stats_clear`. Counter values and read timing are unchanged (the equivalence
+  testbench compares them every cycle, including a clear landing on a frame's
+  last beat). Generator ports changed: `stats_rd_addr_i` in, scalar
+  `tx_count_o` / `tx_bytes_o` out. **Measured (`542997e`, same flow):** total
+  LUT 132,000 → 124,350 (76.42%), FF 119,590 → 112,292; generator 7,074 / 5,956
+  LUT and 5,510 / 4,485 FF per port; the RAM infers as distributed RAM; timing
+  met (WNS +0.059 ns). Cumulative from `1599772`: 153,149 → 124,350 LUT.
+- **Parser header capture written by beat number.** An out-of-context
+  synthesis showed about half of each parser (11,176 of 21,908 LUT cells) was
+  the capture write `hdr[byte_off + k]`; header byte b is now written from lane
+  b%8 during beat b/8. Parser outputs are unchanged for streams whose non-final
+  beats are full (always true from the MAC RX path); new `sim/parser_equiv_tb`
+  (`make -C sim sim_pequiv`) compares it with the previous parser
+  (`sim/ref/pw_parser_axis_ref.sv`) every cycle. **Measured (`0d5c4d7`):**
+  parser alone 21,908 → 12,347 LUT cells (capture 11,176 → 215); full build
+  total LUT 124,350 → 110,935 (68.18%), each parser 21.2k → 15.7k; timing met
+  (WNS +0.021 ns, worst paths in the field classifier). Cumulative from
+  `1599772`: 153,149 → 110,935 LUT.
+- **Field classifier: rule priority order precomputed at rule-write time.**
+  The priority winner compared every pair of rule priorities combinationally
+  (32 × 31 eight-bit compares); the pairwise order is now a register matrix
+  maintained when a rule is written. Classification results are unchanged; new
+  `sim/fclass_equiv_tb` (`make -C sim sim_fcequiv`) compares against the
+  previous classifier (`sim/ref/pw_field_classifier_ref.sv`) every cycle.
+  **Measured (`df24ffc`):** classifier alone 19,298 → 9,951 LUT cells; full
+  build total LUT 110,935 → 103,345 (63.51%), FF +1,583; WNS +0.021 → +0.256 ns
+  (the former worst path, `cmatch_q` → `result_o`, 14 → 9 logic levels).
+  Cumulative from `1599772`: 153,149 → 103,345 LUT.
+- **Stats snapshot: per-flow shadow moved to a distributed RAM.** The shadow
+  was NUM_FLOWS × 128 bytes of flip-flops with a NUM_FLOWS:1 read mux; the walk
+  writes one row per cycle and the host reads one dword at a time, so it is now
+  a RAM (asynchronous read, per-flow valid bit in place of the reset). Snapshot
+  contents and read timing are unchanged; new `sim/stats_equiv_tb`
+  (`make -C sim sim_sequiv`) compares against the previous module
+  (`sim/ref/pw_stats_snapshot_ref.sv`) every cycle. **Measured (`faa343e`):**
+  the module 8,137 LUT / 27,057 FF → 1,292 / 977; total LUT 103,345 → 96,372
+  (59.23%), total FF 113,878 → 87,802; timing met (WNS +0.212 ns, now set by the
+  data-plane reset net, which lost its automatically inserted global buffer).
+  Cumulative from `1599772`: 153,149 → 96,372 LUT, 125,845 → 87,802 FF.
+- **Board top: explicit global buffer on the data-plane reset.** After the
+  reductions above, Vivado no longer inserted a BUFG on `dp_rstn_sync[1]` by
+  itself and the fabric-routed reset became the worst timing path (`faa343e`).
+  The buffer is now instantiated in `pwfpga_top_phase3_board.sv`. **Measured
+  (`1476622`):** WNS +0.212 → +0.354 ns; reset recovery +0.212 → +1.273 ns; no
+  new warnings; LUT / FF unchanged (96,367 / 87,799). The worst path is now in
+  the MAC TX clock domain (TX CDC FIFO → MAC CRC), outside this work.
+  Cumulative from `1599772`: LUT 153,149 → 96,367 (94.12% → 59.22%), FF
+  125,845 → 87,799, WNS +0.045 → +0.354 ns.
+- **Replacing a transmitting flow's row is atomic per frame.** As first
+  written, the template flow table overwrote a row's template in place during
+  the commit walk and switched its descriptor at the end of the row, so a frame
+  launched in between could carry the new template with the old descriptor (the
+  pre-template table switched whole rows). Rows now have two template banks:
+  the walk fills the idle one and flips the bank together with the descriptor
+  and scheduling entry, and the generator stages the bank with the descriptor
+  and keeps it for the frame. New `sim/flow_recommit_tb` (`make -C sim sim_recommit`)
+  re-commits a running flow between two configurations and requires every frame
+  to equal the host model of one of them. Template RAM depth doubles.
+  **Measured and validated (`e44176b`, build_id `0x6b13093b`):** total LUT
+  96,512 (59.31%), FF 87,793, block RAM 192 → 200 tiles (template RAM 2K × 148:
+  8 RAMB36 + 1 RAMB18 per port), timing met (WNS +0.169 ns; the new bank paths
+  have > +3.8 ns). On hardware, 4 flows at 8 Gbit/s with all four rows
+  re-committed between two different configurations: the previous image
+  (`1476622`) shows 1,485 unmatched frames and loss / duplicate / reorder
+  counts over 2,000 commits; this image shows none over 20,000 commits
+  (about 24.6 M frames). Starting / stopping other flows 21,316 times while four
+  flows transmit: no loss, duplicate or reorder, and a 1 Mbit/s flow keeps its
+  rate (commits do not disturb token buckets).
+- **Hardware validation of `1476622`** (AS02MC04, flashed, build_id
+  `0x6b12d275`): identity / capabilities `0xAD`; loopback loss 0 with latency
+  31-32 ticks as before; RFC 2544 128-1518 B at 100.0 % with loss 0; 64 B single
+  flow at `burst_size: 1` 14.206 Mpps TX and RX; L4RAW / L3RAW / L2RAW 64 B;
+  modifiers, IPv6, VLAN, encapsulation matrix, header classification with 4 /
+  24 / 32 flows through the daemon; forward and punt; per-flow statistics
+  (tx = rx after stop, clear, monotonic over 294 reads); 6-minute 32-flow soak
+  with no loss / reorder / duplicate; data-plane reset recovery. The same set
+  was repeated on `e44176b` with the same results, plus rule priority (17
+  cases: lowest priority value wins, ties to the lowest index, re-prioritising
+  one rule, all 32 rules enabled). Not run: the bitstream / daemon mismatch
+  refusal (would need the old image re-flashed).
+  `pw_phase3_inject` fails only its timestamp check (the DMA receive path
+  returns `rx_ts = 0`; unchanged code).
+- **Fixed: a data-plane soft reset replayed punt frames already delivered.**
+  Found during hardware validation (present before this work): after
+  `DP_RESET`, frames that had already gone to the host reappeared on the DMA C2H
+  stream. `pw_dma_slowpath` applied the soft reset to the dp side of the punt
+  `taxi_axis_async_fifo` only; in frame-FIFO mode that zeroes the read pointer
+  in the XDMA clock domain but not the synchronized commit pointer, so the FIFO
+  looked non-empty and its old RAM contents were read out again. The punt FIFO
+  is now reset at power-on only (new `dp_fifo_rst` input), and the bridge's
+  store-and-forward stage handles the soft reset itself: a frame still being
+  received is dropped, a frame being handed to the FIFO is completed.
+  **Behaviour change:** complete punt frames already queued in the bridge
+  (up to one FIFO, 16 KB) are delivered after a soft reset instead of being
+  flushed. `sim_dma` gained three scenarios (the replay reproduced in
+  simulation before the fix; a reset at every offset into the hand-off; a reset
+  mid-receive). The vendored taxi FIFO is untouched; the inject FIFO still takes
+  the soft reset on its dp (read) side, which code reading suggests is not
+  affected (not tested). Built and on hardware as `44747d2` (build_id
+  `0x6b132f16`, WNS +0.237 ns): after a soft reset no frame reappears (6 of 6
+  runs, where the previous image replayed 15-16 each time), and resets issued
+  while punt traffic flows give no duplicate, corrupt or out-of-order frame.
+- **Fixed: the DMA bridge FIFOs replayed frames after a reset of one clock
+  domain.** The same hardware run showed the replay is not specific to the soft
+  reset: stale punt frames still appeared when a new process opened the card
+  (vfio resets the device), and `pw_phase3_inject` lost frames after punt
+  traffic. Simulation of the bridge reproduces both directions: a reset of only
+  the XDMA side replays stale *inject* frames into the data plane, a reset of
+  only the dp side replays stale *punt* frames to the host, each depending on
+  the parity of the FIFO's commit handshake (hence the varying amounts seen on
+  hardware). `pw_dma_slowpath` now synchronizes each domain's reset into the
+  other and resets both sides of both FIFOs whenever either asserts.
+  `sim_dma` covers XDMA-only, dp-only and staggered resets in both parities.
+  It turned out not to be the cause of the hardware symptoms (next entry);
+  it closes the hazard simulation showed in the bridge itself.
+- **Fixed: old frames were retransmitted on the wire every time the card was
+  opened.** Hardware investigation: opening the card makes vfio do a PCIe bus
+  reset, which resets the whole data plane (`dp_rst`) while the MAC clocks keep
+  running. `pw_mac_axis_cdc` reset only the write side of each port's TX async
+  FIFO on `dp_rst`; the read side kept a stale commit pointer, looked non-empty,
+  and the frames still in its RAM went out on the wire again at line rate (up to
+  one FIFO, 16 KB, per open) -- then looped back, matched the still-programmed
+  punt rule and reached the host, which is what looked like "stale punt frames".
+  `pw_mac_axis_cdc` predates this work and is unchanged by it until now.
+  `dp_rst` now drives the same stretched two-sided flush as the soft reset. The
+  mirror image on the RX FIFO (an `rx_rst` alone -- the PHY RX resetting --
+  re-delivers frames received earlier to the data plane; reproduced in
+  simulation, not observed on hardware) is fixed as well: `rx_rst` also resets
+  the read side, 8 cycles later so the FIFO first terminates a frame it is
+  delivering. `sim_cdc` gained scenarios for both (reproduced before the fix).
+  **Measured and validated (`6f9cec1`, build_id `0x6b13de35`):** total LUT
+  96,676 (59.41%), FF 87,833, block RAM 200 tiles, WNS +0.305 ns; the added
+  reset synchronizers appear in the CDC report as taxi reset-synchronizer
+  preset inputs covered by the existing false paths. On hardware, where the
+  previous image (`44747d2`) retransmitted on every open: reopening the card
+  with a 100 Mbit/s flow running leaves port 1 RX at 0 (was 124); a read-only
+  process after a drained run receives 0 frames (was 27-29); 24 consecutive
+  runs in separate processes are all clean (14 were contaminated).
+  `pw_phase3_inject` now returns its frame after punt traffic in every sequence
+  that failed before, and port counters match (8 sent / 8 received, was
+  0 / 64) -- so the inject failures were this FIFO too, though the DMA bridge
+  fix is in the same image and the two were not separated. Eleven tools run
+  back to back without a reboot all pass with nothing stale discarded. Full
+  regression repeated: loopback, 14.206 Mpps line rate, RFC 2544, forward,
+  punt, soft-reset recovery, the 11 daemon configurations, statistics,
+  re-commit of transmitting flows, rule priority, 6-minute 32-flow soak. The
+  RX-side case (a PHY RX reset alone) was not produced on hardware.
+  Cumulative from `1599772`: LUT 153,149 → 96,676, FF 125,845 → 87,833.
+- **Still open after validation (none introduced by this work):** DMA receive
+  returns `rx_ts = 0`, so `pw_phase3_inject` / punt timestamp checks fail; a
+  host that falls behind the 16-descriptor C2H ring can see 1-2 duplicate
+  frames; `pktwyrm firmware update --boot` reports "did not re-enumerate"
+  although the card did (it is not re-bound to vfio-pci); the flow-id map and
+  checker state survive a soft reset, so direct tools depend on what ran before
+  them; the bitstream / daemon mismatch refusal is covered by unit tests only.
+  The unit-test count differs by user: 4631 assertions as root, 4615 otherwise
+  (two tests that create a TAP device are skipped).
+- **Hardware test tools start from a quiet card.** `pw_phase3_modgen`,
+  `pw_phase3_ipv6gen`, `pw_phase3_punt` and `pw_phase3_inject` now commit
+  all-disabled flow rows and discard punt frames until none has arrived for
+  ~50 ms (`pw_tool_quiesce`), instead of polling once; they previously picked up
+  frames left by the tool run before them. Compiled only -- not run on hardware.
+- **Verification.** New `sim/flow_gen_equiv_tb` (`make -C sim sim_equiv`)
+  compares the previous generator (kept as `sim/ref/pw_flow_gen_multi_ref.sv`,
+  simulation only) with the new one cycle by cycle over a directed feature
+  matrix and random configurations, driving the new one from rows built by the
+  real host code over DPI-C. `sim/wire_vectors_tb` now replays the BAR image
+  into the real table + generator and compares the generated frames with the
+  host model's. `sim_ftb` (flow table unit test) joined `sim_all`.
+
 ### Fixed (code-review sweep)
 
 - **Frame preview: clamp too-short TEST frames instead of overrunning the

@@ -107,7 +107,15 @@ module pwfpga_top_phase3_board (
         if (!dp_arst_src) dp_rstn_sync <= 2'b00;
         else              dp_rstn_sync <= {dp_rstn_sync[0], 1'b1};
     end
-    wire dp_aresetn = dp_rstn_sync[1];
+    // The data-plane reset fans out to every dp_clk register (as an async clear
+    // and, for registers without a reset value, as a clock enable), so it rides
+    // a global buffer. Vivado used to insert one by itself (Opt 31-129) while
+    // the net's fanout was above its threshold; once the design shrank it
+    // stopped doing so and the fabric-routed reset became the worst timing
+    // path. Instantiating the buffer keeps the result independent of that
+    // heuristic.
+    wire dp_aresetn;
+    BUFG u_dp_rst_bufg (.I(dp_rstn_sync[1]), .O(dp_aresetn));
     wire dp_rst     = !dp_aresetn;
 
     // SFP control reset: assert on PCIe-domain reset OR MMCM unlocked. Async

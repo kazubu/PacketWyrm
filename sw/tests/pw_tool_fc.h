@@ -6,6 +6,7 @@
 #ifndef PW_TOOL_FC_H
 #define PW_TOOL_FC_H
 
+#include <unistd.h>
 #include "packetwyrm/backend.h"
 #include "packetwyrm/csr.h"
 
@@ -33,6 +34,30 @@ static inline pw_status pw_tool_fc_ing_udp(const struct pw_card_backend_ops *o, 
     PW_FC_W(o->write32(ctx, PWFPGA_FC_RULE_LIF(PWFPGA_WIN_FC_RULE, rule_i), lif));
     #undef PW_FC_W
     return s;
+}
+
+/* Start a punt-reading tool from a quiet card: stop whatever a previous tool
+ * left transmitting (commit all-disabled flow rows), then read and discard punt
+ * frames until none has arrived for ~50 ms (bounded at ~2 s). A single empty
+ * poll is not enough: frames still in flight, or still queued in the bridge's
+ * FIFO, arrive a little later and would be taken for this tool's own. Returns
+ * the number of frames discarded. */
+static inline unsigned pw_tool_quiesce(const struct pw_card_backend_ops *o, void *ctx,
+                                       unsigned num_flows) {
+    struct pwfpga_flow_config zf = {0};
+    if (o->flow_write)
+        for (unsigned r = 0; r < num_flows; r++) (void)o->flow_write(ctx, r, &zf);
+    if (o->flow_commit) (void)o->flow_commit(ctx);
+    unsigned dropped = 0;
+    if (!o->slow_path_rx) return 0;
+    uint8_t tmp[2048];
+    uint32_t lif;
+    for (unsigned quiet = 0, spins = 0; quiet < 50 && spins < 2000; spins++) {
+        if (o->slow_path_rx(ctx, tmp, sizeof tmp, &lif, NULL) > 0) { dropped++; quiet = 0; continue; }
+        usleep(1000);
+        quiet++;
+    }
+    return dropped;
 }
 
 #endif

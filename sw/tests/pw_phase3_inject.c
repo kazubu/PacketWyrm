@@ -47,9 +47,9 @@ int main(int argc, char **argv) {
 
     /* Clear stale flow rows. */
     {
-        struct pwfpga_flow_config zf = {0};
         unsigned nf = info.num_local_flows ? info.num_local_flows : 8;
-        for (unsigned r = 0; r < nf; r++) if (o->flow_write) o->flow_write(be.ctx, r, &zf);
+        unsigned stale = pw_tool_quiesce(o, be.ctx, nf);
+        if (stale) printf("discarded %u stale punt frame(s) before starting\n", stale);
     }
 
     /* Field-classifier rule: PUNT UDP/0xBEEF arriving on ingress 1. */

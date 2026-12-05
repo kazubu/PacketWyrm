@@ -260,6 +260,145 @@ package pw_axis_pkg;
             return l2 + (r.outer_v6 ? 40 : 20) + enc_hdr + inner;
     endfunction
 
+    // =====================================================================
+    // Template + patch flow rows (the generator's wire format).
+    //
+    // The host compiles each flow into finished header bytes (the template),
+    // a per-16-bit-lane patch instruction, and pre-folded length / checksum
+    // bases (sw/libpacketwyrm/src/flow_template.c; layout in csr.h). The FPGA
+    // never lays out a header: per beat it reads {T, M, SEL} from block RAM
+    // and emits  T ^ (M & D[SEL])  -- see pw_flow_gen_multi.
+    //
+    // One wire row = PW_FLOW_WROW_WORDS little-endian 32-bit words:
+    //   words 0..31   descriptor (scheduling + per-frame arithmetic operands)
+    //   words 32..151 PW_FLOW_TMPL_BEATS template beats x 5 words
+    //                 {T[31:0], T[63:32], M[31:0], M[63:32], SEL[19:0]}
+    //   words 152..159 unused (row 31's last word is the commit register)
+    // (pw_flow_row_t / pw_decode_flow_row above are the PRE-template structured
+    // row; kept for the legacy pw_flow_window and the simulation reference.)
+    // =====================================================================
+    parameter int PW_FLOW_WROW_WORDS   = 160;
+    parameter int PW_FLOW_WROW_BYTES   = PW_FLOW_WROW_WORDS * 4;
+    parameter int PW_FLOW_DESC_WORDS   = 32;
+    parameter int PW_FLOW_TMPL_BEATS   = 24;     // 192 template bytes
+    parameter int PW_FLOW_BEAT_WORDS   = 5;
+    parameter int PW_FLOW_BEAT_AW      = 5;      // beat index width in the template RAM
+    parameter logic [31:0] PW_FLOW_ROW_MAGIC = 32'h5057_5431;   // "PWT1", word 15
+
+    // Patch sources (5-bit SEL per 16-bit lane). Must match enum pwfpga_patch_src.
+    parameter logic [4:0] PW_PSRC_NONE   = 5'd0;
+    parameter logic [4:0] PW_PSRC_SEQ0   = 5'd1;   // seq[15:0]
+    parameter logic [4:0] PW_PSRC_SEQ1   = 5'd2;   // seq[31:16]
+    parameter logic [4:0] PW_PSRC_SEQ2   = 5'd3;   // seq[47:32]
+    parameter logic [4:0] PW_PSRC_SEQ3   = 5'd4;   // seq[63:48]
+    parameter logic [4:0] PW_PSRC_SEQ1P1 = 5'd5;   // (seq[31:0] + 1<<28)[31:16]
+    parameter logic [4:0] PW_PSRC_SEQ1P2 = 5'd6;   // (seq[31:0] + 2<<28)[31:16]
+    parameter logic [4:0] PW_PSRC_SEQ1P3 = 5'd7;   // (seq[31:0] + 3<<28)[31:16]
+    parameter logic [4:0] PW_PSRC_SCR0   = 5'd8;   // xorshift32(seq[31:0])[15:0]
+    parameter logic [4:0] PW_PSRC_SCR1   = 5'd9;   // xorshift32(seq[31:0])[31:16]
+    parameter logic [4:0] PW_PSRC_SCRH0  = 5'd10;  // xorshift32(seq[63:32])[15:0]
+    parameter logic [4:0] PW_PSRC_SCRP   = 5'd11;  // xorshift32(seq[31:0])[18:3]
+    parameter logic [4:0] PW_PSRC_TS0    = 5'd12;  // launch timestamp[15:0] .. [63:48]
+    parameter logic [4:0] PW_PSRC_TS1    = 5'd13;
+    parameter logic [4:0] PW_PSRC_TS2    = 5'd14;
+    parameter logic [4:0] PW_PSRC_TS3    = 5'd15;
+    parameter logic [4:0] PW_PSRC_LEN0   = 5'd16;  // len_base[n] + payload length
+    parameter logic [4:0] PW_PSRC_LEN1   = 5'd17;
+    parameter logic [4:0] PW_PSRC_LEN2   = 5'd18;
+    parameter logic [4:0] PW_PSRC_CSUM0  = 5'd19;  // ~fold(csum_base[0] + paylen)
+    parameter logic [4:0] PW_PSRC_CSUM1  = 5'd20;  // ~fold(csum_base[1] + paylen + addr lanes 0,4)
+    parameter logic [4:0] PW_PSRC_L4CSUM = 5'd21;  // partial L4 checksum
+    parameter int         PW_PSRC_COUNT  = 22;
+
+    // Per-flow operands of the per-frame arithmetic (block RAM, read for the
+    // picked slot only). No header field appears here -- only what the length
+    // and checksum deltas need.
+    typedef struct packed {
+        logic [31:0]      tokens_fp;      // Q16.16 bytes/cycle (launch-time accrue)
+        logic [1:0]       frame_template; // 0 TEST (stampable) / raw
+        // Checksum lanes: each is one modified 32-bit address word that feeds
+        // the L4 pseudo-header sum (lanes 0 and 4 also the inner IPv4 header
+        // checksum). value = (rand ? xorshift32(seq) ^ k : seq + off<<28) & mask.
+        logic [7:0][31:0] lane_mask;
+        logic [7:0][31:0] lane_k;
+        logic [7:0]       lane_rand;
+        logic [7:0][1:0]  lane_off;
+        // L4 port modifiers (16-bit): value = (rand ? scr[18:3] : seq[15:0]) & mask.
+        logic [1:0][15:0] p_mask;
+        logic [1:0]       p_rand;
+        logic [2:0][15:0] len_base;       // LENn = len_base[n] + payload length
+        logic [1:0][15:0] csum_base;      // folded static IPv4 header sums
+        logic [15:0]      l4_base;        // folded static L4 partial sum
+        logic [1:0]       l4_len_mul;     // payload length counted 0/1/2 times
+        logic             l4_add_seq64;   // + the four seq words (test header)
+        logic             l4_add_seq32;   // + seq[31:0] words (TCP sequence)
+    } pw_flow_desc_t;
+
+    // One template beat: 8 header bytes, their patch mask, and the source of
+    // each of the four 16-bit lanes (lane l = bytes 2l, 2l+1; big-endian value).
+    typedef struct packed {
+        logic [3:0][4:0] sel;
+        logic [63:0]     m;
+        logic [63:0]     t;
+    } pw_flow_tmpl_t;
+
+    // Descriptor words (word i in w[i]) -> generator descriptor.
+    function automatic pw_flow_desc_t pw_flow_desc_unpack(
+            input logic [PW_FLOW_DESC_WORDS-1:0][31:0] w);
+        pw_flow_desc_t d;
+        d = '0;
+        d.tokens_fp      = w[1];
+        d.frame_template = w[0][9:8];
+        for (int i = 0; i < 8; i++) begin
+            d.lane_mask[i] = w[16 + i];
+            d.lane_k[i]    = w[24 + i];
+            d.lane_rand[i] = w[9][i];
+            d.lane_off[i]  = w[9][8 + 2*i +: 2];
+        end
+        d.p_mask[0]    = w[8][15:0];
+        d.p_mask[1]    = w[8][31:16];
+        d.p_rand       = w[9][25:24];
+        d.len_base[0]  = w[5][15:0];
+        d.len_base[1]  = w[5][31:16];
+        d.len_base[2]  = w[6][15:0];
+        d.csum_base[0] = w[7][15:0];
+        d.csum_base[1] = w[7][31:16];
+        d.l4_base      = w[4][31:16];
+        d.l4_len_mul   = w[9][27:26];
+        d.l4_add_seq64 = w[9][28];
+        d.l4_add_seq32 = w[9][29];
+        return d;
+    endfunction
+
+    // Descriptor words -> scheduling descriptor. `ok` gates validity (row magic
+    // present and the row was written since reset).
+    function automatic pw_flow_sched_t pw_flow_sched_unpack(
+            input logic [PW_FLOW_DESC_WORDS-1:0][31:0] w, input logic ok);
+        pw_flow_sched_t s;
+        s = '0;
+        s.valid          = w[0][0] && ok && (w[15] == PW_FLOW_ROW_MAGIC);
+        s.egress         = w[0][7:4];
+        s.frame_template = w[0][9:8];
+        s.ovh            = w[0][27:16];
+        s.tokens_fp      = w[1];
+        s.cap            = {w[2][15:0],  16'h0};
+        s.cost           = {w[2][31:16], 16'h0};
+        s.len_min        = w[3][15:0];
+        s.len_max        = w[3][31:16];
+        s.len_step       = w[4][15:0];
+        return s;
+    endfunction
+
+    // xorshift32 -- the "random" modifier stream (bit-exact with the host).
+    function automatic logic [31:0] pw_xorshift32(input logic [31:0] x);
+        logic [31:0] v;
+        v = x ^ (x << 13);
+        v = v ^ (v >> 17);
+        v = v ^ (v << 5);
+        return v;
+    endfunction
+
 endpackage : pw_axis_pkg
+
 
 `endif
