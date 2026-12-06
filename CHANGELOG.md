@@ -20,9 +20,11 @@ For where work is going next, see `NEXT-STEPS.md`.
   total LUT 98,412 → 90,028 (55.33%), each parser 15.2k → 11.0k, timing met
   (WNS +0.070 → +0.076 ns; the worst paths moved from stage A2 to the
   unmodified stage A, which also carried the new index register and lost
-  margin). The index is now derived at the start of the stages that use it, so
-  stage A is back to its previous logic; **this variant is not synthesized
-  yet**. Not on hardware yet.
+  margin). Deriving the index in the consuming stages instead (`cbf03aa`)
+  measured total LUT 90,851 and WNS +0.198 ns. The current form takes the index
+  straight from the offset's upper bits (offsets are 4w + 2), with no logic in
+  front of the selects; **this form is not synthesized yet**. Not on hardware
+  yet.
 
 ### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
 

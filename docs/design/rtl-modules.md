@@ -124,9 +124,10 @@ reading bytes at a variable offset out of the held header.
 **Stages A2 and B index the header by word offset.** The inner L3 start is
 always 14 + 4·k (L2 header 14 / 18 / 22 bytes, outer IP header 4·IHL or 40,
 tunnel header 0 / 4 / 16), and so are the inner L4 start and the payload start
-(+ 4·IHL or 40, + 8 or 20). Each stage that reads the header takes k from the
-registered byte offset at its start (`kof`: offset[7:2] − 3, one LUT level),
-and every "start + c" read goes through `hsel(h, k, c)` = `h[14 + 4k + c]`. A read
+(+ 4·IHL or 40, + 8 or 20) -- i.e. every such offset is 4·w + 2. Each stage that
+reads the header takes w straight from the upper bits of the registered byte
+offset (`kof`: offset[7:2]), and every "start + c" read goes through
+`hsel(h, w, c)` = `h[4w + 2 + c]`. A read
 then selects among the few dozen reachable positions instead of all HDR_BYTES
 positions a 16-bit byte offset could name. The byte offsets themselves are
 still computed and used for the length guards and for `base_o`, unchanged.
@@ -152,12 +153,29 @@ saving, timing broken), this one saves about 4,100 LUT per parser and does not
 hurt timing. Before it, the five worst paths were all stage A2 of parser 1
 (`eff_offA` → `pay_offA2`, +0.070 ns); stages A2 and B now have at least
 +0.57 ns. The limit moved to stage A, which was not rewritten: `frame_len_q` →
-`inner_v4A` / `eff_kA` (15-17 logic levels, +0.076 ns) -- in that build k was
-computed in stage A and registered as `eff_kA`, at the end of the same guard
-logic as `eff_offA`, and stage A's own margin fell from +0.39 / +0.55 to
-+0.22 / +0.17 ns. k has since moved to the start of the consuming stages
-(above), which returns stage A to exactly its previous logic; **that variant has
-not been synthesized yet**. Not on hardware yet.
+`inner_v4A` / `eff_kA` (15-17 logic levels, +0.076 ns) -- in that build the
+index was computed in stage A and registered as `eff_kA`, at the end of the same
+guard logic as `eff_offA`, and stage A's own margin fell.
+
+Two more variants of where the index comes from:
+
+| | index registered in stage A (`402ed51`) | offset[7:2] − 3 in the consuming stage (`cbf03aa`) |
+|---|---:|---:|
+| parser alone: LUT cells | 6,339 | 7,335 |
+| -- stage A2 (`keyA2`) / stage B (`key_q`) | 2,554 / 2,609 | 3,462 / 2,735 |
+| full build: total LUT | 90,028 (55.33%) | 90,851 (55.83%) |
+| full build: parser port 0 / port 1 LUT | 11,033 / 11,049 | 11,200 / 11,215 |
+| full build: WNS | +0.076 ns | +0.198 ns |
+| stage A worst slack, parser 0 / 1 | +0.217 / +0.076 | +0.549 / +0.198 |
+| stage A2 `keyA2` worst slack, parser 0 / 1 | +0.568 / +0.628 | +0.401 / +0.306 |
+
+Moving the index out of stage A gave stage A its margin back and the best WNS of
+the three builds (with one place-and-route run each, the WNS difference alone
+proves little), at the cost of about 900 LUT cells per parser in stage A2: the
+select signals went through a subtract first. The current form removes that
+too -- the offsets are 4w + 2, so the index is just the offset's upper bits --
+and **has not been synthesized yet**. Not on hardware yet.
+
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
 any two rules depends only on the programmed priorities, so it is kept in a
