@@ -8,6 +8,20 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (scheduling descriptors and latency correction in RAM)
+
+Third step of scaling the flow count (count still 32). **Not synthesized and
+not on hardware yet** — no resource, timing or hardware numbers exist for this
+change. No register, capability or host change.
+
+- The flow table's per-slot scheduling descriptors (131 flip-flops per slot)
+  are a distributed RAM with two read ports per generator; only each slot's
+  valid bit and egress port stay in flip-flops. The generators read them at
+  the scan position and the picked slot and take one "mine" bit per slot.
+- The per-flow latency-correction table is a RAM too; a per-slot flag makes a
+  slot read 0 from reset until it is written, as the reset-to-zero registers
+  did.
+
 ### Changed (generator: scheduler state in RAM)
 
 Second step of scaling the flow count past 32 (count still 32). No register or

@@ -27,7 +27,9 @@ module tb_flow_recommit;
     logic rst_n = 0;
 
     logic wr_en; logic [ADDR_W-1:0] wr_addr; logic [31:0] wr_data;
-    pw_flow_sched_t sched [DEPTH];
+    logic [IW-1:0]    s_addr [2];
+    pw_flow_sched_t   s_out  [2];
+    logic [DEPTH-1:0] s_mine [1];
     logic [IW-1:0]  rd_addr [1];
     pw_flow_desc_t  rd_desc [1];
     logic [IW+PW_FLOW_BEAT_AW-1:0] taddr [1];
@@ -38,13 +40,16 @@ module tb_flow_recommit;
     pw_flow_table_bram #(.ADDR_W(ADDR_W), .DEPTH(DEPTH), .PORTS(1),
                          .WIN_BASE(WIN_BASE), .COMMIT_ADDR(COMMIT_AD)) u_tbl (
         .clk(clk), .rst_n(rst_n), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
-        .flow_sched_o(sched), .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
+        .sched_addr_i(s_addr), .sched_o(s_out), .mine_o(s_mine),
+        .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
         .tmpl_addr_i(taddr), .tmpl_en_i(ten), .tmpl_o(tmpl),
         .tmpl_bank_i(tbank), .row_bank_o(row_bank), .commit_pulse_o());
 
     logic [63:0] td; logic [7:0] tk; logic tv, tl, tr;
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(DEPTH)) u_gen (
-        .clk(clk), .rst_n(rst_n), .timestamp_i(TS), .flow_sched_i(sched),
+        .clk(clk), .rst_n(rst_n), .timestamp_i(TS),
+        .mine_i(s_mine[0]), .sched_scan_addr_o(s_addr[0]), .sched_scan_i(s_out[0]),
+        .sched_pick_addr_o(s_addr[1]), .sched_pick_i(s_out[1]),
         .rd_addr_o(rd_addr[0]), .rd_desc_i(rd_desc[0]),
         .tmpl_addr_o(taddr[0]), .tmpl_en_o(ten[0]), .tmpl_i(tmpl[0]),
         .row_bank_i(row_bank), .tmpl_bank_o(tbank[0]),

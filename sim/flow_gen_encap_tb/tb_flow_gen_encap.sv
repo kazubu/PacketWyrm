@@ -23,6 +23,10 @@ module tb_flow_gen_encap;
     // built from f_rows by the real host builder (DPI) and served with the
     // table's timing (scheduling descriptors + descriptor / template reads).
     pw_flow_sched_t f_sched [SLOTS];
+    logic [$clog2(SLOTS)-1:0] tbsa_0, tbpa_0;
+    logic [SLOTS-1:0] tbm_0;
+    always_comb for (int s = 0; s < SLOTS; s++) tbm_0[s] = f_sched[s].valid && (f_sched[s].egress == 4'd0);
+
     logic [$clog2(SLOTS)-1:0] rd_addr;
     pw_flow_desc_t            rd_desc;
     logic [$clog2(SLOTS)+PW_FLOW_BEAT_AW-1:0] tmpl_addr;
@@ -36,7 +40,8 @@ module tb_flow_gen_encap;
 
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) gen (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
-        .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
+        .mine_i(tbm_0), .sched_scan_addr_o(tbsa_0), .sched_scan_i(f_sched[tbsa_0]),
+        .sched_pick_addr_o(tbpa_0), .sched_pick_i(f_sched[tbpa_0]), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
         .tmpl_addr_o(tmpl_addr), .tmpl_en_o(tmpl_en), .tmpl_i(tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),

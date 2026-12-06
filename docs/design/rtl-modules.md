@@ -560,9 +560,13 @@ registers) are gone; a slot now costs RAM depth:
   that let a flow send `burst_size` + 1 frames back to back after waiting for
   the port (see below), so it is now tied to the scan period: the frame after a
   burst follows no sooner than one scan period short of the flow's interval.
-- The generator reads `flow_sched_i` at two indices only (scan position, picked
-  slot) plus one valid/egress bit per slot, which is what lets the scheduling
-  descriptors move to RAM next.
+- The generator reads scheduling descriptors at two indices only (scan
+  position, picked slot) and takes one "mine" bit per slot. The flow table
+  therefore keeps the descriptors in a distributed RAM with two read ports per
+  generator and only a valid bit + egress port per slot in flip-flops; the
+  per-flow latency-correction table is a RAM as well, with a per-slot flag
+  that makes it read 0 from reset until written. (*This last step is not
+  synthesized or on hardware yet.*)
 
 The first build of this (`8f074d4`, build_id `0x6b158441`, same tool and flow,
 post-route, one run) **missed timing and was not put on hardware**: WNS

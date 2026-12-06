@@ -78,6 +78,9 @@ module tb_flow_gen_equiv;
         return d;
     endfunction
     always_comb for (int s = 0; s < SLOTS; s++) f_sched[s] = legacy_sched(f_rows[s]);
+    logic [SW-1:0] tbsa_0, tbpa_0;
+    logic [SLOTS-1:0] tbm_0;
+    always_comb for (int s = 0; s < SLOTS; s++) tbm_0[s] = f_sched[s].valid && (f_sched[s].egress == 4'd0);
 
     logic        tready;
     // stats_clear: random pulses, plus pulses aimed at the cycle a frame's last
@@ -123,7 +126,9 @@ module tb_flow_gen_equiv;
     logic [63:0] dut_td; logic [7:0] dut_tk; logic dut_tv, dut_tl, dut_tu;
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) u_dut (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts_dut),
-        .flow_sched_i(f_sched), .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
+        .mine_i(tbm_0), .sched_scan_addr_o(tbsa_0), .sched_scan_i(f_sched[tbsa_0]),
+        .sched_pick_addr_o(tbpa_0), .sched_pick_i(f_sched[tbpa_0]),
+        .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
         .tmpl_addr_o(dut_taddr), .tmpl_en_o(dut_ten), .tmpl_i(dut_tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(stats_clear), .stats_rd_addr_i(stat_addr),

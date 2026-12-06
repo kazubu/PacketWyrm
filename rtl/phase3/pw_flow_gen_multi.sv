@@ -50,10 +50,15 @@ module pw_flow_gen_multi #(
 
     input  wire [63:0]    timestamp_i,
 
-    // Compact per-slot scheduling descriptors. Read at two indices only -- the
-    // scan position and the picked slot -- never all at once. Slots whose
-    // egress != EGRESS_PORT are ignored here.
-    input  pw_flow_sched_t flow_sched_i [NUM_SLOTS],
+    // Which slots are this generator's (row valid && egress == EGRESS_PORT),
+    // one bit per slot.
+    input  wire [NUM_SLOTS-1:0] mine_i,
+    // Compact scheduling descriptors, read (combinationally) at two indices:
+    // the scan position and the picked slot.
+    output logic [$clog2(NUM_SLOTS)-1:0] sched_scan_addr_o,
+    input  pw_flow_sched_t sched_scan_i,
+    output logic [$clog2(NUM_SLOTS)-1:0] sched_pick_addr_o,
+    input  pw_flow_sched_t sched_pick_i,
     // Picked slot's arithmetic descriptor (block RAM, 1-cycle latency).
     output logic [$clog2(NUM_SLOTS)-1:0] rd_addr_o,
     input  pw_flow_desc_t  rd_desc_i,
@@ -432,7 +437,8 @@ module pw_flow_gen_multi #(
     // length input, not this subtract.
     logic [15:0] sl_min_pk, sl_max_pk, cur_pk, eff_len_a;
     logic [11:0] ovh_pk, paylen_a, floor_pk;
-    wire pw_flow_sched_t pk_sched = flow_sched_i[pick_q];
+    assign sched_pick_addr_o = pick_q;
+    wire pw_flow_sched_t pk_sched = sched_pick_i;
     wire [16+64-1:0]     pk_sl    = sl_zero[pick_q] ? '0 : sl_mem[pick_q];
     wire [TW+33-1:0]     pk_tk    = tk_mem[pick_q];
     always_comb begin
@@ -648,7 +654,7 @@ module pw_flow_gen_multi #(
     logic [NUM_SLOTS-1:0] mine_v_q;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) mine_v_q <= '0;
-        else for (int s = 0; s < NUM_SLOTS; s++) mine_v_q[s] <= mine(flow_sched_i[s]);
+        else        mine_v_q <= mine_i;
     end
     logic [SELW-1:0] sc_idx;                    // slot to visit now (registered)
     logic            sc_any;                    // ... and it was ours when chosen
@@ -665,7 +671,8 @@ module pw_flow_gen_multi #(
             end
         end
     end
-    wire pw_flow_sched_t sc_sched = flow_sched_i[sc_idx];
+    assign sched_scan_addr_o = sc_idx;
+    wire pw_flow_sched_t sc_sched = sched_scan_i;
     wire [TW+33-1:0]     sc_rd    = tk_mem[sc_idx];
 
     logic            fx_v;                      // pending correction request
