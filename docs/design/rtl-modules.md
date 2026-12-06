@@ -169,12 +169,31 @@ Two more variants of where the index comes from:
 | stage A worst slack, parser 0 / 1 | +0.217 / +0.076 | +0.549 / +0.198 |
 | stage A2 `keyA2` worst slack, parser 0 / 1 | +0.568 / +0.628 | +0.401 / +0.306 |
 
-Moving the index out of stage A gave stage A its margin back and the best WNS of
-the three builds (with one place-and-route run each, the WNS difference alone
-proves little), at the cost of about 900 LUT cells per parser in stage A2: the
-select signals went through a subtract first. The current form removes that
-too -- the offsets are 4w + 2, so the index is just the offset's upper bits --
-and **has not been synthesized yet**. Not on hardware yet.
+Moving the index out of stage A gave stage A its margin back, at the cost of
+about 900 LUT cells per parser in stage A2: the select signals went through a
+subtract first. The current form (`afcb1ea`) removes that too -- the offsets are
+4w + 2, so the index is just the offset's upper bits:
+
+| | `402ed51` | `cbf03aa` | `afcb1ea` |
+|---|---:|---:|---:|
+| parser alone: LUT cells | 6,339 | 7,335 | 6,113 |
+| full build: total LUT | 90,028 | 90,851 | 89,845 (55.21%) |
+| full build: parser port 0 / port 1 LUT | 11,033 / 11,049 | 11,200 / 11,215 | 10,870 / 10,866 |
+| worst slack inside the parsers, port 0 / 1 | +0.217 / +0.076 | +0.401 / +0.198 | +0.301 / +0.439 |
+| full build: WNS | +0.076 ns | +0.198 ns | **−0.005 ns** |
+
+`afcb1ea` is the smallest and has the best parser timing of all four builds, but
+that build missed timing by 5 ps on one path -- not in the parser: RX checker 1,
+`s1_idx` → record RAM write data (14 logic levels, 73% routing), a path that had
+been second or third worst in the previous builds as well. It is the
+read-modify-write of `pw_test_rx_checker_bram`, and its head was the bypass
+select: `s2_we && s2_idx == s1_idx`, a combinational compare driving the
+801-bit record mux. That select is now registered (`byp_q`): the same value is
+known one cycle earlier, from the event entering stage 1 against the one in
+stage 1. Checker outputs are identical (`sim/chk_equiv_tb`, `make sim_cequiv`,
+against the frozen `sim/ref/pw_test_rx_checker_bram_ref.sv`). **The checker
+change has not been synthesized yet**, so whether timing closes is not known.
+Not on hardware yet.
 
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between

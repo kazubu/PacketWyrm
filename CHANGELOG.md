@@ -21,10 +21,19 @@ For where work is going next, see `NEXT-STEPS.md`.
   (WNS +0.070 → +0.076 ns; the worst paths moved from stage A2 to the
   unmodified stage A, which also carried the new index register and lost
   margin). Deriving the index in the consuming stages instead (`cbf03aa`)
-  measured total LUT 90,851 and WNS +0.198 ns. The current form takes the index
-  straight from the offset's upper bits (offsets are 4w + 2), with no logic in
-  front of the selects; **this form is not synthesized yet**. Not on hardware
-  yet.
+  measured total LUT 90,851 and WNS +0.198 ns. Taking the index straight from
+  the offset's upper bits (offsets are 4w + 2; `afcb1ea`) measured total LUT
+  89,845 (55.21%) with the best parser timing of all, but that build **missed
+  timing by 5 ps** on an RX-checker path (next entry). Not on hardware yet.
+- **RX checker: registered bypass select.** The checker's read-modify-write
+  began with a combinational index compare (`s2_we && s2_idx == s1_idx`)
+  selecting between the record RAM and the record just written -- the head of a
+  14-level path that had been near the top of the timing report for several
+  builds and failed by 5 ps in `afcb1ea`. The select is now a register computed
+  one cycle earlier from the incoming event. Checker outputs are unchanged; new
+  `sim/chk_equiv_tb` (`make -C sim sim_cequiv`) compares against the previous
+  checker (`sim/ref/pw_test_rx_checker_bram_ref.sv`) every cycle. **Not
+  synthesized yet.**
 
 ### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
 
