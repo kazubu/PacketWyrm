@@ -32,8 +32,11 @@ For where work is going next, see `NEXT-STEPS.md`.
   builds and failed by 5 ps in `afcb1ea`. The select is now a register computed
   one cycle earlier from the incoming event. Checker outputs are unchanged; new
   `sim/chk_equiv_tb` (`make -C sim sim_cequiv`) compares against the previous
-  checker (`sim/ref/pw_test_rx_checker_bram_ref.sv`) every cycle. **Not
-  synthesized yet.**
+  checker (`sim/ref/pw_test_rx_checker_bram_ref.sv`) every cycle. **Measured
+  (`69c35e9`):** timing met, WNS +0.100 ns; the failing path is down from 14
+  logic levels to 1 (+2.3 ns). Total LUT 89,918 (55.26%), 8,494 below
+  `d6072b6`. WNS is now set by the body of the checker's read-modify-write (RAM
+  output → RAM input). Not on hardware yet.
 
 ### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
 

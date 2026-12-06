@@ -191,9 +191,18 @@ select: `s2_we && s2_idx == s1_idx`, a combinational compare driving the
 801-bit record mux. That select is now registered (`byp_q`): the same value is
 known one cycle earlier, from the event entering stage 1 against the one in
 stage 1. Checker outputs are identical (`sim/chk_equiv_tb`, `make sim_cequiv`,
-against the frozen `sim/ref/pw_test_rx_checker_bram_ref.sv`). **The checker
-change has not been synthesized yet**, so whether timing closes is not known.
-Not on hardware yet.
+against the frozen `sim/ref/pw_test_rx_checker_bram_ref.sv`).
+
+Measured with the checker change (`69c35e9`, full build, one run): timing met,
+WNS +0.100 ns; total LUT 89,918 (55.26%), FF 90,338 -- 8,494 LUT below
+`d6072b6`. The path that failed is gone structurally: `s1_idx` now only reaches
+the RAM address (1 level, more than +2.3 ns), and the new `byp_q` paths have
+more than +1.1 ns (`byp_q` is replicated 18 times per checker). The parsers'
+worst slack is +0.360 ns (stage A). What sets WNS now is the body of the
+checker's read-modify-write, RAM output → RAM input (10-12 levels: +0.100 ns in
+checker 1, +0.608 ns in checker 0); everything else has at least +0.31 ns.
+Shortening that further means splitting the update across two cycles. Not on
+hardware yet.
 
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
