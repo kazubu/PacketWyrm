@@ -8,6 +8,26 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (128 flows)
+
+Last step of scaling the flow count: **the phase-3 bitstream now has 128 flow
+slots** (generator and checker; `num_local_flows` = 128). **Not synthesized and
+not on hardware yet** — whether it fits and meets timing, and its resource
+numbers, are not known.
+
+**Needs a new bitstream and the matching host software together** for
+`classify: header` flows: the hash exact table is now 512 buckets × 2 entries
+(was 128 × 1) so that 128 header-classified flows can be placed, and the
+library refuses to program header-classified flows into a bitstream that
+reports another geometry (register `0x0028`). Capabilities are unchanged
+(`0x3AD`); `classify: map` flows and everything else work across the two.
+
+- Board top: `NUM_FLOWS` 32 → 128, `HASH_DEPTH` / `HASH_WAYS` 128 / 1 → 512 / 2.
+- Host: hash geometry constants follow; the wait after a flow commit is 400 µs
+  (the commit walk is 128 × 160 cycles ≈ 131 µs).
+- Unit test: 128 header-classified flows of three numbering shapes are placed,
+  each in its own table slot.
+
 ### Changed (scheduling descriptors and latency correction in RAM)
 
 Third step of scaling the flow count (count still 32). **Not synthesized and

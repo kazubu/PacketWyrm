@@ -220,16 +220,16 @@ static pw_status bar_flow_commit(void *vctx) {
     /* Make commit SYNCHRONOUS w.r.t. the hardware commit walk. The BRAM-staged
      * flow table (pw_flow_table_bram) reads its staging one 32-bit word per
      * dp_clk cycle on commit, so the walk takes num_flows * (PWFPGA_FLOW_STRIDE/4)
-     * cycles -- worst case 32 * 160 = 5120 cycles ~= 32.8 us at 156.25 MHz. Unlike
+     * cycles -- worst case 128 * 160 = 20480 cycles ~= 131 us at 156.25 MHz. Unlike
      * the old register double-buffer (atomic shadow->live promote), the staging
      * is BOTH the write target and the walk source, so a flow_write() that lands
      * DURING the walk would tear the in-flight commit (unwalked rows pick up the
      * new data). Block here until the walk has certainly finished so the contract
      * "flow_commit() returns => safe to write the next config" holds. A read-back
-     * posts the commit write first. 200 us covers the walk with a wide margin
-     * (and far more flows than 32) and is negligible vs config time. */
+     * posts the commit write first. 400 us covers the walk three times over and
+     * is negligible vs config time. */
     (void)*reg_at(c, PWFPGA_REG_FLOW_COMMIT);   /* barrier: post the commit write */
-    usleep(200);
+    usleep(400);
     return PW_OK;
 }
 

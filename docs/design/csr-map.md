@@ -213,8 +213,8 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
                                           w @+w*4 (w=0..10), control
                                           {[31]valid,[lfw-1:0]lfid} @+0x2C
                                           (commit). slot = bucket * HASH_WAYS +
-                                          way; today HASH_DEPTH(128) buckets x
-                                          HASH_WAYS(1).
+                                          way; today HASH_DEPTH(512) buckets x
+                                          HASH_WAYS(2).
 ```
 
 The low-map addresses these windows used before `CAP_WIDE_MAP` (latency
@@ -364,7 +364,7 @@ PWFPGA_WIN_FLOW_TABLE (0x2_0000) + row_index * PWFPGA_FLOW_STRIDE  (640 bytes)
 ```
 
 The window has room for `PWFPGA_FLOW_TABLE_ROWS` = 409 rows (0x2_0000..0x5_FFFF);
-the bitstream implements `num_local_flows` of them (32 today). 152 words of
+the bitstream implements `num_local_flows` of them (128 today). 152 words of
 each row are used. `csr.h` is authoritative for the layout; `pw_axis_pkg.sv`
 (`pw_flow_desc_unpack` / `pw_flow_sched_unpack`) is the RTL mirror, and
 `sim/wire_vectors_tb` fails if the two drift.

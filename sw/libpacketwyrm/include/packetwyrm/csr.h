@@ -147,8 +147,8 @@ enum {
  * control word @+0x2C {[31] valid, [lfw-1:0] local_flow_id} commits. A GLOBAL
  * key mask (PWFPGA_WIN_HASH_MASK, 11 words) is ANDed in before hashing + verify
  * -- mask out a field/bits the generator randomizes so the flow still classes. */
-#define PWFPGA_HASH_DEPTH          128u   /* buckets */
-#define PWFPGA_HASH_WAYS           1u     /* entries per bucket (power of two) */
+#define PWFPGA_HASH_DEPTH          512u   /* buckets */
+#define PWFPGA_HASH_WAYS           2u     /* entries per bucket (power of two) */
 #define PWFPGA_HASH_SLOTS          (PWFPGA_HASH_DEPTH * PWFPGA_HASH_WAYS)
 #define PWFPGA_HASH_WINDOW_SLOTS   2048u  /* 0x8_0000..0x9_FFFF holds 2048 x 64 B */
 #define PWFPGA_HASH_KEY_WORDS      11u
@@ -163,7 +163,7 @@ enum {
 #define PWFPGA_HASH_GEOM_LOG2_DEPTH(g)   ((g) & 0xFFu)
 #define PWFPGA_HASH_GEOM_WAYS(g)         (((g) >> 8) & 0xFFu)
 #define PWFPGA_HASH_GEOM_FOLD(g)         (((g) >> 16) & 0xFFu)
-#define PWFPGA_HASH_LOG2_DEPTH           7u   /* log2(PWFPGA_HASH_DEPTH) */
+#define PWFPGA_HASH_LOG2_DEPTH           9u   /* log2(PWFPGA_HASH_DEPTH) */
 #define PWFPGA_HASH_GEOM_EXPECTED \
     ((PWFPGA_HASH_FOLD_CRC32 << 16) | (PWFPGA_HASH_WAYS << 8) | PWFPGA_HASH_LOG2_DEPTH)
 #define PWFPGA_HASH_MASK_WORD(base, w)   ((base) + (w) * 4u)
