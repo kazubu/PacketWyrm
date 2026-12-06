@@ -168,6 +168,20 @@ module pw_test_rx_checker_bram #(
     logic             s2_we;
     logic [AW-1:0]    s2_idx;
     logic [REC_W-1:0] s2_rec;
+    // "The event now in stage 1 hits the flow the previous event just wrote":
+    // the bypass select, registered. It used to be the combinational compare
+    // s2_we && s2_idx == s1_idx at the head of the RMW path, driving the
+    // REC_W-wide record mux -- the start of the design's longest path. The same
+    // value is known a cycle earlier, when both operands are still on their way
+    // into s1_idx / s2_idx: the event entering stage 1 (result_i) against the
+    // one in stage 1 now. (Whenever an event is in stage 1, the previous cycle
+    // took the normal branch below, so s1_idx was loaded from result_i then.)
+    logic             byp_q;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) byp_q <= 1'b0;
+        else        byp_q <= (!clearing) && s1_valid &&
+                             (s1_idx == result_i.local_flow_id[AW-1:0]);
+    end
 
     always_comb begin
         // Port-A read address: during a clear walk none (clear owns writes);
@@ -233,7 +247,7 @@ module pw_test_rx_checker_bram #(
             a_wdata = blank_rec();
         end else if (s1_valid) begin
             // source record: bypass the previous write if same flow.
-            rec    = (s2_we && s2_idx == s1_idx) ? s2_rec : a_rd_q;
+            rec    = byp_q ? s2_rec : a_rd_q;
             exp    = rec[OFF_EXP  +: 64];
             seen   = rec[OFF_SEEN];
             prev   = rec[OFF_PREVL +: 32];
