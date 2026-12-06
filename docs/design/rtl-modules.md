@@ -201,8 +201,22 @@ more than +1.1 ns (`byp_q` is replicated 18 times per checker). The parsers'
 worst slack is +0.360 ns (stage A). What sets WNS now is the body of the
 checker's read-modify-write, RAM output → RAM input (10-12 levels: +0.100 ns in
 checker 1, +0.608 ns in checker 0); everything else has at least +0.31 ns.
-Shortening that further means splitting the update across two cycles. Not on
-hardware yet.
+Shortening that further means splitting the update across two cycles.
+
+Validated on hardware (build_id `0x6b151a4a`, built from `69c35e9`). Parser:
+the 24-flow encapsulation matrix with and without VLAN, header classification
+with 4 / 24 / 32 flows and a 156-flow generator matrix all pass with no loss,
+duplicate or reorder; 131 injected frames the generator cannot produce (QinQ
+with both TPIDs, IPv4 options IHL 6-15 on outer and inner headers of every
+tunnel type, flagged GRE with a decoy inner frame) classify as expected.
+Checker: 74 B and 128 B measured flows at line rate with 1 / 2 / 4 flows (the
+single-flow case exercises the bypass on every frame) end with tx = rx and no
+loss / duplicate / reorder; injected sequences produce exactly the expected
+loss / duplicate / reorder counts, including 40 stale frames injected into a
+line-rate flow (40 reorders) and a 20 ms hole (lost = tx − rx = 256,247).
+Latency is 30-32 ticks, settling at one of two adjacent values per reload
+(the previous image was recorded at 30-31; whether the one-tick difference is
+new was not separated).
 
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
