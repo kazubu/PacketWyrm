@@ -19,7 +19,12 @@ For where work is going next, see `NEXT-STEPS.md`.
   unchanged. `sim_cequiv` checks the new checker against the frozen reference
   with exactly that one-cycle offset. **Measured (`c4a21f3`):** timing met, WNS
   +0.286 ns, now set by the PCIe IP; the checker's worst path has +1.5 ns
-  (was +0.100). FF +930 per checker. Not on hardware yet.
+  (was +0.100). FF +930 per checker. **Validated on hardware** (build_id
+  `0x6b154556`): 18 line-rate runs with tx = rx and no loss / duplicate /
+  reorder, injected sequence errors counted as before, clears during traffic,
+  histogram totals, full regression. The forwarding between consecutive events
+  is verified in simulation only: on 10 GbE two events are never closer than
+  about ten cycles, so real traffic cannot exercise it.
 
 ### Changed (parser: index the held header by word offset)
 

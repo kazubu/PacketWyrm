@@ -230,7 +230,20 @@ Measured (`c4a21f3`, full build, one run): timing met, WNS +0.286 ns (was
 checker's worst path is now the update itself, `rec2` → RAM input, at +1.5 ns
 (was +0.100 / +0.608). WNS is set by the PCIe IP (+0.286 ns, reset recovery);
 the tightest path in this project's own logic is descriptor RAM → generator
-`csum_qq` (+0.320 ns, 13 levels). Not on hardware yet.
+`csum_qq` (+0.320 ns, 13 levels).
+
+Validated on hardware (build_id `0x6b154556`): 18 line-rate runs (64 B, 74 B
+and 128 B with 1-5 flows, and both directions at once) end with tx = rx and no
+loss / duplicate / reorder; injected sequence errors are counted as before;
+60 statistics clears during line-rate traffic leave nothing miscounted;
+histogram totals equal sample counts; latency unchanged (30-32 ticks).
+**The forwarding paths are not exercised by real traffic**: a checker sees one
+event per frame, and on 10 GbE frames are at least 10.5 cycles apart, so two
+events are never one or two cycles apart on hardware. (The same holds for the
+single bypass of the previous checker; an earlier note here claiming a
+single-flow line-rate test exercised it was wrong.) Forwarding is therefore
+verified in simulation only -- `sim_cequiv` drives same-flow events back to
+back -- and is kept because correctness should not depend on frame spacing.
 
 Validated on hardware (build_id `0x6b151a4a`, built from `3f3627b`). Parser:
 the 24-flow encapsulation matrix with and without VLAN, header classification
@@ -238,8 +251,8 @@ with 4 / 24 / 32 flows and a 156-flow generator matrix all pass with no loss,
 duplicate or reorder; 131 injected frames the generator cannot produce (QinQ
 with both TPIDs, IPv4 options IHL 6-15 on outer and inner headers of every
 tunnel type, flagged GRE with a decoy inner frame) classify as expected.
-Checker: 74 B and 128 B measured flows at line rate with 1 / 2 / 4 flows (the
-single-flow case exercises the bypass on every frame) end with tx = rx and no
+Checker: 74 B and 128 B measured flows at line rate with 1 / 2 / 4 flows end
+with tx = rx and no
 loss / duplicate / reorder; injected sequences produce exactly the expected
 loss / duplicate / reorder counts, including 40 stale frames injected into a
 line-rate flow (40 reorders) and a 20 ms hole (lost = tx − rx = 256,247).
