@@ -610,10 +610,35 @@ for byte and a 6-minute soak pass. **One difference was a defect:** a flow with
 (`burst_size` 4: 4, where the previous scheduler sent 3), and a `burst_size` 1
 flow sent one frame 123 ticks after the previous instead of 352. Cause: the
 cap + cost − 1 allowance. The allowance is now one scan period of accrual
-(above); **that fix has not been synthesized or run on hardware.** In
-simulation `sim_sched` reproduces the 17 with the old allowance and gives
-1 / 4 / 16 with the new one (previous scheduler: 1 / 4 / 16). The simulation
-results below are from the fixed version.
+(above). In simulation `sim_sched` reproduces the 17 with the old allowance and
+gives 1 / 4 / 16 with the new one (previous scheduler: 1 / 4 / 16). The
+simulation results below are from the fixed version.
+
+The fixed version (`46c52d2`, build_id `0x6b159bc6`) **meets timing and was
+validated on hardware**: total LUT 93,818 (57.66%), FF 89,376, 199.5 block RAM
+tiles, 10 DSP; WNS +0.060 ns, set by flow-table descriptor RAM → generator 0
+`csum_qq` (13 levels; +0.592 ns in `8a573a0`, so this path moves by several
+tenths of a ns between runs); generator logic LUT / FF 7,450 / 3,586 (port 0)
+and 7,285 / 3,566 (port 1); the unit token registers have +0.8 ns, the `tk_mem`
+data inputs +0.7 ns.
+
+| On hardware | `c3ada23` (flip-flops) | `8a573a0` | `46c52d2` |
+|---|---|---|---|
+| longest back-to-back run, `burst_size` 1 / 4 / 16 | 1 / 3 / 16 | 1 / 4 / 17 | 1 / 3 / 16 |
+| shortest frame interval, `burst_size` 1 | 352 ticks | 123 ticks | 352 ticks |
+| single flow at 1 M / 100 k / 10 k pps configured | 964,529.08 / 99,650.80 / 9,980.24 pps | within 20 ppm | within 25 ppm |
+| 32 flows at 50–205 Mbps: per-flow difference from the configured rate | −1.074%..−0.292% | −0.136%..−0.024% | −0.868%..−0.239% |
+| 32 flows saturating the port (256 B): total | 4,464,297.4 pps | 4,464,278.1 pps | 4,464,213.0 pps |
+| line-rate latency / jitter maximum (74 B) | 32–33 / 1–2 ticks | 34 / 2–3 ticks | 32 / 1–2 ticks |
+
+All tests end with tx = rx and no loss / duplicate / reorder; the regression
+set of the previous step passes (line rate 14.204–14.206 Mpps at 64 B, 2,000
+re-commits, soft reset, pattern matrix byte for byte, 6-minute soak). In the
+50–205 Mbps test every flow is faster than under the flip-flop scheduler
+(+534..+2,988 ppm) but further from the configured rate than `8a573a0` was:
+the large allowance had also covered the time a full bucket waits for the port,
+which the scan-period allowance does not. That wait is where `burst_size: 1`
+flows lose rate in all three (see the note under the table below).
 
 What changes for traffic: **when** a frame leaves. Frame contents, sequence
 numbers, per-flow frame order and the round-robin are the same.

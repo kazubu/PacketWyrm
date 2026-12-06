@@ -16,20 +16,24 @@ was not flashed. The restructured one (`8a573a0`, build_id `0x6b158d2b`) meets
 timing (WNS +0.198 ns, set by the PCIe IP) and was validated on hardware; at 32
 flows it uses more LUTs than before (total 94,175 vs 89,691) and fewer FF. On
 hardware it showed one defect — `burst_size` + 1 frames back to back after a
-flow had waited for the port — which is fixed here by tying the kept-token
-allowance to the scan period; **the fix has not been synthesized or run on
-hardware.** Numbers and the hardware comparison: `docs/design/rtl-modules.md`
-("Scheduler state in RAM").
+flow had waited for the port — fixed by tying the kept-token allowance to the
+scan period. The fixed version (`46c52d2`, build_id `0x6b159bc6`) **meets
+timing (WNS +0.060 ns) and is validated on hardware**: runs of 1 / 3 / 16 for
+`burst_size` 1 / 4 / 16 and a 352-tick minimum interval, both as before the
+change; total LUT 93,818, FF 89,376. Numbers and the hardware comparison:
+`docs/design/rtl-modules.md` ("Scheduler state in RAM").
 
 Host fixes found by the same hardware run:
 
 - `pktwyrm firmware update --boot` aborted with "buffer overflow detected"
   right after triggering the reload (a 512-byte buffer passed to `realpath`,
   added with the bridge re-enumeration fallback). The flash was already written
-  and verified; the card needed a manual remove + rescan. Fixed; the fallback
-  itself is still not run on hardware.
+  and verified; the card needed a manual remove + rescan. Fixed and confirmed
+  on hardware (three updates, including 1 MB ↔ 64 KB BAR0 changes with the
+  bridge window already 2 MB); the fallback itself is still not run on hardware.
 - A bitstream without `CAP_WIDE_MAP` is now refused even when there is nothing
-  to program, so a daemon started with no flows reports the reason too.
+  to program, so a daemon started with no flows reports the reason too
+  (confirmed on hardware).
 
 - **Per-slot scheduler state moved from flip-flops to RAM**: sequence number and
   swept length in `sl_mem`, token buckets in `tk_mem`. A bucket is evaluated
