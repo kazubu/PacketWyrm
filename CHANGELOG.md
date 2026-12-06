@@ -38,9 +38,45 @@ exist for this change. No register, capability or host change.
 
 ### Changed (register map: 1 MB BAR0, per-flow windows above 64 KB)
 
-First step of scaling the flow count past 32. **Not synthesized and not on
-hardware yet** — no resource, timing or hardware numbers exist for this change.
-The flow count itself is unchanged (32).
+First step of scaling the flow count past 32. The flow count itself is
+unchanged (32). **Measured and validated on hardware** as commit `c3ada23`
+(build_id `0x6b15768e`), same tool and flow as before, post-route, one run:
+
+| | main `85f4d63` (`0x6b154556`) | `c3ada23` (`0x6b15768e`) |
+|---|---:|---:|
+| total CLB LUT | 89,966 (55.29%) | 89,691 (55.12%) |
+| total FF | 92,195 | 92,225 |
+| block RAM tiles | 199.5 | 199.5 |
+| WNS / WHS | +0.286 / +0.011 ns | +0.134 / +0.010 ns |
+| `pw_csr_full` LUT (total / logic) | 7,571 / 7,103 | 7,201 / 6,733 |
+| `pw_csr_full` FF | 11,289 | 11,301 |
+
+Timing is met. The worst path is now flow-table descriptor RAM → generator 0
+checksum stage (`dmem` → `csum_qq`, 15 levels, +0.134 ns); the PCIe IP's own
+paths follow at +0.186 ns. Worst path into `pw_csr_full` +0.672 ns, out of it
++0.523 ns (main: +1.093 / +0.919 ns). The XDMA IP accepts a 1 MB AXI-Lite
+master aperture and the clock converter a 20-bit address.
+
+On hardware: `lspci` shows BAR0 1 MB and BAR1 (XDMA) 64 KB, capabilities
+`0x3AD`. 13 line-rate conditions with tx = rx and no loss / duplicate /
+reorder (14.205–14.206 Mpps at 64 B), histogram totals, statistics clear,
+soft reset, header classification, encapsulation, the 293-flow pattern matrix
+through the daemon and byte for byte, RFC 2544, a 6-minute soak and the SPI
+flash checks all pass. The relocated latency-correction window was checked by
+writing offsets to five slots under traffic: exactly those flows moved by
+exactly those amounts. The SPI controller stays idle while 32 flow rows are
+written (the aliasing case below). New library against the old bitstream is
+refused with the `WIDE_MAP` diagnostic. Not done: a host reboot with the 1 MB
+BAR, a two-card latency-correction run.
+
+**Going from a 64 KB image to this one needs the upstream bridge window
+re-sized once.** After the reload the kernel assigned BAR0 (1 MB) but not BAR1:
+the root port's memory window was 1 MB, sized at boot for two 64 KB BARs, and
+re-scanning the card alone does not grow it. Removing the root port in sysfs
+and re-scanning gave a 2 MB window and both BARs, without a host reboot.
+`pktwyrm firmware update --boot` now does this itself when the plain re-scan
+does not bring the card back (**that fallback has not been run on hardware**).
+Whether the BIOS sizes the window correctly at a cold boot is untested.
 
 **Needs a new bitstream and the matching host software together.** Phase 3
 capabilities are now `0x3AD` (new bit 9, `CAP_WIDE_MAP`). The library refuses
@@ -73,6 +109,10 @@ library cannot program this bitstream (its windows are at retired addresses).
   advertises `CAP_WIDE_MAP`.
 - The phase-1 / phase-2 board tops share the PCIe IP configuration, so their
   BAR0 is 1 MB too; they decode the low 4 KB as before.
+- The library's reason for refusing to program a card (such as the missing
+  `WIDE_MAP` bit) is now printed by `packetwyrmd` at start-up and by
+  `pw_phase3_loopback` / `pw_soak`; on hardware they had shown only a generic
+  "programming failed" line.
 
 ### Changed (RX checker: two-cycle read-modify-write)
 

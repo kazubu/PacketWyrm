@@ -2863,7 +2863,13 @@ int main(int argc, char **argv) {
      * program so nothing hits the wire until `test.start` (-a/--autostart
      * keeps the compiled enable=1 and generates immediately). */
     if (!g_gen_autostart) stage_flow_run_state(prog, false);
-    if (program_backends(prog, cfg, cards) != PW_OK) {
+    struct pw_diag prog_diag0 = {0};
+    if (program_backends_diag(prog, cfg, cards, &prog_diag0) != PW_OK) {
+        /* The library's reason (e.g. a bitstream / host software mismatch)
+         * first: without it this looks like a hardware fault. */
+        if (prog_diag0.message[0])
+            fprintf(stderr, "fatal: %s%s%s\n", prog_diag0.message,
+                    prog_diag0.path[0] ? "  at " : "", prog_diag0.path);
         if (!allow_fake) {
             fprintf(stderr, "fatal: initial FPGA programming failed -- the device "
                     "is not in sync with the config (BAR write error / card drop / "
