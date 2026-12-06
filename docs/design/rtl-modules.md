@@ -206,6 +206,24 @@ checker's read-modify-write, RAM output → RAM input (10-12 levels: +0.100 ns i
 checker 1, +0.608 ns in checker 0); everything else has at least +0.31 ns.
 Shortening that further means splitting the update across two cycles.
 
+**The checker's read-modify-write now takes two cycles.** The record read from
+the RAM is first loaded into a register (`rec2`, with the event in `e2_*`), and
+the update is computed from that register the cycle after, so the long
+arithmetic starts at a flip-flop instead of at the RAM's output. The RAM is
+read-first, so two earlier events can be missing from what it returns: the one
+before (not written yet) and the one before that (written on the same edge as
+the read). Both are forwarded when `rec2` is loaded -- the previous event's
+result straight from the update logic, the earlier one from `w_rec` -- using
+selects registered a cycle ahead (`byp1_q`, `byp2_q`). The clear walk's writes
+go through the same one-cycle delay, so an event accepted just before a clear
+and the walk never compete for the write port, and which events are accepted
+around a clear is unchanged. Externally the checker is the previous one delayed
+by one cycle: record contents, histogram events and the lost-event pulse all
+trail by exactly one cycle (`sim_cequiv` compares it with the frozen reference
+on that basis). The one difference beyond the delay: an event still in flight
+when the asynchronous reset asserts is dropped one stage earlier -- in a record
+the reset's clear walk blanks anyway. **Not synthesized yet.**
+
 Validated on hardware (build_id `0x6b151a4a`, built from `3f3627b`). Parser:
 the 24-flow encapsulation matrix with and without VLAN, header classification
 with 4 / 24 / 32 flows and a 156-flow generator matrix all pass with no loss,

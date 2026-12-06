@@ -8,6 +8,17 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (RX checker: two-cycle read-modify-write)
+
+- **The RX checker updates a flow's record over two cycles.** The record read
+  from block RAM is registered before the update arithmetic, with forwarding
+  from the two preceding events, so the path that set the design's WNS (RAM
+  output → update → RAM input, +0.100 ns) no longer starts at the RAM. Counters,
+  latency / jitter statistics, histogram events and the lost-event pulse are
+  the same, **one clock cycle (6.4 ns) later**; the snapshot read port timing is
+  unchanged. `sim_cequiv` checks the new checker against the frozen reference
+  with exactly that one-cycle offset. **Not synthesized yet.**
+
 ### Changed (parser: index the held header by word offset)
 
 Commit ids: `bdeafdc` (parser) and `3f3627b` (checker) are the commits in this history.
