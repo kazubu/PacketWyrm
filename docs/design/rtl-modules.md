@@ -222,7 +222,15 @@ by one cycle: record contents, histogram events and the lost-event pulse all
 trail by exactly one cycle (`sim_cequiv` compares it with the frozen reference
 on that basis). The one difference beyond the delay: an event still in flight
 when the asynchronous reset asserts is dropped one stage earlier -- in a record
-the reset's clear walk blanks anyway. **Not synthesized yet.**
+the reset's clear walk blanks anyway.
+
+Measured (`c4a21f3`, full build, one run): timing met, WNS +0.286 ns (was
++0.100); total LUT 89,966, FF 92,195 (+930 per checker: `rec2`, `w_rec`,
+`e2_*`). No path from the record RAM's output to its input remains; the
+checker's worst path is now the update itself, `rec2` → RAM input, at +1.5 ns
+(was +0.100 / +0.608). WNS is set by the PCIe IP (+0.286 ns, reset recovery);
+the tightest path in this project's own logic is descriptor RAM → generator
+`csum_qq` (+0.320 ns, 13 levels). Not on hardware yet.
 
 Validated on hardware (build_id `0x6b151a4a`, built from `3f3627b`). Parser:
 the 24-flow encapsulation matrix with and without VLAN, header classification

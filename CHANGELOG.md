@@ -17,7 +17,9 @@ For where work is going next, see `NEXT-STEPS.md`.
   latency / jitter statistics, histogram events and the lost-event pulse are
   the same, **one clock cycle (6.4 ns) later**; the snapshot read port timing is
   unchanged. `sim_cequiv` checks the new checker against the frozen reference
-  with exactly that one-cycle offset. **Not synthesized yet.**
+  with exactly that one-cycle offset. **Measured (`c4a21f3`):** timing met, WNS
+  +0.286 ns, now set by the PCIe IP; the checker's worst path has +1.5 ns
+  (was +0.100). FF +930 per checker. Not on hardware yet.
 
 ### Changed (parser: index the held header by word offset)
 
