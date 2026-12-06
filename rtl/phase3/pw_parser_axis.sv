@@ -74,18 +74,18 @@ module pw_parser_axis #(
     logic [63:0]               wts_q;        // RX wire-ts of the frame ending now
                                              // (frame-constant; latched at EOF)
 
-    // Header byte at 14 + 4*k + c (0 beyond the capture; never reached by a
-    // read that is used).
+    // Header byte at 4*w + 2 + c, i.e. c bytes past the byte offset whose word
+    // index is w (0 beyond the capture; never reached by a read that is used).
     function automatic logic [7:0] hsel(input logic [HDR_BYTES-1:0][7:0] h,
-                                        input logic [6:0] k, input int c);
+                                        input logic [6:0] w, input int c);
         int idx;
-        idx = 14 + 4 * int'(k) + c;
+        idx = 4 * int'(w) + 2 + c;
         return (idx < HDR_BYTES) ? h[idx] : 8'h00;
     endfunction
-
-    // Word index of a byte offset of the form 14 + 4k (see eff_offA).
+    // Word index of a byte offset of the form 4w + 2 (see eff_offA): just its
+    // upper bits.
     function automatic logic [6:0] kof(input logic [15:0] off);
-        return 7'(off[7:2]) - 7'd3;
+        return 7'(off[7:2]);
     endfunction
 
     function automatic int popk(input logic [7:0] kp);
@@ -151,16 +151,15 @@ module pw_parser_axis #(
     pw_match_key_t             keyA;       // L2 fields + is_ipv4/is_ipv6 (inner)
     logic                      validA;     // frame processed (eof_q && len ok)
     logic [15:0]               eff_offA;   // inner L3 start
-    // The inner L3 start is always 14 + 4*k: the L2 header is 14 / 18 / 22 bytes,
+    // The inner L3 start is always 4*w + 2: the L2 header is 14 / 18 / 22 bytes,
     // an outer IP header 4*IHL (or 40) and a tunnel header 0 / 4 / 16; the inner
     // L4 and payload starts add 4*IHL (or 40) and 8 / 20. So the later stages
-    // index the held header with the word index k = (offset - 14) / 4 (hsel /
-    // kof): a byte at "start + c" is then one of the few reachable positions
-    // 14 + 4k + c, not any of the HDR_BYTES positions a 16-bit offset could name
-    // -- which is what those reads used to synthesize. k is taken from the
-    // registered offset at the START of the stage that uses it (offset[7:2] - 3,
-    // one LUT level), so the stage that computes the offset carries nothing
-    // extra at the end of its long guard logic.
+    // index the held header with the word index w = offset >> 2 (hsel / kof): a
+    // byte at "start + c" is then one of the few reachable positions
+    // 4w + 2 + c, not any of the HDR_BYTES positions a 16-bit offset could name
+    // -- which is what those reads used to synthesize. w is simply the upper
+    // bits of the registered offset, so nothing is added to the stage that
+    // computes the offset and nothing sits in front of the selects.
     logic                      inner_v4A, inner_v6A;
     logic [15:0]               flenA;      // frame_len carried to Stage A2
     logic [HDR_BYTES-1:0][7:0] hdrA;       // header snapshot carried forward
@@ -307,7 +306,7 @@ module pw_parser_axis #(
         end else begin
             k = keyA; ok = 1'b0; telig = 1'b0; ip_hlen = 20; pay_off = 0;
             eff = int'(eff_offA); flen = int'(flenA);
-            // eff_offA <= 98, so 5 bits of it name the word index.
+            // eff_offA <= 98, so 5 bits of it (eff_offA[6:2]) name the word index.
             kk = 7'(5'(kof(eff_offA))); ihl = 4'd5; l4k = '0;
             if (validA) begin
                 if (inner_v6A && flen >= eff + 40) begin
@@ -378,7 +377,7 @@ module pw_parser_axis #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         automatic pw_match_key_t k;
-        automatic logic [6:0]    pk;      // word index of the payload start
+        automatic logic [6:0]    pk;      // word index of the payload start (pay_offA2[7:2])
         if (!rst_n) begin
             key_q <= '0; key_valid_q <= 1'b0; window_o <= '0; base_o <= '0;
             wts_out_q <= '0; flen_out_q <= '0;
