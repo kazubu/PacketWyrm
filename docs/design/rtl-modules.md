@@ -120,6 +120,107 @@ depth rather than congestion; with one place-and-route run per build the WNS
 change itself is not significant. Cumulative from `1599772`: total LUT 153,149 →
 110,935 (94.12% → 68.18%). What remains of a parser is stages A2 and B, both
 reading bytes at a variable offset out of the held header.
+
+**Stages A2 and B index the header by word offset.** The inner L3 start is
+always 14 + 4·k (L2 header 14 / 18 / 22 bytes, outer IP header 4·IHL or 40,
+tunnel header 0 / 4 / 16), and so are the inner L4 start and the payload start
+(+ 4·IHL or 40, + 8 or 20) -- i.e. every such offset is 4·w + 2. Each stage that
+reads the header takes w straight from the upper bits of the registered byte
+offset (`kof`: offset[7:2]), and every "start + c" read goes through
+`hsel(h, w, c)` = `h[4w + 2 + c]`. A read
+then selects among the few dozen reachable positions instead of all HDR_BYTES
+positions a 16-bit byte offset could name. The byte offsets themselves are
+still computed and used for the length guards and for `base_o`, unchanged.
+Outputs are identical (`sim_pequiv`, 450,000 frames over three seeds against the
+frozen reference).
+
+(`402ed51` and `cbf03aa` below are development builds of two earlier forms of
+this change; they were measured but are not in the repository history.)
+
+Measured (`402ed51` against `d6072b6`, Vivado v2025.2, same flows, one run
+each):
+
+| | before | after |
+|---|---:|---:|
+| parser alone, out of context: LUT cells | 12,347 | 6,339 |
+| -- stage A2 (`keyA2`) / stage B (`key_q`) | 7,244 / 3,704 | 2,554 / 2,609 |
+| parser alone: CLB LUTs / FF | 11,563 / 7,207 | 5,911 / 7,106 |
+| full build: parser port 0 / port 1 LUT | 15,180 / 15,176 | 11,033 / 11,049 |
+| full build: data plane LUT | 64,866 | 56,755 |
+| full build: total LUT | 98,412 (60.48%) | 90,028 (55.33%) |
+| full build: total FF | 90,502 | 90,240 |
+| full build: WNS / WHS | +0.070 / +0.010 ns | +0.076 / +0.011 ns |
+
+Unlike the earlier parser refactor recorded in `parser-lut-reduction.md` (no
+saving, timing broken), this one saves about 4,100 LUT per parser and does not
+hurt timing. Before it, the five worst paths were all stage A2 of parser 1
+(`eff_offA` → `pay_offA2`, +0.070 ns); stages A2 and B now have at least
++0.57 ns. The limit moved to stage A, which was not rewritten: `frame_len_q` →
+`inner_v4A` / `eff_kA` (15-17 logic levels, +0.076 ns) -- in that build the
+index was computed in stage A and registered as `eff_kA`, at the end of the same
+guard logic as `eff_offA`, and stage A's own margin fell.
+
+Two more variants of where the index comes from:
+
+| | index registered in stage A (`402ed51`) | offset[7:2] − 3 in the consuming stage (`cbf03aa`) |
+|---|---:|---:|
+| parser alone: LUT cells | 6,339 | 7,335 |
+| -- stage A2 (`keyA2`) / stage B (`key_q`) | 2,554 / 2,609 | 3,462 / 2,735 |
+| full build: total LUT | 90,028 (55.33%) | 90,851 (55.83%) |
+| full build: parser port 0 / port 1 LUT | 11,033 / 11,049 | 11,200 / 11,215 |
+| full build: WNS | +0.076 ns | +0.198 ns |
+| stage A worst slack, parser 0 / 1 | +0.217 / +0.076 | +0.549 / +0.198 |
+| stage A2 `keyA2` worst slack, parser 0 / 1 | +0.568 / +0.628 | +0.401 / +0.306 |
+
+Moving the index out of stage A gave stage A its margin back, at the cost of
+about 900 LUT cells per parser in stage A2: the select signals went through a
+subtract first. The current form (`bdeafdc`) removes that too -- the offsets are
+4w + 2, so the index is just the offset's upper bits:
+
+| | `402ed51` | `cbf03aa` | `bdeafdc` |
+|---|---:|---:|---:|
+| parser alone: LUT cells | 6,339 | 7,335 | 6,113 |
+| full build: total LUT | 90,028 | 90,851 | 89,845 (55.21%) |
+| full build: parser port 0 / port 1 LUT | 11,033 / 11,049 | 11,200 / 11,215 | 10,870 / 10,866 |
+| worst slack inside the parsers, port 0 / 1 | +0.217 / +0.076 | +0.401 / +0.198 | +0.301 / +0.439 |
+| full build: WNS | +0.076 ns | +0.198 ns | **−0.005 ns** |
+
+`bdeafdc` is the smallest and has the best parser timing of all four builds, but
+that build missed timing by 5 ps on one path -- not in the parser: RX checker 1,
+`s1_idx` → record RAM write data (14 logic levels, 73% routing), a path that had
+been second or third worst in the previous builds as well. It is the
+read-modify-write of `pw_test_rx_checker_bram`, and its head was the bypass
+select: `s2_we && s2_idx == s1_idx`, a combinational compare driving the
+801-bit record mux. That select is now registered (`byp_q`): the same value is
+known one cycle earlier, from the event entering stage 1 against the one in
+stage 1. Checker outputs are identical (`sim/chk_equiv_tb`, `make sim_cequiv`,
+against the frozen `sim/ref/pw_test_rx_checker_bram_ref.sv`).
+
+Measured with the checker change (`3f3627b`, full build, one run): timing met,
+WNS +0.100 ns; total LUT 89,918 (55.26%), FF 90,338 -- 8,494 LUT below
+`d6072b6`. The path that failed is gone structurally: `s1_idx` now only reaches
+the RAM address (1 level, more than +2.3 ns), and the new `byp_q` paths have
+more than +1.1 ns (`byp_q` is replicated 18 times per checker). The parsers'
+worst slack is +0.360 ns (stage A). What sets WNS now is the body of the
+checker's read-modify-write, RAM output → RAM input (10-12 levels: +0.100 ns in
+checker 1, +0.608 ns in checker 0); everything else has at least +0.31 ns.
+Shortening that further means splitting the update across two cycles.
+
+Validated on hardware (build_id `0x6b151a4a`, built from `3f3627b`). Parser:
+the 24-flow encapsulation matrix with and without VLAN, header classification
+with 4 / 24 / 32 flows and a 156-flow generator matrix all pass with no loss,
+duplicate or reorder; 131 injected frames the generator cannot produce (QinQ
+with both TPIDs, IPv4 options IHL 6-15 on outer and inner headers of every
+tunnel type, flagged GRE with a decoy inner frame) classify as expected.
+Checker: 74 B and 128 B measured flows at line rate with 1 / 2 / 4 flows (the
+single-flow case exercises the bypass on every frame) end with tx = rx and no
+loss / duplicate / reorder; injected sequences produce exactly the expected
+loss / duplicate / reorder counts, including 40 stale frames injected into a
+line-rate flow (40 reorders) and a 20 ms hole (lost = tx − rx = 256,247).
+Latency is 30-32 ticks, settling at one of two adjacent values per reload
+(the previous image was recorded at 30-31; whether the one-tick difference is
+new was not separated).
+
 **Rule priority order is precomputed.** The classifier's winner is the hitting
 rule with the lowest `priority_` (ties to the lowest index). The order between
 any two rules depends only on the programmed priorities, so it is kept in a

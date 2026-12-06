@@ -8,6 +8,55 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (parser: index the held header by word offset)
+
+Commit ids: `bdeafdc` (parser) and `3f3627b` (checker) are the commits in this history.
+`402ed51` and `cbf03aa` name development builds of two earlier forms of the
+parser change that were measured but are not in this history. The bitstream
+validated on hardware (build_id `0x6b151a4a`) was built from a development
+commit with the same `rtl/` and `fpga/` trees as `3f3627b` and carries that
+commit's git id, `69c35e9`.
+
+- **Parser stages A2 / B read "inner start + c" through a word index.** The
+  inner L3, L4 and payload starts are always 14 + 4·k bytes into the frame, so
+  the parser now carries k and selects among the reachable positions instead of
+  muxing over the whole 176-byte capture with a 16-bit byte offset (stages A2
+  and B were 7,833 + 3,704 of a parser's 12,347 LUT cells). Parser outputs are
+  unchanged; `sim_pequiv` compares against the frozen reference parser.
+  **Measured (`402ed51`):** parser alone 12,347 → 6,339 LUT cells; full build
+  total LUT 98,412 → 90,028 (55.33%), each parser 15.2k → 11.0k, timing met
+  (WNS +0.070 → +0.076 ns; the worst paths moved from stage A2 to the
+  unmodified stage A, which also carried the new index register and lost
+  margin). Deriving the index in the consuming stages instead (`cbf03aa`)
+  measured total LUT 90,851 and WNS +0.198 ns. Taking the index straight from
+  the offset's upper bits (offsets are 4w + 2; `bdeafdc`) measured total LUT
+  89,845 (55.21%) with the best parser timing of all, but that build **missed
+  timing by 5 ps** on an RX-checker path (next entry).
+- **RX checker: registered bypass select.** The checker's read-modify-write
+  began with a combinational index compare (`s2_we && s2_idx == s1_idx`)
+  selecting between the record RAM and the record just written -- the head of a
+  14-level path that had been near the top of the timing report for several
+  builds and failed by 5 ps in `bdeafdc`. The select is now a register computed
+  one cycle earlier from the incoming event. Checker outputs are unchanged; new
+  `sim/chk_equiv_tb` (`make -C sim sim_cequiv`) compares against the previous
+  checker (`sim/ref/pw_test_rx_checker_bram_ref.sv`) every cycle. **Measured
+  (`3f3627b`):** timing met, WNS +0.100 ns; the failing path is down from 14
+  logic levels to 1 (+2.3 ns). Total LUT 89,918 (55.26%), 8,494 below
+  `d6072b6`. WNS is now set by the body of the checker's read-modify-write (RAM
+  output → RAM input).
+- **Hardware validation of the parser and checker changes** (build_id
+  `0x6b151a4a`, from `3f3627b`): encapsulation matrix (24 flows, with and
+  without VLAN), header classification, a 156-flow generator matrix, punt and
+  inject (timestamps included) all pass; 131 injected QinQ / IPv4-option /
+  flagged-GRE frames classify as expected. Line rate with 1 / 2 / 4 measured
+  flows ends with tx = rx and no loss / duplicate / reorder; injected sequence
+  errors are counted exactly. Regression set repeated (loopback, forward, soft
+  reset, no retransmission on open, re-commit, rule priority, 6-minute soak).
+  Observed and not explained: latency settles at 30-31 or 31-32 ticks per
+  reload (previous image recorded at 30-31). Unrelated to these changes but
+  seen again: `test start` clears statistics after enabling generation, so rx
+  can exceed tx by up to a FIFO's worth of frames (not with `flow start`).
+
 ### Fixed (slow-path timestamps over DMA, firmware update re-open, tool cleanup)
 
 **Needs a new bitstream for the timestamps** (capabilities unchanged, `0x1AD`).
