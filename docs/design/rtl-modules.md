@@ -533,8 +533,7 @@ its select ≈ 600 / 2,112, `cur_len` ≈ 80 / 512, the counter RAM and its read
 plane as a whole the parsers (≈ 21 k LUT each) and the field classifier
 (≈ 16 k) are now the larger items.
 
-**Scheduler state in RAM.** *Not synthesized and not on hardware yet -- no
-resource or timing numbers exist for this.* The per-slot flip-flops above
+**Scheduler state in RAM.** *Not on hardware yet.* The per-slot flip-flops above
 (sequence number, swept length, token bucket, and the per-slot rate / cap / cost
 registers) are gone; a slot now costs RAM depth:
 
@@ -562,6 +561,25 @@ registers) are gone; a slot now costs RAM depth:
   slot) plus one valid/egress bit per slot, which is what lets the scheduling
   descriptors move to RAM next.
 
+The first build of this (`8f074d4`, build_id `0x6b158441`, same tool and flow,
+post-route, one run) **missed timing and was not put on hardware**: WNS
+−0.209 ns, 382 failing endpoints, 379 of them in the generators -- the unit
+token registers and the `tk_mem` data inputs, reached from the staged slot
+(`pick_qq`) or the correction's unit index through a 16:1 unit select followed
+by two carry chains (19 levels). Measured there, per generator (port 0 / 1):
+LUT 7,214 / 7,630 (was 7,154 / 5,899 in `c3ada23`), of which LUTRAM 244 (was
+124); FF 3,420 / 3,419 (was 5,516 / 4,493); 2 DSP48E2 each for the multiplier;
+`sl_mem`, `tk_mem` and `stat_mem` all inferred as distributed RAM. Whole
+design: LUT 93,267 (57.32%), FF 89,055, 199.5 block RAM tiles, 10 DSP.
+
+The launch arithmetic was then restructured: every unit computes "accrued −
+cost" itself and a launch only selects it; a scanned launch starts its unit
+from a value registered a stage earlier; the hand-over correction is applied
+one stage after the multiplier; and a unit's level goes to `tk_mem` the cycle
+after it changes instead of in the launch cycle. **That version has not been
+synthesized** -- whether it meets timing, and its resource numbers, are not
+known. The simulation results below are from it.
+
 What changes for traffic: **when** a frame leaves. Frame contents, sequence
 numbers, per-flow frame order and the round-robin are the same.
 `sim/flow_sched_tb` (`make sim_sched`, 128 slots) runs the new scheduler next to
@@ -572,9 +590,9 @@ with these results in simulation:
 |---|---|
 | one flow, burst 1, 8 rates × 3 frame sizes (line rate down to a frame per ~4,000 cycles) | 29,914 launch intervals, all identical to the previous scheduler |
 | one flow, burst 2..16 | frame count within 1 of the previous scheduler |
-| 8 / 40 / 128 flows, ~50% load, 400,000 cycles | frames nominal 7,320 / 9,185 / 7,624; new 7,288 / 9,184 / 7,621; previous 7,288 / 9,162 / 7,616 |
+| 8 / 40 / 128 flows, ~50% load, 400,000 cycles | frames nominal 7,320 / 9,185 / 7,624; new 7,288 / 9,180 / 7,620; previous 7,288 / 9,162 / 7,616 |
 | 12 / 128 flows saturating the port, 300,000 cycles | frames new 33,329 / 33,290, previous 33,330 / 33,298; per-flow spread 1 frame in both |
-| 4 / 8 / 12 fast flows (60% of the port) + 100 slow flows | worst fast-flow shortfall from nominal: new 11.0 / 7.8 / 6.6%, previous 11.4 / 8.1 / 7.1% |
+| 4 / 8 / 12 fast flows (60% of the port) + 100 slow flows | worst fast-flow shortfall from nominal: new 11.0 / 7.7 / 6.6%, previous 11.4 / 8.1 / 7.1% |
 | row invalidated, then valid again | stops within 16 cycles; resumes at its rate with the next sequence number |
 | flows slower than the stamp range (a frame per 1,100 .. 30,000 cycles) | frame counts equal to the previous scheduler |
 | every launch, all scenarios | conforms to a testbench token bucket of depth cap + cost − 1 (0 violations) |

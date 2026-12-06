@@ -10,9 +10,12 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Changed (generator: scheduler state in RAM)
 
-Second step of scaling the flow count past 32 (count still 32). **Not
-synthesized and not on hardware yet** — no resource, timing or hardware numbers
-exist for this change. No register, capability or host change.
+Second step of scaling the flow count past 32 (count still 32). **Not on
+hardware yet.** No register, capability or host change. The first build
+(`8f074d4`) missed timing (WNS −0.209 ns, 382 endpoints, in the new launch
+arithmetic) and was not flashed; the arithmetic has been restructured since and
+**that version has not been synthesized**. Measured numbers of the failed build
+and what changed: `docs/design/rtl-modules.md` ("Scheduler state in RAM").
 
 - **Per-slot scheduler state moved from flip-flops to RAM**: sequence number and
   swept length in `sl_mem`, token buckets in `tk_mem`. A bucket is evaluated

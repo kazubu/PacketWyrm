@@ -537,11 +537,12 @@ module pw_flow_gen_multi #(
     logic [31:0]       cost_qq, cap_qq;
     logic [15:0]       lmin_qq, lmax_qq, lstep_qq;
     logic [32:0]       tok_qq;
+    logic [32:0]       nnew_qq;            // scanned bucket less one frame
     logic [TW-1:0]     tl_qq;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             mine_qq <= 1'b0; tokok_qq <= 1'b0; cost_qq <= '0; cap_qq <= '0;
-            lmin_qq <= '0; lmax_qq <= '0; lstep_qq <= '0; tok_qq <= '0; tl_qq <= '0;
+            lmin_qq <= '0; lmax_qq <= '0; lstep_qq <= '0; tok_qq <= '0; tl_qq <= '0; nnew_qq <= '0;
             pick_qq <= '0; pick_valid_qq <= 1'b0; seq_qq <= '0;
             scrl_qq <= '0; scrh_qq <= '0; len_qq <= '0; csum_qq <= '0;
             psa_qq <= '0; psb_qq <= '0; flen_qq <= '0; eff_len_qq <= '0;
@@ -568,6 +569,7 @@ module pw_flow_gen_multi #(
             lmax_qq       <= lmax_l;
             lstep_qq      <= lstep_l;
             tok_qq        <= tok_l;
+            nnew_qq       <= tok_l - {1'b0, cost_l};
             tl_qq         <= tl_l;
         end
     end
@@ -609,18 +611,21 @@ module pw_flow_gen_multi #(
     wire          drop   = start && !mine_qq;
     wire [HW-1:0] l_unit = hit ? hk : vk;
 
-    // HOT launch: accrue + clamp + deduct, on the unit's own copies of the
-    // rate / cap / cost (the ones its ready flag was computed from).
-    wire [32:0] h_tok = u_tok[hk];
-    wire [33:0] h_sum = {1'b0, h_tok} + {2'b0, u_r[hk]};
-    wire [32:0] h_acc = (h_tok >= {1'b0, u_cap[hk]})  ? h_tok
-                      : (h_sum >  {2'b0, u_cap[hk]})  ? {1'b0, u_cap[hk]} : h_sum[32:0];
-    wire [32:0] h_new = h_acc - {1'b0, u_cost[hk]};
-    // Scanned launch: the unit starts from the bucket as the scan left it, less
-    // one frame; what accrued between that stamp and now is added a few cycles
-    // later (the hand-over correction below).
-    wire [32:0] n_new = tok_qq - {1'b0, cost_qq};
-    wire [32:0] l_new = hit ? h_new : n_new;
+    // Token arithmetic is kept OFF the slot -> unit lookup:
+    //   * a HOT launch deducts inside the unit (every unit computes
+    //     "accrued - cost" each cycle; the launch only selects it), on the
+    //     unit's own copies of rate / cap / cost -- the ones its ready flag was
+    //     computed from;
+    //   * a scanned launch starts its unit from nnew_qq (the bucket as the scan
+    //     left it, less one frame, registered a stage earlier); what accrued
+    //     between that stamp and now is added a few cycles later (the
+    //     hand-over correction below).
+    function automatic logic [33:0] accrue(input logic [32:0] tok, input logic [31:0] r,
+                                           input logic [31:0] cap);
+        logic [33:0] sum;
+        sum = {1'b0, tok} + {2'b0, r};
+        return (tok >= {1'b0, cap}) ? {1'b0, tok} : (sum > {2'b0, cap}) ? {2'b0, cap} : sum;
+    endfunction
 
     // =====================================================================
     // Scan + the shared lazy-evaluation multiplier
@@ -628,8 +633,7 @@ module pw_flow_gen_multi #(
     // S0 reads a slot's bucket and scheduling entry, S1 multiplies rate by the
     // stamp age, S2 decides. The same pipeline carries the one-off correction
     // of a slot that just got a HOT unit (rate * age of the bucket it came
-    // from). A launch writes tk_mem too and has priority: an S2 write in the
-    // same cycle holds the pipeline for that cycle. A visit that is in the
+    // from). A visit that is in the
     // pipeline while its slot launches needs no special care: by the time it
     // reaches (or is retried in) S2 the slot has a HOT unit, and a HOT slot's
     // visit ignores what was read.
@@ -715,7 +719,25 @@ module pw_flow_gen_multi #(
             end
         end
     end
-    wire sc_stall = s2_we && launch;                  // the launch owns the write port
+    // tk_mem has one write port. A unit's exact level is written a cycle after
+    // it changes other than by accruing (HOT launch, hand-over correction):
+    // dw_* names the slot / unit, and that write has priority -- an S2 write in
+    // the same cycle holds the scan for that cycle.
+    logic            dw_v;
+    logic [SELW-1:0] dw_slot;
+    logic [HW-1:0]   dw_unit;
+    wire             dw_ok = dw_v && u_valid[dw_unit] && (u_slot[dw_unit] == dw_slot);
+    // Hand-over correction, one stage after the multiplier.
+    logic            fa_v;
+    logic [SELW-1:0] fa_slot;
+    logic [HW-1:0]   fa_unit;
+    logic [33:0]     fa_m;
+    wire             fa_ok  = fa_v && u_valid[fa_unit] && u_fix[fa_unit] && (u_slot[fa_unit] == fa_slot);
+    // Before the launch the bucket was min(cap + cost - 1, scanned + accrued);
+    // the launch took one frame, so the unit holds at most cap afterwards.
+    wire [34:0]      fa_sum = {2'b0, u_tok[fa_unit]} + {1'b0, fa_m};
+    wire [32:0]      fa_val = (fa_sum > {3'b0, u_cap[fa_unit]}) ? {1'b0, u_cap[fa_unit]} : fa_sum[32:0];
+    wire sc_stall = s2_we && dw_v;
     // Visit sc_idx now? Not while an earlier visit of it is still in flight.
     wire sc_go    = sc_any && !(s1_v && !s1_fix && (s1_slot == sc_idx))
                            && !(s2_v && !s2_fix && (s2_slot == sc_idx));
@@ -724,28 +746,14 @@ module pw_flow_gen_multi #(
     wire s2_fixok = s2_v && s2_fix && u_valid[s2_unit] && u_fix[s2_unit] &&
                     (u_slot[s2_unit] == s2_slot);
     wire [33:0] s2_m = (|s2_p[32+TW-1:33]) ? {34{1'b1}} >> 1 : {1'b0, s2_p[32:0]};
-    // The corrected unit value. Before the launch the bucket was
-    // min(cap + cost - 1, scanned + accrued); the launch took one frame, so the
-    // unit can hold at most cap afterwards. This is the bucket's exact level,
-    // so it also goes to tk_mem (stamped with the cycle it is valid in).
-    function automatic logic [33:0] accrue(input logic [32:0] tok, input logic [31:0] r,
-                                           input logic [31:0] cap);
-        logic [33:0] sum;
-        sum = {1'b0, tok} + {2'b0, r};
-        return (tok >= {1'b0, cap}) ? {1'b0, tok} : (sum > {2'b0, cap}) ? {2'b0, cap} : sum;
-    endfunction
-    wire [33:0] fx_acc = accrue(u_tok[s2_unit], u_r[s2_unit], u_cap[s2_unit]);
-    wire [34:0] fx_sum = {1'b0, fx_acc} + {1'b0, s2_m};
-    wire [32:0] fx_val = (fx_sum > {3'b0, u_cap[s2_unit]}) ? {1'b0, u_cap[s2_unit]} : fx_sum[32:0];
-
     // NEXT sweep length (length just consumed + step, wrapping max -> min).
     wire [16:0] nl      = {1'b0, eff_len_qq} + {1'b0, lstep_qq};
     wire [15:0] cur_nxt = (nl > {1'b0, lmax_qq}) ? lmin_qq : nl[15:0];
 
     always_ff @(posedge clk) begin
-        if (launch)        tk_mem[pick_qq] <= {hit ? TW'(now_q + 1'b1) : tl_qq, l_new};
-        else if (s2_fixok) tk_mem[s2_slot] <= {TW'(now_q + 1'b1), fx_val};
-        else if (s2_we)    tk_mem[s2_slot] <= {s2_wtl, s2_wtok};
+        if (dw_v) begin
+            if (dw_ok) tk_mem[dw_slot] <= {now_q, u_tok[dw_unit]};
+        end else if (s2_we) tk_mem[s2_slot] <= {s2_wtl, s2_wtok};
     end
     always_ff @(posedge clk)
         if (launch) sl_mem[pick_qq] <= {cur_nxt, seq_qq + 64'd1};
@@ -772,6 +780,8 @@ module pw_flow_gen_multi #(
                 for (int j = 0; j < HOT; j++) u_newer[k][j] <= (k > j);
             end
             sc_idx <= '0; sc_any <= 1'b0;
+            dw_v <= 1'b0; dw_slot <= '0; dw_unit <= '0;
+            fa_v <= 1'b0; fa_slot <= '0; fa_unit <= '0; fa_m <= '0;
             fx_v <= 1'b0; fx_slot <= '0; fx_unit <= '0; fx_dt <= '0; fx_r <= '0;
             s1_v <= 1'b0; s1_fix <= 1'b0; s1_mine <= 1'b0; s1_slot <= '0; s1_unit <= '0;
             s1_tok <= '0; s1_dt <= '0; s1_tb <= '0; s1_r <= '0; s1_cap <= '0; s1_cost <= '0;
@@ -786,10 +796,14 @@ module pw_flow_gen_multi #(
             // sequence tracking.)
             for (int k = 0; k < HOT; k++) begin
                 automatic logic [33:0] acc = accrue(u_tok[k], u_r[k], u_cap[k]);
-                if (s2_fixok && (s2_unit == HW'(k))) begin
+                automatic logic [32:0] ded = acc[32:0] - {1'b0, u_cost[k]};
+                if (launch && u_valid[k] && (u_slot[k] == pick_qq)) begin
+                    u_tok[k] <= ded;                  // HOT launch: accrue, deduct
+                end else if (fa_ok && (fa_unit == HW'(k))) begin
                     // Hand-over correction: what the bucket accrued between its
-                    // stamp and the launch that gave it this unit.
-                    u_tok[k] <= fx_val;
+                    // stamp and the launch that gave it this unit. (This cycle's
+                    // own accrual is skipped.)
+                    u_tok[k] <= fa_val;
                     u_fix[k] <= 1'b0;
                 end else begin
                     u_tok[k] <= acc[32:0];
@@ -802,6 +816,15 @@ module pw_flow_gen_multi #(
                 u_cost[hk] <= cost_qq;
                 u_cap[hk]  <= cap_qq;
             end
+
+            // Exact-level write-back requests (see dw_* above).
+            fa_v    <= s2_fixok;
+            fa_slot <= s2_slot;
+            fa_unit <= s2_unit;
+            fa_m    <= s2_m;
+            dw_v    <= (launch && hit) || fa_ok;
+            dw_slot <= fa_ok ? fa_slot : pick_qq;
+            dw_unit <= fa_ok ? fa_unit : hk;
 
             // ---- rows that are not (or no longer) ours ----------------------
             // No bucket, no candidate, no unit. (Later assignments in this
@@ -910,7 +933,7 @@ module pw_flow_gen_multi #(
                         ready[pick_qq]  <= 1'b0;
                         u_valid[l_unit] <= 1'b1;
                         u_slot[l_unit]  <= pick_qq;
-                        u_tok[l_unit]   <= l_new;
+                        if (!hit) u_tok[l_unit] <= nnew_qq;
                         u_r[l_unit]     <= tokens_fp_qq;
                         u_cost[l_unit]  <= cost_qq;
                         u_cap[l_unit]   <= cap_qq;
