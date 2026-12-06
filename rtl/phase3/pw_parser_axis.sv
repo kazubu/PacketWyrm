@@ -74,6 +74,20 @@ module pw_parser_axis #(
     logic [63:0]               wts_q;        // RX wire-ts of the frame ending now
                                              // (frame-constant; latched at EOF)
 
+    // Header byte at 4*w + 2 + c, i.e. c bytes past the byte offset whose word
+    // index is w (0 beyond the capture; never reached by a read that is used).
+    function automatic logic [7:0] hsel(input logic [HDR_BYTES-1:0][7:0] h,
+                                        input logic [6:0] w, input int c);
+        int idx;
+        idx = 4 * int'(w) + 2 + c;
+        return (idx < HDR_BYTES) ? h[idx] : 8'h00;
+    endfunction
+    // Word index of a byte offset of the form 4w + 2 (see eff_offA): just its
+    // upper bits.
+    function automatic logic [6:0] kof(input logic [15:0] off);
+        return 7'(off[7:2]);
+    endfunction
+
     function automatic int popk(input logic [7:0] kp);
         int n; n = 0;
         for (int i = 0; i < 8; i++) if (kp[i]) n++;
@@ -137,6 +151,15 @@ module pw_parser_axis #(
     pw_match_key_t             keyA;       // L2 fields + is_ipv4/is_ipv6 (inner)
     logic                      validA;     // frame processed (eof_q && len ok)
     logic [15:0]               eff_offA;   // inner L3 start
+    // The inner L3 start is always 4*w + 2: the L2 header is 14 / 18 / 22 bytes,
+    // an outer IP header 4*IHL (or 40) and a tunnel header 0 / 4 / 16; the inner
+    // L4 and payload starts add 4*IHL (or 40) and 8 / 20. So the later stages
+    // index the held header with the word index w = offset >> 2 (hsel / kof): a
+    // byte at "start + c" is then one of the few reachable positions
+    // 4w + 2 + c, not any of the HDR_BYTES positions a 16-bit offset could name
+    // -- which is what those reads used to synthesize. w is simply the upper
+    // bits of the registered offset, so nothing is added to the stage that
+    // computes the offset and nothing sits in front of the selects.
     logic                      inner_v4A, inner_v6A;
     logic [15:0]               flenA;      // frame_len carried to Stage A2
     logic [HDR_BYTES-1:0][7:0] hdrA;       // header snapshot carried forward
@@ -273,27 +296,30 @@ module pw_parser_axis #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         automatic pw_match_key_t k;
-        automatic int            eff, flen, ip_hlen, udp_off, pay_off;
+        automatic int            eff, flen, ip_hlen, pay_off;
         automatic logic          telig, ok;
+        automatic logic [3:0]    ihl;
+        automatic logic [6:0]    kk, l4k;
         if (!rst_n) begin
             keyA2 <= '0; validA2 <= 1'b0; test_eligA2 <= 1'b0; pay_offA2 <= '0; eff_offA2 <= '0;
             wtsA2 <= '0; flenA2 <= '0;
         end else begin
-            k = keyA; ok = 1'b0; telig = 1'b0; ip_hlen = 20; udp_off = 0; pay_off = 0;
+            k = keyA; ok = 1'b0; telig = 1'b0; ip_hlen = 20; pay_off = 0;
             eff = int'(eff_offA); flen = int'(flenA);
+            // eff_offA <= 98, so 5 bits of it (eff_offA[6:2]) name the word index.
+            kk = 7'(5'(kof(eff_offA))); ihl = 4'd5; l4k = '0;
             if (validA) begin
                 if (inner_v6A && flen >= eff + 40) begin
-                    k.l3_proto = hdrA[eff + 6];
-                    for (int i = 0; i < 16; i++) k.ipv6_src[127 - i*8 -: 8] = hdrA[eff + 8 + i];
-                    for (int i = 0; i < 16; i++) k.ipv6_dst[127 - i*8 -: 8] = hdrA[eff + 24 + i];
+                    k.l3_proto = hsel(hdrA, kk, 6);
+                    for (int i = 0; i < 16; i++) k.ipv6_src[127 - i*8 -: 8] = hsel(hdrA, kk, 8 + i);
+                    for (int i = 0; i < 16; i++) k.ipv6_dst[127 - i*8 -: 8] = hsel(hdrA, kk, 24 + i);
                     k.is_tcp = (k.l3_proto == IPV4_PROTO_TCP);
                     k.is_udp = (k.l3_proto == IPV4_PROTO_UDP);
                     k.is_icmp6 = (k.l3_proto == IPV6_NH_ICMP6);
                     ip_hlen = 40;
                     if ((k.is_udp || k.is_tcp) && flen >= eff + ip_hlen + 4) begin
-                        udp_off  = eff + ip_hlen;
-                        k.l4_src = {hdrA[udp_off], hdrA[udp_off + 1]};
-                        k.l4_dst = {hdrA[udp_off + 2], hdrA[udp_off + 3]};
+                        k.l4_src = {hsel(hdrA, kk, 40), hsel(hdrA, kk, 41)};
+                        k.l4_dst = {hsel(hdrA, kk, 42), hsel(hdrA, kk, 43)};
                         k.udp_src = k.l4_src; k.udp_dst = k.l4_dst;
                     end
                     // Test header sits after the L4 header: UDP +8, TCP +20.
@@ -303,18 +329,19 @@ module pw_parser_axis #(
                     end
                     ok = 1'b1;
                 end else if (inner_v4A && flen >= eff + 20) begin
-                    ip_hlen    = int'(hdrA[eff][3:0]) * 4;
-                    k.l3_proto = hdrA[eff + 9];
-                    k.ipv4_src = {hdrA[eff + 12], hdrA[eff + 13], hdrA[eff + 14], hdrA[eff + 15]};
-                    k.ipv4_dst = {hdrA[eff + 16], hdrA[eff + 17], hdrA[eff + 18], hdrA[eff + 19]};
+                    ihl        = 4'(hsel(hdrA, kk, 0));
+                    ip_hlen    = int'(ihl) * 4;
+                    l4k        = kk + 7'(ihl);          // (inner L4 start - 14) / 4
+                    k.l3_proto = hsel(hdrA, kk, 9);
+                    k.ipv4_src = {hsel(hdrA, kk, 12), hsel(hdrA, kk, 13), hsel(hdrA, kk, 14), hsel(hdrA, kk, 15)};
+                    k.ipv4_dst = {hsel(hdrA, kk, 16), hsel(hdrA, kk, 17), hsel(hdrA, kk, 18), hsel(hdrA, kk, 19)};
                     k.is_icmp = (k.l3_proto == IPV4_PROTO_ICMP);
                     k.is_tcp  = (k.l3_proto == IPV4_PROTO_TCP);
                     k.is_udp  = (k.l3_proto == IPV4_PROTO_UDP);
                     k.is_ospf = (k.l3_proto == IPV4_PROTO_OSPF);
                     if ((k.is_udp || k.is_tcp) && ip_hlen >= 20 && flen >= eff + ip_hlen + 4) begin
-                        udp_off  = eff + ip_hlen;
-                        k.l4_src = {hdrA[udp_off], hdrA[udp_off + 1]};
-                        k.l4_dst = {hdrA[udp_off + 2], hdrA[udp_off + 3]};
+                        k.l4_src = {hsel(hdrA, l4k, 0), hsel(hdrA, l4k, 1)};
+                        k.l4_dst = {hsel(hdrA, l4k, 2), hsel(hdrA, l4k, 3)};
                         k.udp_src = k.l4_src; k.udp_dst = k.l4_dst;
                     end
                     if ((k.is_udp || k.is_tcp) && ip_hlen >= 20 && flen >= eff + ip_hlen + (k.is_tcp ? 20 : 8)) begin
@@ -350,22 +377,22 @@ module pw_parser_axis #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         automatic pw_match_key_t k;
-        automatic int            po;
+        automatic logic [6:0]    pk;      // word index of the payload start (pay_offA2[7:2])
         if (!rst_n) begin
             key_q <= '0; key_valid_q <= 1'b0; window_o <= '0; base_o <= '0;
             wts_out_q <= '0; flen_out_q <= '0;
         end else begin
             k  = keyA2;
-            po = int'(pay_offA2);
+            pk = kof(pay_offA2);
             window_o <= hdrA2;
             base_o   <= eff_offA2;
             if (test_eligA2) begin
-                k.test_magic    = {hdrA2[po+0], hdrA2[po+1], hdrA2[po+2], hdrA2[po+3]};
-                k.test_flow_id  = {hdrA2[po+8], hdrA2[po+9], hdrA2[po+10], hdrA2[po+11]};
-                k.test_sequence = {hdrA2[po+12], hdrA2[po+13], hdrA2[po+14], hdrA2[po+15],
-                                   hdrA2[po+16], hdrA2[po+17], hdrA2[po+18], hdrA2[po+19]};
-                k.test_tx_timestamp = {hdrA2[po+20], hdrA2[po+21], hdrA2[po+22], hdrA2[po+23],
-                                       hdrA2[po+24], hdrA2[po+25], hdrA2[po+26], hdrA2[po+27]};
+                k.test_magic    = {hsel(hdrA2, pk, 0), hsel(hdrA2, pk, 1), hsel(hdrA2, pk, 2), hsel(hdrA2, pk, 3)};
+                k.test_flow_id  = {hsel(hdrA2, pk, 8), hsel(hdrA2, pk, 9), hsel(hdrA2, pk, 10), hsel(hdrA2, pk, 11)};
+                k.test_sequence = {hsel(hdrA2, pk, 12), hsel(hdrA2, pk, 13), hsel(hdrA2, pk, 14), hsel(hdrA2, pk, 15),
+                                   hsel(hdrA2, pk, 16), hsel(hdrA2, pk, 17), hsel(hdrA2, pk, 18), hsel(hdrA2, pk, 19)};
+                k.test_tx_timestamp = {hsel(hdrA2, pk, 20), hsel(hdrA2, pk, 21), hsel(hdrA2, pk, 22), hsel(hdrA2, pk, 23),
+                                       hsel(hdrA2, pk, 24), hsel(hdrA2, pk, 25), hsel(hdrA2, pk, 26), hsel(hdrA2, pk, 27)};
                 k.is_test = (k.test_magic == PW_TEST_HDR_MAGIC);
             end
             key_q       <= k;
