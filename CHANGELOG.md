@@ -8,6 +8,34 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator: scheduler state in RAM)
+
+Second step of scaling the flow count past 32 (count still 32). **Not
+synthesized and not on hardware yet** — no resource, timing or hardware numbers
+exist for this change. No register, capability or host change.
+
+- **Per-slot scheduler state moved from flip-flops to RAM**: sequence number and
+  swept length in `sl_mem`, token buckets in `tk_mem`. A bucket is evaluated
+  lazily from {cycle stamp, tokens} by a scan that visits one of the port's
+  flows per cycle; the 16 most recently launched flows keep a per-cycle token
+  register (`HOT` units), so a flow that keeps transmitting is paced exactly as
+  before. Details and the simulation results table: `docs/design/rtl-modules.md`
+  ("Scheduler state in RAM").
+- **What changes on the wire: when a frame leaves.** Frame contents, sequence
+  numbers and per-flow order are the same. A single flow's launch intervals are
+  identical to the previous scheduler in simulation (29,914 intervals). With
+  many flows, a flow that is not among the 16 most recent is noticed up to one
+  scan period (≤ the number of flows on the port, in cycles) after its bucket
+  fills; the tokens it accrues meanwhile are kept (up to just under one frame),
+  so its rate is unaffected. No flow exceeds its rate or its `burst_size`.
+- `sim_equiv` now requires identical frames per flow rather than identical
+  output every cycle. New `sim_sched` compares pacing, rates and bursts with the
+  previous scheduler (frozen in `sim/ref/pw_flow_gen_multi_sref.sv`) and checks
+  every launch against a token bucket. Six mutations of the new scheduler were
+  tried; five are caught, the sixth was redundant logic, since removed.
+- `tb_flow_gen_multi` / `tb_flow_gen_encap` now fail the build on a failed
+  check (they printed the failure and exited 0).
+
 ### Changed (register map: 1 MB BAR0, per-flow windows above 64 KB)
 
 First step of scaling the flow count past 32. **Not synthesized and not on

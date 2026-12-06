@@ -88,10 +88,12 @@ module tb_flow_gen_multi;
     int      dip_distinct = 0; logic dip_hi_const = 1;
     logic [31:0] dip_prev;
 
-    // Raw-beat capture of the first emitted frame, to validate the IP csum.
+    // Raw-beat capture of the first frame of slot 0 (the IPv4 flow the checks
+    // below describe), to validate the IP csum. Which slot launches first is
+    // not fixed, so the frame is picked by slot, not by order.
     logic [7:0] cap [0:255]; int cap_n = 0; logic cap_done = 0;
     always_ff @(posedge clk) begin
-        if (rst_n && tv && !cap_done) begin
+        if (rst_n && tv && !cap_done && gen.sel == '0) begin
             for (int k = 0; k < 8; k++) if (tk[k]) begin
                 if (cap_n < 256) cap[cap_n] = td[k*8 +: 8];
                 cap_n++;
@@ -709,8 +711,8 @@ module tb_flow_gen_multi;
 
         $display("flow_gen_multi: fid1=%0d fid3=%0d len7={128:%0d,192:%0d,256:%0d} (%0d pass, %0d fail)",
                  seen_a, seen_b, len7_128, len7_192, len7_256, g_pass, g_fail);
-        if (g_fail == 0) $display("ALL FLOW_GEN_MULTI SCENARIOS PASS");
-        else $display("FAILED with %0d error(s)", g_fail);
+        if (g_fail != 0) $fatal(1, "tb_flow_gen_multi: FAILED with %0d error(s)", g_fail);
+        $display("ALL FLOW_GEN_MULTI SCENARIOS PASS");
         $finish;
     end
 

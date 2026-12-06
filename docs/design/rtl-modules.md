@@ -463,9 +463,16 @@ replaced is kept, frozen, as a simulation-only reference
 runs it and the template generator side by side from the same flow
 configuration -- the reference from the decoded structured row, the new one from
 the wire row the real host builder produces (linked in over DPI-C) -- under the
-same random backpressure and `stats_clear`, and requires `tdata` / `tkeep` /
-`tlast` / `tvalid` / `tstampable` and the TX counters to be identical every
-cycle, across a directed feature matrix and random configurations.
+same random backpressure and `stats_clear`, across a directed feature matrix
+and random configurations. Until the scheduler moved into RAM (below) it
+required identical output every cycle; the two now schedule differently, so it
+requires that **every flow emits the same sequence of frames** (each beat's
+`tdata` / `tkeep`, and `tstampable`), with a launch timestamp made a function of
+(slot, frame number) so that it is comparable, and that the TX counters match a
+count of what was emitted. Slots that emit a frame of 16 bytes or less -- only
+reachable with lengths the host refuses -- are left out: after such a frame the
+next launch can precede the pipeline's re-read of the slot state, in the old
+generator and the new one alike.
 **Measured cost (AS02MC04, xcku3p-ffvb676-1-e).** Full builds of the commit
 before the template generator (`1599772`) and of the template generator
 (`9fbb236`, i.e. *before* the TX-counter RAM above), both with Vivado v2025.2,
@@ -525,6 +532,57 @@ its select ≈ 600 / 2,112, `cur_len` ≈ 80 / 512, the counter RAM and its read
 ≈ 260. Reducing it further means touching the scheduling logic. In the data
 plane as a whole the parsers (≈ 21 k LUT each) and the field classifier
 (≈ 16 k) are now the larger items.
+
+**Scheduler state in RAM.** *Not synthesized and not on hardware yet -- no
+resource or timing numbers exist for this.* The per-slot flip-flops above
+(sequence number, swept length, token bucket, and the per-slot rate / cap / cost
+registers) are gone; a slot now costs RAM depth:
+
+- `sl_mem` holds {swept length, sequence number}; read for the picked slot,
+  written at launch.
+- `tk_mem` holds each token bucket as {cycle stamp, tokens}, evaluated
+  **lazily**: level(t) = tokens + rate × (t − stamp), clamped. A **scan** visits
+  one of the port's slots per cycle (slots of other ports are skipped, so the
+  scan period is the number of flows on the port), evaluates its bucket with one
+  shared multiplier and sets the slot's `ready` bit once it holds a frame's
+  cost; it also re-bases old stamps and starts a new row's bucket at 0.
+- The `HOT` (default 16) most recently launched slots each keep a token register
+  that accrues every cycle, exactly as every slot's did before. A flow that
+  keeps transmitting is therefore paced to the cycle with no scan latency. A
+  frame occupies the port for at least 8 cycles, so no more than
+  `NUM_SLOTS`/8 launches fit in one scan period: with `HOT` above that, every
+  flow that can launch more often than the scan comes round always has a unit.
+  A slot handed a unit after a scanned launch gets the tokens that accrued
+  between its stamp and the launch added a few cycles later (same multiplier).
+- A scanned bucket may hold up to cap + cost − 1 instead of cap, so the tokens a
+  flow accrues while it waits to be found (or for the port) are not lost. That
+  is less than one extra frame: the number of frames a flow can send back to
+  back is unchanged, and no token is created, so no flow exceeds its rate.
+- The generator reads `flow_sched_i` at two indices only (scan position, picked
+  slot) plus one valid/egress bit per slot, which is what lets the scheduling
+  descriptors move to RAM next.
+
+What changes for traffic: **when** a frame leaves. Frame contents, sequence
+numbers, per-flow frame order and the round-robin are the same.
+`sim/flow_sched_tb` (`make sim_sched`, 128 slots) runs the new scheduler next to
+the previous one (frozen as `sim/ref/pw_flow_gen_multi_sref.sv`) and checks,
+with these results in simulation:
+
+| Scenario | Result |
+|---|---|
+| one flow, burst 1, 8 rates × 3 frame sizes (line rate down to a frame per ~4,000 cycles) | 29,914 launch intervals, all identical to the previous scheduler |
+| one flow, burst 2..16 | frame count within 1 of the previous scheduler |
+| 8 / 40 / 128 flows, ~50% load, 400,000 cycles | frames nominal 7,320 / 9,185 / 7,624; new 7,288 / 9,184 / 7,621; previous 7,288 / 9,162 / 7,616 |
+| 12 / 128 flows saturating the port, 300,000 cycles | frames new 33,329 / 33,290, previous 33,330 / 33,298; per-flow spread 1 frame in both |
+| 4 / 8 / 12 fast flows (60% of the port) + 100 slow flows | worst fast-flow shortfall from nominal: new 11.0 / 7.8 / 6.6%, previous 11.4 / 8.1 / 7.1% |
+| row invalidated, then valid again | stops within 16 cycles; resumes at its rate with the next sequence number |
+| flows slower than the stamp range (a frame per 1,100 .. 30,000 cycles) | frame counts equal to the previous scheduler |
+| every launch, all scenarios | conforms to a testbench token bucket of depth cap + cost − 1 (0 violations) |
+
+The shortfall from nominal in the 8-flow and fast-flow rows is not new: with
+`burst_size: 1` the bucket is one frame deep, so whatever accrues while a full
+bucket waits (for the port, or the few cycles of the launch pipeline) is
+dropped. Both schedulers do this for a flow that keeps transmitting.
 
 `pw_csr_window` itself is untouched and still backs the legacy flow window + the
 classifier window. The legacy

@@ -6,12 +6,19 @@
 //           rows the REAL host builder (flow_template.c, via DPI) produces from
 //           the same structured rows.
 //
-// Both see the same scheduling descriptors, timestamp, backpressure and
-// stats_clear, and must produce IDENTICAL AXIS output on every cycle (tvalid,
-// and while valid: tdata, tkeep, tlast, tstampable), identical descriptor read
-// addresses and identical per-slot TX frame / byte counters. That is stronger
-// than "the same frame sequence": inter-frame gaps, round-robin order, token
-// pacing and the 1-cycle back-to-back launch are all compared too.
+// Both see the same scheduling descriptors, backpressure and stats_clear, and
+// must emit, FOR EVERY FLOW, THE SAME SEQUENCE OF FRAMES: the k-th frame of a
+// slot is bit-identical in both (every beat's tdata / tkeep, and tstampable).
+// The two schedule differently -- the old generator keeps every slot's token
+// bucket in flip-flops, the new one evaluates buckets lazily out of RAM (see
+// pw_flow_gen_multi) -- so WHEN a frame leaves, and how the flows interleave,
+// is not compared here; sim/flow_sched_tb checks pacing. To keep the launch
+// timestamp comparable, each generator is handed a timestamp that is a
+// function of (slot about to launch, how many frames that slot has launched):
+// it still changes every frame and must be sampled in the launch cycle for
+// the right slot, but no longer depends on when the launch happens.
+// Per-slot frame counts over the scenario must agree within a small bound, and
+// the new generator's TX counters must match a count of what it emitted.
 //
 // Coverage = a directed matrix (every template x L3 family x L4 x VLAN x encap
 // type x outer family, each with static / increment / random modifiers) plus
@@ -34,9 +41,16 @@ module tb_flow_gen_equiv;
     logic rst_n = 1'b0;
     always #5 clk = ~clk;
 
-    // Free-running timestamp; the odd increment makes all four 16-bit words move.
-    logic [63:0] ts = 64'h0123_4567_89AB_CDEF;
-    always_ff @(posedge clk) ts <= ts + 64'h0000_0013_0001_0F0D;
+    // Launch timestamp = f(slot staged for launch, frames that slot has
+    // launched). The odd multipliers make all four 16-bit words move.
+    function automatic logic [63:0] ts_of(input int s, input int unsigned k);
+        return 64'h0123_4567_89AB_CDEF + 64'(k) * 64'h0000_0013_0001_0F0D
+                                       + 64'(s) * 64'h0101_0000_1001_0301;
+    endfunction
+    int unsigned ref_launched [SLOTS];
+    int unsigned dut_launched [SLOTS];
+    wire [63:0] ts_ref = ts_of(int'(u_ref.pick_qq), ref_launched[u_ref.pick_qq]);
+    wire [63:0] ts_dut = ts_of(int'(u_dut.pick_qq), dut_launched[u_dut.pick_qq]);
 
     pw_flow_row_t   f_rows  [SLOTS];
     pw_flow_sched_t f_sched [SLOTS];
@@ -79,7 +93,7 @@ module tb_flow_gen_equiv;
     logic [63:0] ref_txb [SLOTS];
     logic [63:0] ref_td; logic [7:0] ref_tk; logic ref_tv, ref_tl, ref_tu;
     pw_flow_gen_multi_ref #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS), .FRAME_LEN_PAYLOAD(32)) u_ref (
-        .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
+        .clk(clk), .rst_n(rst_n), .timestamp_i(ts_ref),
         .flow_sched_i(f_sched), .rd_addr_o(ref_rd_addr), .rd_row_i(ref_rd_row),
         .stats_clear_i(stats_clear), .tx_count_o(ref_txc), .tx_bytes_o(ref_txb),
         .m_tdata(ref_td), .m_tkeep(ref_tk), .m_tvalid(ref_tv), .m_tready(tready),
@@ -108,7 +122,7 @@ module tb_flow_gen_equiv;
     logic [63:0] dut_txb;
     logic [63:0] dut_td; logic [7:0] dut_tk; logic dut_tv, dut_tl, dut_tu;
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) u_dut (
-        .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
+        .clk(clk), .rst_n(rst_n), .timestamp_i(ts_dut),
         .flow_sched_i(f_sched), .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
         .tmpl_addr_o(dut_taddr), .tmpl_en_o(dut_ten), .tmpl_i(dut_tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
@@ -161,37 +175,121 @@ module tb_flow_gen_equiv;
         endcase
     end
 
-    // ---- cycle-by-cycle comparison ----------------------------------------------
+    // ---- per-flow frame comparison -------------------------------------------------
+    // Each generator's frames are folded, per slot, into one hash per frame
+    // (every accepted beat's tdata + tkeep, and tstampable); the k-th hashes of a
+    // slot must be equal. Kept as queues and compared as soon as both sides have
+    // the frame.
     longint unsigned n_frames, n_beats, n_cycles, n_stamp;
     int unsigned     scen_mism;
     int unsigned     scen_frames;
     string           first_mism;
-    always_ff @(posedge clk) if (rst_n) begin
-        automatic bit bad = 1'b0;
-        automatic string why = "";
+
+    logic [63:0] ref_fq [SLOTS][$];
+    logic [63:0] dut_fq [SLOTS][$];
+    int unsigned ref_n  [SLOTS];
+    int unsigned dut_n  [SLOTS];
+    int unsigned cmp_n  [SLOTS];
+    logic [63:0] ref_h, dut_h;
+    logic        ref_act_q, dut_act_q;
+    // A frame of one or two beats (16 bytes or less) cannot come from the host --
+    // it validates 60..1518 -- but the "wild lengths" scenarios produce them (a
+    // length past 4095 wraps in the 12-bit length). After such a frame the next
+    // launch of the slot can land before the pick pipeline has re-read the
+    // slot's sequence / length state, so what it carries depends on launch
+    // timing, in the old generator and the new one alike. Slots that emitted
+    // one are left out of the frame comparison (and reported).
+    logic [SLOTS-1:0] tiny;
+    int unsigned      ref_nb, dut_nb;
+    int unsigned      slot_mism [SLOTS];
+    string            slot_first [SLOTS];
+
+    function automatic logic [63:0] fold(input logic [63:0] h, input logic [63:0] d,
+                                         input logic [7:0] k, input logic u);
+        logic [63:0] x;
+        x = h ^ d ^ {47'h0, u, k, 8'h5A};
+        x = x * 64'h9E37_79B9_7F4A_7C15;
+        return x ^ (x >> 29);
+    endfunction
+
+    // The new generator's TX counters against a count of what it emitted (same
+    // rule as the RTL: a clear in the cycle a frame ends wins).
+    logic [47:0] mdl_txc [SLOTS];
+    logic [63:0] mdl_txb [SLOTS];
+    int unsigned dut_fbytes;
+
+    task automatic note(input string why);
+        if (scen_mism == 0) first_mism = $sformatf("%s @%0t", why, $time);
+        scen_mism = scen_mism + 1;
+    endtask
+
+    always_ff @(posedge clk) if (!rst_n) begin
+        for (int s = 0; s < SLOTS; s++) begin
+            ref_fq[s].delete(); dut_fq[s].delete();
+            ref_n[s] <= 0; dut_n[s] <= 0; cmp_n[s] <= 0;
+            ref_launched[s] <= 0; dut_launched[s] <= 0;
+            mdl_txc[s] <= '0; mdl_txb[s] <= '0;
+            slot_mism[s] = 0; slot_first[s] = "";
+        end
+        tiny <= '0; ref_nb <= 0; dut_nb <= 0;
+        ref_h <= '0; dut_h <= '0; ref_act_q <= 1'b0; dut_act_q <= 1'b0; dut_fbytes <= 0;
+    end else begin
         n_cycles <= n_cycles + 1;
-        if (ref_tv !== dut_tv) begin bad = 1'b1; why = "tvalid"; end
-        else if (ref_tv) begin
-            if      (ref_td !== dut_td) begin bad = 1'b1; why = $sformatf("tdata ref=%016x dut=%016x", ref_td, dut_td); end
-            else if (ref_tk !== dut_tk) begin bad = 1'b1; why = "tkeep"; end
-            else if (ref_tl !== dut_tl) begin bad = 1'b1; why = "tlast"; end
-            else if (ref_tu !== dut_tu) begin bad = 1'b1; why = "tstampable"; end
-        end
-        if (!bad && ref_rd_addr !== dut_rd_addr) begin bad = 1'b1; why = "rd_addr"; end
-        if (!bad && (ref_txc[stat_addr] !== dut_txc || ref_txb[stat_addr] !== dut_txb)) begin
-            bad = 1'b1; why = $sformatf("tx counters slot %0d", stat_addr);
-        end
-        if (bad) begin
-            if (scen_mism == 0) first_mism <= $sformatf("%s @%0t", why, $time);
-            scen_mism <= scen_mism + 1;
-        end
+        // launches (the cycle `active` rises, `sel` names the slot)
+        ref_act_q <= u_ref.active;
+        dut_act_q <= u_dut.active;
+        if (u_ref.active && !ref_act_q) ref_launched[u_ref.sel] <= ref_launched[u_ref.sel] + 1;
+        if (u_dut.active && !dut_act_q) dut_launched[u_dut.sel] <= dut_launched[u_dut.sel] + 1;
+        // frames
         if (ref_tv && tready) begin
+            automatic logic [63:0] h = fold(ref_h, ref_td, ref_tk, ref_tu);
             n_beats <= n_beats + 1;
+            ref_nb <= ref_tl ? 0 : ref_nb + 1;
+            if (ref_tl && ref_nb < 2) tiny[u_ref.sel] <= 1'b1;
             if (ref_tl) begin
+                ref_fq[u_ref.sel].push_back(h);
+                ref_n[u_ref.sel] <= ref_n[u_ref.sel] + 1;
+                ref_h <= '0;
                 n_frames    <= n_frames + 1;
                 scen_frames <= scen_frames + 1;
                 if (ref_tu) n_stamp <= n_stamp + 1;
+            end else ref_h <= h;
+        end
+        if (dut_tv && tready) begin
+            automatic logic [63:0] h = fold(dut_h, dut_td, dut_tk, dut_tu);
+            automatic int unsigned nb = dut_fbytes + $countones(dut_tk);
+            dut_nb <= dut_tl ? 0 : dut_nb + 1;
+            if (dut_tl && dut_nb < 2) tiny[u_dut.sel] <= 1'b1;
+            if (dut_tl) begin
+                dut_fq[u_dut.sel].push_back(h);
+                dut_n[u_dut.sel] <= dut_n[u_dut.sel] + 1;
+                dut_h <= '0;
+                dut_fbytes <= 0;
+            end else begin
+                dut_h <= h;
+                dut_fbytes <= nb;
             end
+        end
+        for (int s = 0; s < SLOTS; s++)
+            if (ref_fq[s].size() != 0 && dut_fq[s].size() != 0) begin
+                automatic logic [63:0] a = ref_fq[s].pop_front();
+                automatic logic [63:0] b = dut_fq[s].pop_front();
+                if (a !== b) begin
+                    if (slot_mism[s] == 0)
+                        slot_first[s] = $sformatf("slot %0d frame #%0d differs @%0t", s, cmp_n[s], $time);
+                    slot_mism[s] = slot_mism[s] + 1;
+                end
+                cmp_n[s] <= cmp_n[s] + 1;
+            end
+        // TX counters
+        if (dut_txc !== mdl_txc[stat_addr] || dut_txb !== mdl_txb[stat_addr])
+            note($sformatf("tx counters slot %0d: dut %0d/%0d, emitted %0d/%0d", stat_addr,
+                           dut_txc, dut_txb, mdl_txc[stat_addr], mdl_txb[stat_addr]));
+        if (stats_clear) begin
+            for (int s = 0; s < SLOTS; s++) begin mdl_txc[s] <= '0; mdl_txb[s] <= '0; end
+        end else if (dut_tv && dut_tl && tready) begin
+            mdl_txc[u_dut.sel] <= mdl_txc[u_dut.sel] + 48'd1;
+            mdl_txb[u_dut.sel] <= mdl_txb[u_dut.sel] + 64'(dut_fbytes + $countones(dut_tk));
         end
     end
 
@@ -370,6 +468,14 @@ module tb_flow_gen_equiv;
     int unsigned cov_tmpl [4], cov_encap [4], cov_v6, cov_tcp, cov_vlan, cov_outer6;
     int unsigned cov_mode [3];
 
+    // Allowed difference between the two generators' per-slot frame counts over
+    // a scenario (see the report at the end for what was actually seen).
+    localparam int CNT_TOL     = 8;
+    localparam int CNT_TOL_DIV = 10;
+    int          max_cnt_diff;
+    longint      cnt_short, cnt_extra, n_cmp_frames;
+    int unsigned n_tiny_slots;
+
     pw_flow_row_t stage [SLOTS];
     logic [63:0]  seq_preset [SLOTS];
 
@@ -401,7 +507,8 @@ module tb_flow_gen_equiv;
         // empty so nothing is in the pipeline yet.
         for (int s = 0; s < SLOTS; s++) begin
             u_ref.sequence_q[s] = seq_preset[s];
-            u_dut.sequence_q[s] = seq_preset[s];
+            u_dut.sl_mem[s]     = {16'h0, seq_preset[s]};
+            u_dut.sl_zero[s]    = 1'b0;
         end
         @(posedge clk); #1;
         for (int s = 0; s < SLOTS; s++) begin
@@ -433,9 +540,24 @@ module tb_flow_gen_equiv;
         #1;
         n_scen++;
         if (scen_frames == 0) n_vacuous++;
+        // Per-slot frame counts: both generators ran the same number of cycles.
+        for (int s = 0; s < SLOTS; s++) begin
+            automatic int d = int'(dut_n[s]) - int'(ref_n[s]);
+            automatic int ad = (d < 0) ? -d : d;
+            if (ad > max_cnt_diff) max_cnt_diff = ad;
+            if (d < 0) cnt_short += longint'(-d); else cnt_extra += longint'(d);
+            if (tiny[s]) begin n_tiny_slots++; continue; end
+            n_cmp_frames += longint'(cmp_n[s]);
+            if (slot_mism[s] != 0) begin
+                if (scen_mism == 0) first_mism = slot_first[s];
+                scen_mism = scen_mism + slot_mism[s];
+            end
+            if (ad > CNT_TOL + int'(ref_n[s]) / CNT_TOL_DIV)
+                note($sformatf("slot %0d frame count: ref %0d, dut %0d", s, ref_n[s], dut_n[s]));
+        end
         if (scen_mism != 0 || sched_bad) begin
             n_bad++;
-            bad_list.push_back($sformatf("%s: %0d mismatching cycles, first: %s", name, scen_mism, first_mism));
+            bad_list.push_back($sformatf("%s: %0d mismatches, first: %s", name, scen_mism, first_mism));
             for (int s = 0; s < SLOTS; s++)
                 bad_list.push_back($sformatf("      slot %0d seq0=%016x %s", s, seq_preset[s], row_str(stage[s])));
         end
@@ -529,15 +651,19 @@ module tb_flow_gen_equiv;
                  cov_encap[0], cov_encap[1], cov_encap[2], cov_encap[3], cov_outer6);
         $display("  v6=%0d tcp=%0d vlan=%0d | addr modifier static=%0d increment=%0d random=%0d | stampable frames=%0d",
                  cov_v6, cov_tcp, cov_vlan, cov_mode[0], cov_mode[1], cov_mode[2], n_stamp);
+        $display("  %0d frames compared per flow; per-slot frame count dut vs ref: max |diff| %0d, total short %0d, extra %0d",
+                 n_cmp_frames, max_cnt_diff, cnt_short, cnt_extra);
+        $display("  %0d slot(s) left out of the comparison: they emitted a frame of 16 bytes or less (not a host-legal length)",
+                 n_tiny_slots);
         if (n_vacuous != 0) $display("  NOTE: %0d scenario(s) emitted no frame", n_vacuous);
         if (n_bad != 0) begin
             $display("MISMATCHING CONFIGURATIONS (%0d scenario(s)):", n_bad);
             foreach (bad_list[i]) $display("  %s", bad_list[i]);
             $fatal(1, "tb_flow_gen_equiv: %0d scenario(s) differ between old and new generator", n_bad);
         end
-        if (n_frames < 10000 || n_vacuous != 0)
+        if (n_frames < 10000 || n_cmp_frames < 10000 || n_vacuous != 0)
             $fatal(1, "tb_flow_gen_equiv: comparison was (partly) vacuous");
-        $display("PASS tb_flow_gen_equiv: old and new generator outputs identical");
+        $display("PASS tb_flow_gen_equiv: old and new generator emit identical frames per flow");
         $finish;
     end
 endmodule

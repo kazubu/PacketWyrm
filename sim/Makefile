@@ -175,7 +175,7 @@ VFLAGS := --binary -j 0 \
           --timing
 
 # (sim_ftb = flow table unit test; sim_equiv = old-vs-new generator equivalence)
-.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit sim_cequiv
+.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit sim_cequiv sim_sched
 .PHONY: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_spi sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_all wave clean vectors
 
 sim: sim_build/data_plane
@@ -293,7 +293,7 @@ vectors_clean:
 sim_vec: sim_build/wire_vectors $(VECTORS)
 	./sim_build/wire_vectors
 
-sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit sim_cequiv
+sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit sim_cequiv sim_sched
 
 wave: VFLAGS += --trace-fst
 wave: clean sim_build/data_plane
@@ -454,7 +454,17 @@ sim_build/chk_equiv: $(CHK_EQUIV_SRC)
 sim_cequiv: sim_build/chk_equiv
 	./sim_build/chk_equiv $(CEQUIV_ARGS)
 
-# Old generator (sim/ref, frozen) vs new generator, cycle by cycle.
+# RAM-based scheduler vs the frozen flip-flop scheduler: pacing, rates, bursts.
+FLOW_SCHED_SRC := $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) \
+    $(REPO)/sim/ref/pw_flow_gen_multi_sref.sv $(REPO)/rtl/phase3/pw_flow_gen_multi.sv \
+    flow_sched_tb/tb_flow_sched.sv
+sim_build/flow_sched: $(FLOW_SCHED_SRC) $(FLOW_DPI_OBJ)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Wno-BLKANDNBLK -Wno-MULTIDRIVEN \
+	    -Mdir sim_build --top-module tb_flow_sched -o flow_sched $(FLOW_SCHED_SRC) $(FLOW_DPI_OBJ)
+sim_sched: sim_build/flow_sched
+	./sim_build/flow_sched
+
+# Old generator (sim/ref, frozen) vs new generator: the same frames per flow.
 sim_build/flow_gen_equiv: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(FLOW_GEN_REF) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_EQUIV) $(FLOW_DPI_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Wno-BLKANDNBLK -Wno-MULTIDRIVEN \
 	    -Mdir sim_build --top-module tb_flow_gen_equiv -o flow_gen_equiv \
