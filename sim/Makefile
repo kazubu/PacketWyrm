@@ -175,7 +175,7 @@ VFLAGS := --binary -j 0 \
           --timing
 
 # (sim_ftb = flow table unit test; sim_equiv = old-vs-new generator equivalence)
-.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit
+.PHONY: sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit sim_cequiv
 .PHONY: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_spi sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_all wave clean vectors
 
 sim: sim_build/data_plane
@@ -293,7 +293,7 @@ vectors_clean:
 sim_vec: sim_build/wire_vectors $(VECTORS)
 	./sim_build/wire_vectors
 
-sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit
+sim_all: sim sim_axis sim_csr sim_flow sim_stats sim_lat sim_chk sim_slice sim_fclass sim_hclass sim_fidmap sim_spi sim_icap sim_tsi sim_gsync sim_full sim_fga sim_fgm sim_fge sim_pax sim_pbnd sim_saf sim_punt sim_inj sim_dma sim_cdc sim_macloop sim_dpa sim_top sim_vec sim_ftb sim_equiv sim_pequiv sim_fcequiv sim_sequiv sim_recommit sim_cequiv
 
 wave: VFLAGS += --trace-fst
 wave: clean sim_build/data_plane
@@ -446,6 +446,13 @@ sim_build/flow_recommit: $(RECOMMIT_SRC) $(FLOW_DPI_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_flow_recommit -o flow_recommit $(RECOMMIT_SRC) $(FLOW_DPI_OBJ)
 sim_recommit: sim_build/flow_recommit
 	./sim_build/flow_recommit $(RECOMMIT_ARGS)
+
+# Reference RX checker (sim/ref, frozen) vs production, cycle by cycle.
+CHK_EQUIV_SRC = $(REPO)/rtl/phase3/pw_axis_pkg.sv $(REPO)/rtl/phase3/pw_classifier_pkg.sv ref/pw_test_rx_checker_bram_ref.sv $(REPO)/rtl/phase3/pw_test_rx_checker_bram.sv chk_equiv_tb/tb_chk_equiv.sv
+sim_build/chk_equiv: $(CHK_EQUIV_SRC)
+	$(VERILATOR) $(VFLAGS) -Wno-SYNCASYNCNET -Mdir sim_build --top-module tb_chk_equiv -o chk_equiv $(CHK_EQUIV_SRC)
+sim_cequiv: sim_build/chk_equiv
+	./sim_build/chk_equiv $(CEQUIV_ARGS)
 
 # Old generator (sim/ref, frozen) vs new generator, cycle by cycle.
 sim_build/flow_gen_equiv: $(REPO)/rtl/phase3/pw_axis_pkg.sv $(FLOW_SIM) $(FLOW_GEN_REF) $(REPO)/rtl/phase3/pw_flow_gen_multi.sv $(TB_EQUIV) $(FLOW_DPI_OBJ)
