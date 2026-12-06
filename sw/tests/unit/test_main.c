@@ -1613,7 +1613,7 @@ static pw_status nogeom_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
-    out->capabilities    = 0xAD;  /* template bitstream with the XOR-fold hash table */
+    out->capabilities    = 0x2AD; /* template bitstream with the XOR-fold hash table */
     return PW_OK;
 }
 static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
@@ -1622,7 +1622,7 @@ static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
-    out->capabilities    = 0x1AD;
+    out->capabilities    = 0x3AD;
     return PW_OK;
 }
 static pw_status (*orig_fake_read32)(void *, uint32_t, uint32_t *);
@@ -2016,14 +2016,14 @@ static void test_program_card_tables(void) {
 }
 
 static void test_bar_backend_path(void) {
-    /* Stage a 64K "BAR image" with the identity registers populated
+    /* Stage a "BAR image" with the identity registers populated
      * exactly as the FPGA would. The path-variant BAR backend mmaps
      * it and the test inspects what card_info() reads back. */
     char path[] = "/tmp/pw_bar_test_XXXXXX";
     int fd = mkstemp(path);
     PW_ASSERT(fd >= 0);
     if (fd < 0) return;
-    PW_ASSERT_EQ(ftruncate(fd, 65536), 0);
+    PW_ASSERT_EQ(ftruncate(fd, PWFPGA_WIN_END), 0);
 
     uint32_t hdr[10] = {0};
     hdr[0] = 0xA502BEEF;   /* device_id */
@@ -2403,7 +2403,7 @@ static void test_bar_backend_window_writes(void) {
     int fd = mkstemp(path);
     PW_ASSERT(fd >= 0);
     if (fd < 0) return;
-    PW_ASSERT_EQ(ftruncate(fd, 65536), 0);
+    PW_ASSERT_EQ(ftruncate(fd, PWFPGA_WIN_END), 0);
     close(fd);
 
     struct pw_card_backend b;
@@ -2428,7 +2428,7 @@ static void test_bar_backend_window_writes(void) {
 
     /* re-read (raw is first mapped here -- no prior mapping to release) */
     fd = open(path, O_RDONLY);
-    raw = mmap(NULL, 65536, PROT_READ, MAP_SHARED, fd, 0);
+    raw = mmap(NULL, PWFPGA_WIN_END, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     size_t flow_base = PWFPGA_WIN_FLOW_TABLE + 5 * PWFPGA_FLOW_STRIDE;
     /* The window holds the compiled template row, not the structured spec. */
@@ -2451,7 +2451,7 @@ static void test_bar_backend_window_writes(void) {
     memcpy(&commit_val, raw + PWFPGA_REG_FLOW_COMMIT, 4);
     PW_ASSERT_EQ(commit_val, 1u);
 
-    munmap(raw, 65536);
+    munmap(raw, PWFPGA_WIN_END);
     pw_card_backend_close(&b);
     unlink(path);
 }
@@ -2464,7 +2464,7 @@ static void test_bar_backend_stats_reads(void) {
     int fd = mkstemp(path);
     PW_ASSERT(fd >= 0);
     if (fd < 0) return;
-    PW_ASSERT_EQ(ftruncate(fd, 65536), 0);
+    PW_ASSERT_EQ(ftruncate(fd, PWFPGA_WIN_END), 0);
     /* Build a synthetic port_stats block for port 1 and a flow_stats
      * block for lfid 4. */
     struct pw_port_stats ps = {0};
@@ -2827,7 +2827,7 @@ static pw_status tiny_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 2;     /* only 2 real slots */
-    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE;
+    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_WIDE_MAP;
     return PW_OK;
 }
 static pw_status old_format_card_info(void *ctx, struct pw_card_info *out) {
@@ -2837,6 +2837,15 @@ static pw_status old_format_card_info(void *ctx, struct pw_card_info *out) {
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
     out->capabilities    = 0x2D;  /* a pre-template phase-3 bitstream */
+    return PW_OK;
+}
+static pw_status narrow_map_card_info(void *ctx, struct pw_card_info *out) {
+    (void)ctx;
+    if (!out) return PW_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->num_local_ports = PW_PORTS_PER_CARD;
+    out->num_local_flows = 32;
+    out->capabilities    = 0x1AD; /* template + CRC hash, but the 64 KB map */
     return PW_OK;
 }
 static pw_status zero_flows_card_info(void *ctx, struct pw_card_info *out) {
@@ -2900,6 +2909,24 @@ static void test_program_capacity_reject(void) {
     PW_ASSERT(strstr(d2.message, "bitstream") != NULL);
     cp.n_flow_rows = 0;
     PW_ASSERT_EQ(pw_program_card_tables(&oldfmt, b.ctx, &cp), PW_OK);
+
+    /* A bitstream with the 64 KB register map (per-flow windows at their old
+     * low addresses) is refused too: flow rows or hash entries would be
+     * written where it does not decode them. An empty program still passes. */
+    struct pw_card_backend_ops narrow = *b.ops;
+    narrow.card_info = narrow_map_card_info;
+    struct pw_diag d3 = {0};
+    cp.n_flow_rows = 3;
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&narrow, b.ctx, &cp, &d3), PW_E_BACKEND);
+    PW_ASSERT(strstr(d3.message, "WIDE_MAP") != NULL);
+    PW_ASSERT(strstr(d3.message, "1 MB") != NULL);
+    cp.n_flow_rows = 0;
+    struct pw_fc_hash_entry nhe = {0};
+    nhe.index = 1; nhe.local_flow_id = 1;
+    cp.hash_entries = &nhe; cp.n_hash_entries = 1;
+    PW_ASSERT_EQ(pw_program_card_tables(&narrow, b.ctx, &cp), PW_E_BACKEND);
+    cp.hash_entries = NULL; cp.n_hash_entries = 0;
+    PW_ASSERT_EQ(pw_program_card_tables(&narrow, b.ctx, &cp), PW_OK);
 
     pw_card_backend_close(&b);
 }

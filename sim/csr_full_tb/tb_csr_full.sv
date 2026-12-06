@@ -15,7 +15,7 @@ module tb_csr_full;
     localparam int NUM_PORTS = 2;
     localparam int NUM_FLOWS = 8;
     localparam int NUM_HIST  = 16;
-    localparam int ADDR_W    = 16;
+    localparam int ADDR_W    = 20;
 
     // wire offsets within pwfpga_classifier_entry
     localparam int W_KEY_OFF    = 0;
@@ -26,17 +26,17 @@ module tb_csr_full;
     localparam int W_PRIORITY   = 89;
     localparam int W_FLAGS      = 90;
 
-    // CSR address constants (16-bit, mirroring csr.h)
+    // CSR address constants (mirroring csr.h; the per-flow windows are above 64 KB)
     localparam logic [15:0] REG_DEVICE_ID         = 16'h0000;
     localparam logic [15:0] REG_VERSION           = 16'h0004;
     localparam logic [15:0] REG_NUM_FLOWS         = 16'h0018;
     localparam logic [15:0] WIN_CLS_BASE          = 16'h2000;
     localparam logic [15:0] REG_CLS_COMMIT        = WIN_CLS_BASE + 16'h3FFC;
-    localparam logic [15:0] WIN_STATS_BASE        = 16'hC000;
-    localparam logic [15:0] REG_SNAPSHOT_TRIGGER  = WIN_STATS_BASE + 16'h3FFC;
+    localparam logic [19:0] WIN_STATS_BASE        = 20'h7_0000;
+    localparam logic [19:0] REG_SNAPSHOT_TRIGGER  = 20'h0_FFFC;
     localparam logic [15:0] FLOW_BASE_IN_SNAP     = 16'h0100;
     localparam int          OFF_RX_FRAMES         = 16;
-    localparam logic [15:0] WIN_HIST_BASE         = 16'hA000;
+    localparam logic [19:0] WIN_HIST_BASE         = 20'h6_0000;
     localparam int          HIST_STRIDE_B         = 128;   // 16 buckets * 8 B
 
     logic clk = 1'b0;
@@ -485,17 +485,17 @@ module tb_csr_full;
         begin
             logic [351:0] exp_key;
             int           bucket;
-            logic [15:0]  hbase;
+            logic [19:0]  hbase;
             bucket = 3;
-            hbase  = 16'h3000 + 16'(bucket * 64);
+            hbase  = 20'h8_0000 + 20'(bucket * 64);
             exp_key   = '0;   // hash_seen is set-once by the capture (no earlier test pulses it)
             for (int w = 0; w < 11; w++) begin
                 logic [31:0] kw;
                 kw = 32'hC0DE_0000 + 32'(w);     // distinct per-word so a mis-staged
-                axi_write(hbase + 16'(w*4), kw);  // word would change the 352-bit key
+                axi_write(hbase + 20'(w*4), kw);  // word would change the 352-bit key
                 exp_key[w*32 +: 32] = kw;
             end
-            axi_write(hbase + 16'h2C, 32'h8000_0006);   // commit: valid=1, lfid=6
+            axi_write(hbase + 20'h2C, 32'h8000_0006);   // commit: valid=1, lfid=6
             repeat (4) @(posedge clk);
             check_eq("hash_wr_en pulsed",         hash_seen ? 1 : 0, 1);
             check_eq("hash_wr_index",             cap_hash_idx, bucket);
@@ -567,7 +567,26 @@ module tb_csr_full;
             hist_ov_en = 1'b0;
         end
 
+        // ---- windows above 64 KB must not alias onto the low windows ----
+        // The SPI window decodes a 16-bit offset. A flow-table (0x2_xxxx) or
+        // hash-table (0x8_xxxx) write whose low 16 bits equal an SPI register
+        // offset must leave the SPI registers alone.
+        scenario = "no_alias";
+        begin
+            logic [31:0] v;
+            axi_write(20'h0_0804, 32'd5);          // SPI LEN = 5
+            axi_write(20'h2_0804, 32'd9);          // flow table, same low 16 bits
+            axi_write(20'h8_0804, 32'd7);          // hash table, same low 16 bits
+            axi_write(20'h2_0800, 32'h0);          // would be SPI CTRL
+            axi_read (20'h0_0804, v);
+            check_eq("SPI len untouched by high-window writes", v, 5);
+            axi_read (20'h2_0804, v);
+            check_eq("flow window does not read back as SPI", v, 0);
+            axi_write(20'h0_0804, 32'd0);
+        end
+
         // ---- GPIO cross-card time-sync CSR ----
+        scenario = "gpio_sync";
         begin
             logic [31:0] v, vlo, vhi;
             // CTRL is RW: write a config word, read it back + check it reached the
@@ -604,10 +623,10 @@ module tb_csr_full;
             begin
                 int c0;
                 c0 = lc_pulse_cnt;
-                axi_write(16'h0180 + 16'(3*8) + 0, 32'h1234_5678);   // slot 3 LO -> stage
+                axi_write(20'h1_0000 + 20'(3*8) + 0, 32'h1234_5678);   // slot 3 LO -> stage
                 repeat (3) @(posedge clk);
                 check_eq("lat_corr LO-only: no commit pulse", lc_pulse_cnt, c0);  // atomic
-                axi_write(16'h0180 + 16'(3*8) + 4, 32'hFFFF_FF9C);   // slot 3 HI -> commit
+                axi_write(20'h1_0000 + 20'(3*8) + 4, 32'hFFFF_FF9C);   // slot 3 HI -> commit
                 repeat (3) @(posedge clk);
                 check_eq("lat_corr commit pulsed",  lc_pulse_cnt, c0 + 1);
                 check_eq("lat_corr commit slot",    lc_slot, 3);
@@ -615,8 +634,8 @@ module tb_csr_full;
                 check_eq("lat_corr commit data hi", lc_data[63:32], 32'hFFFF_FF9C);
                 // a different slot commits independently with its own staged lo
                 c0 = lc_pulse_cnt;
-                axi_write(16'h0180 + 16'(5*8) + 0, 32'hAAAA_BBBB);   // slot 5 LO
-                axi_write(16'h0180 + 16'(5*8) + 4, 32'h0000_0000);   // slot 5 HI
+                axi_write(20'h1_0000 + 20'(5*8) + 0, 32'hAAAA_BBBB);   // slot 5 LO
+                axi_write(20'h1_0000 + 20'(5*8) + 4, 32'h0000_0000);   // slot 5 HI
                 repeat (3) @(posedge clk);
                 check_eq("lat_corr slot5 pulsed",   lc_pulse_cnt, c0 + 1);
                 check_eq("lat_corr slot5 slot",     lc_slot, 5);

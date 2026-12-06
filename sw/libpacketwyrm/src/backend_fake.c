@@ -108,7 +108,7 @@ static pw_status fake_read32(void *vctx, uint32_t off, uint32_t *out) {
     case PWFPGA_REG_VERSION:        *out = 0x00010000; return PW_OK;
     case PWFPGA_REG_BUILD_ID:       *out = 0xFACE0000; return PW_OK;
     case PWFPGA_REG_GIT_HASH:       *out = 0xDEADBEEF; return PW_OK;
-    case PWFPGA_REG_CAPABILITIES:   *out = PWFPGA_CAP_HAS_HISTOGRAM | PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_HASH_GEOM; return PW_OK;
+    case PWFPGA_REG_CAPABILITIES:   *out = PWFPGA_CAP_HAS_HISTOGRAM | PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_HASH_GEOM | PWFPGA_CAP_WIDE_MAP; return PW_OK;
     case PWFPGA_REG_HASH_GEOM:      *out = PWFPGA_HASH_GEOM_EXPECTED; return PW_OK;
     case PWFPGA_REG_NUM_LOCAL_PORTS:    *out = PW_PORTS_PER_CARD; return PW_OK;
     case PWFPGA_REG_NUM_LOCAL_FLOWS:    *out = FAKE_NUM_FLOWS; return PW_OK;
@@ -177,7 +177,8 @@ static pw_status fake_write32(void *vctx, uint32_t off, uint32_t v) {
     else if (off >= PWFPGA_WIN_FC_CMP     && off < PWFPGA_WIN_FC_UDF)              c->wr.fc_cmp++;
     else if (off >= PWFPGA_WIN_FC_UDF     && off < PWFPGA_WIN_FC_RULE)             c->wr.fc_udf++;
     else if (off >= PWFPGA_WIN_FC_RULE    && off < PWFPGA_WIN_FC_RULE + PWFPGA_NUM_RULE * 16u) c->wr.fc_rule++;
-    else if ((off >= PWFPGA_WIN_HASH_MASK && off < PWFPGA_WIN_FC_HASH + 0x2000u))  c->wr.hash++;
+    else if ((off >= PWFPGA_WIN_HASH_MASK && off <= PWFPGA_REG_HASH_SEED) ||
+             (off >= PWFPGA_WIN_FC_HASH   && off < PWFPGA_WIN_END))                c->wr.hash++;
     return PW_OK;
 }
 
@@ -193,7 +194,7 @@ static pw_status fake_card_info(void *vctx, struct pw_card_info *out) {
     out->version   = 0x00010000;
     out->build_id  = 0xFACE0000;
     out->git_hash  = 0xDEADBEEF;
-    out->capabilities = PWFPGA_CAP_HAS_HISTOGRAM | PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_HASH_GEOM;
+    out->capabilities = PWFPGA_CAP_HAS_HISTOGRAM | PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_HASH_GEOM | PWFPGA_CAP_WIDE_MAP;
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = FAKE_NUM_FLOWS;
     out->num_logical_interfaces = 256;

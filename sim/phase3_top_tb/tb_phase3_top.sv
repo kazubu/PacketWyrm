@@ -23,7 +23,7 @@ module tb_phase3_top;
     localparam int NUM_PORTS = 2;
     localparam int NUM_FLOWS = 8;
     localparam int NUM_HIST  = 16;
-    localparam int ADDR_W    = 16;
+    localparam int ADDR_W    = 20;
 
     // Wire offsets (mirror csr.h)
     localparam int W_KEY_OFF    = 0;
@@ -54,11 +54,11 @@ module tb_phase3_top;
     localparam int F_TX_ENABLE          = 90;
 
     localparam logic [15:0] WIN_CLS  = 16'h2000;
-    localparam logic [15:0] WIN_FLOW = 16'h5000;
+    localparam logic [19:0] WIN_FLOW = 20'h2_0000;
     localparam logic [15:0] CLS_COMMIT  = WIN_CLS  + 16'h3FFC;
-    localparam logic [15:0] FLOW_COMMIT = WIN_FLOW + 16'h4FFC;
-    localparam logic [15:0] STATS_TRIGGER = 16'hC000 + 16'h3FFC;
-    localparam logic [15:0] STATS_FLOW_BASE = 16'hC000 + 16'h0100;
+    localparam logic [19:0] FLOW_COMMIT = 20'h0_9FFC;
+    localparam logic [19:0] STATS_TRIGGER = 20'h0_FFFC;
+    localparam logic [19:0] STATS_FLOW_BASE = 20'h7_0000 + 20'h0100;
     localparam int          OFF_RX_FRAMES = 16;
 
     logic clk = 0; always #5 clk = ~clk;
@@ -301,7 +301,7 @@ module tb_phase3_top;
         st = pw_dpi_flow_row_build(cfg, wr);
         if (st != 0) $fatal(1, "flow row refused by the host builder (%0d)", st);
         for (int d = 0; d < PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS * PW_FLOW_BEAT_WORDS; d++)
-            axi_write(WIN_FLOW + 16'(row_idx * PW_FLOW_WROW_BYTES) + 16'(d*4), wr[d*32 +: 32]);
+            axi_write(WIN_FLOW + 20'(row_idx * PW_FLOW_WROW_BYTES) + 20'(d*4), wr[d*32 +: 32]);
     endtask
 
     // (Punt frames are now consumed by pw_punt_rx_window and read back

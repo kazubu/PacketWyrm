@@ -1,7 +1,10 @@
 # CSR / register map
 
 All control / status registers live in **BAR0** (the DMA build adds BAR1 for the
-XDMA control registers). AXI-Lite CSR access below is BAR-mmap. The **slow path
+XDMA control registers). **BAR0 is 1 MB** on a bitstream that advertises
+`CAP_WIDE_MAP` (64 KB before): the registers and fixed-size windows stay in the
+low 64 KB, the windows sized by the flow count sit above it (see "Per-flow
+windows" below). AXI-Lite CSR access below is BAR-mmap. The **slow path
 is now the PCIe-DMA engine** `pw_dma_slowpath` (XDMA AXI-Stream; the
 `CAP_HAS_DMA` build — see the capabilities section below), HW-validated by the
 cRPD control plane across the DUT. The BAR-polled punt-RX / inject-TX windows
@@ -97,9 +100,9 @@ field bit definitions are owned by the `fpga/as02mc04/` sources and the matching
                                      Bit-bang I2C to read the module EEPROM:
                                      0xA0 base ID @ i2c 0x50, 0xA2 DOM @ 0x51.
                                      (A passive DAC answers 0xA0 but has no DOM.)
-0x0180  lat_correction[slot]   RW    PER-FLOW cross-card latency correction
+0x1_0000 lat_correction[slot]  RW    PER-FLOW cross-card latency correction
  +slot*8                              window: slot i (= RX checker
- (LO) /+4 (HI)                        local_flow_id) at 0x0180 + i*8, signed
+ (LO) /+4 (HI)                        local_flow_id) at 0x1_0000 + i*8, signed
                                      64-bit (LO [31:0] / HI [63:32]). Write LO
                                      **then** HI per slot: LO stages a shadow, HI
                                      commits {HI,shadow} as one atomic 64-bit
@@ -115,7 +118,8 @@ field bit definitions are owned by the `fpga/as02mc04/` sources and the matching
                                      free-running counter is never disciplined
                                      (Gray-CDC safe); only this term is. (Replaced
                                      the Stage-1 single global 0x0144/0x0148.)
-                                     Window spans 0x0180 .. 0x0180+NUM_FLOWS*8.
+                                     Window spans 0x1_0000 .. +NUM_FLOWS*8
+                                     (was 0x0180 before CAP_WIDE_MAP).
 
 J5 header pin map (the 6 GPIO; bidirectional, one bitstream is master/slave/
 repeater by config). sync-in/out pin index is SW-selected (ctrl [6:4]/[10:8]);
@@ -167,10 +171,7 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
                            each punted frame on XDMA C2H (dma-slow-path.md §9).
   0x1020  punt_data    R: frame word i at +i*4 (little-endian; up to 2 KB)
 
-# Wide table windows (64 flows / 64 classifier rows max). The
-# commit-bearing windows are 16 KB apart so their commit / trigger /
-# clear registers sit above the 8 KB data region; the live-read
-# histogram gets 8 KB. Fills the 64 KB BAR.
+# Fixed-size windows and the commit / trigger registers (low 64 KB).
 0x0400..0x07ff  flowid_map_window         (TEST_RX flow-id -> checker slot;
                                            entry[flow_id] at +flow_id*4,
                                            data {[31]valid,[15:0]local_flow_id})
@@ -194,21 +195,37 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
 # program entries into a bitstream that reports another one.
 0x2f00..0x2f2b  hash_key_mask     RW    11 words: global key mask (word w @+w*4)
 0x2ffc          hash_seed         RW    hash multiplier seed (odd-forced in HW)
-0x3000..0x4fff  hash_table        128 entry slots x 64 B: key word w @+w*4
-                                  (w=0..10), control {[31]valid,[lfw-1:0]lfid}
-                                  @+0x2C (commit). slot = bucket * HASH_WAYS +
-                                  way; HASH_DEPTH(128) buckets x HASH_WAYS(1)
-                                  must fit the 128 slots (64 x 2, 32 x 4 also do;
-                                  more entries need a larger window).
-0x5000..0x9fff  flow_table_window         (32 rows @640 B; commit @+0x4FFC = 0x9FFC)
-0xa000..0xbfff  histogram_window          (per-flow @128 B = 16 bins; live read)
-0xc000..0xffff  stats_snapshot_window     (trigger @+0x3FFC, clear @+0x3FF8,
-                                           data-plane soft-reset @+0x3FF4)
+0x9ffc          flow_commit       W     write 1: commit the staged flow table
+0xfff4          dp_reset          W     write 1: data-plane soft reset
+0xfff8          stats_clear       W     write 1: clear RX checker counters
+0xfffc          stats_snapshot    W     write 1: latch the statistics snapshot
+
+# Per-flow windows (above 64 KB; CAP_WIDE_MAP). Each has its own 64 KB-aligned
+# base and room for several hundred flows, so the flow count is not bounded by
+# the register map. The row / slot count a bitstream actually implements is
+# num_local_flows (0x0018) and the hash geometry (0x0028).
+0x1_0000..          lat_correction        8 B/flow (see above)
+0x2_0000..0x5_ffff  flow_table_window     640 B/row, up to 409 rows
+0x6_0000..0x6_ffff  histogram_window      128 B/flow = 16 bins; live read
+0x7_0000..0x7_ffff  stats_snapshot_window ports @+0 (128 B each), flows
+                                          @+0x100 (128 B each)
+0x8_0000..0x9_ffff  hash_table            64 B/slot, up to 2048 slots: key word
+                                          w @+w*4 (w=0..10), control
+                                          {[31]valid,[lfw-1:0]lfid} @+0x2C
+                                          (commit). slot = bucket * HASH_WAYS +
+                                          way; today HASH_DEPTH(128) buckets x
+                                          HASH_WAYS(1).
 ```
 
+The low-map addresses these windows used before `CAP_WIDE_MAP` (latency
+correction 0x0180, hash table 0x3000, flow table 0x5000, histogram 0xA000,
+stats snapshot 0xC000) are retired: writes there are ignored and reads return
+0. The commit / trigger / clear / reset registers did not move. Host software
+that addresses the wide map refuses to program a bitstream without the bit.
+
 The earlier compact map (classifier 0x1000 / flow 0x2000 / stats 0x3000
-/ histogram 0x4000, 4 KB each) was replaced by the wide map above when
-the design scaled past 8 flows. The histogram is BRAM-backed and read
+/ histogram 0x4000, 4 KB each) was replaced by a 64 KB map when the design
+scaled past 8 flows, and that one by the 1 MB map above to scale past 32. The histogram is BRAM-backed and read
 live (no snapshot latch); its stride dropped 512 B -> 128 B (16 bins).
 Each 64-bit bucket must be read LOW dword then HIGH dword: the +0 read
 latches bits [63:32] into a shadow that the +4 read returns, so a count
@@ -230,9 +247,10 @@ The former SLOW_RX/TX placeholders (0x8000 / 0x9000) were reclaimed.
 |   6 | CAP_HAS_PUNT          | (retired) CSR-window punt RX + TX-inject |
 |   7 | CAP_FLOW_TEMPLATE     | flow window uses the template + patch row format |
 |   8 | CAP_HASH_GEOM         | hash table folds with CRC-32 and reports its geometry at 0x0028 |
+|   9 | CAP_WIDE_MAP          | BAR0 is 1 MB; per-flow windows sit above 64 KB |
 
 > **Note:** the Phase 3 board top advertises `PW_PHASE3_CAPABILITIES`
-> = `0x0000_01AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM). `CAP_HAS_DMA`
+> = `0x0000_03AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM | WIDE_MAP). `CAP_HAS_DMA`
 > replaces the retired `CAP_HAS_PUNT`: the slow path is now the PCIe-DMA
 > engine `pw_dma_slowpath` (XDMA AXI-Stream), not the CSR-window punt/inject
 > pair. MSI-X / cross-card timestamp sync stay clear. Software selects the
@@ -342,10 +360,11 @@ inert on a new bitstream: the row magic below is absent).
 Each row is `struct pwfpga_flow_row` -- 160 little-endian 32-bit words -- at:
 
 ```
-PWFPGA_WIN_FLOW_TABLE (0x5000) + row_index * PWFPGA_FLOW_STRIDE  (640 bytes)
+PWFPGA_WIN_FLOW_TABLE (0x2_0000) + row_index * PWFPGA_FLOW_STRIDE  (640 bytes)
 ```
 
-The window holds `PWFPGA_FLOW_TABLE_ROWS` = 32 rows (0x5000..0x9FFF); 152 words of
+The window has room for `PWFPGA_FLOW_TABLE_ROWS` = 409 rows (0x2_0000..0x5_FFFF);
+the bitstream implements `num_local_flows` of them (32 today). 152 words of
 each row are used. `csr.h` is authoritative for the layout; `pw_axis_pkg.sv`
 (`pw_flow_desc_unpack` / `pw_flow_sched_unpack`) is the RTL mirror, and
 `sim/wire_vectors_tb` fails if the two drift.
@@ -406,7 +425,7 @@ serves every IPv6 lane.
 Commit register at:
 
 ```
-PWFPGA_REG_FLOW_COMMIT = PWFPGA_WIN_FLOW_TABLE + 0x4FFC   (= 0x9FFC)
+PWFPGA_REG_FLOW_COMMIT = 0x9FFC   (absolute; below the flow window)
 ```
 
 The staging is a block RAM (one 32-bit word per CSR write). On commit a

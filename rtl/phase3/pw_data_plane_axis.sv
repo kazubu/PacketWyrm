@@ -60,9 +60,9 @@ module pw_data_plane_axis #(
     parameter int HASH_DEPTH        = 128,   // hash exact-table buckets (header-keyed)
     parameter int HASH_WAYS         = 1,     // hash entries per bucket (power of two)
     parameter int SAF_DEPTH_BEATS   = 512,   // per-ingress forward buffer (x8 bytes)
-    parameter int FLOW_ADDR_W       = 16,    // CSR address width for the flow window
-    parameter logic [15:0] FLOW_WIN_BASE      = 16'h5000,   // matches pw_csr_full
-    parameter logic [15:0] FLOW_COMMIT_OFFSET = 16'h4FFC
+    parameter int FLOW_ADDR_W       = 20,    // CSR address width (matches pw_csr_full)
+    parameter logic [19:0] FLOW_WIN_BASE    = 20'h2_0000,   // flow-table rows
+    parameter logic [19:0] FLOW_COMMIT_ADDR = 20'h0_9FFC    // flow commit register
 ) (
     input  wire                   clk,
     input  wire                   rst_n,
@@ -995,7 +995,7 @@ module pw_data_plane_axis #(
         .DEPTH            (PW_NUM_FLOWS),
         .PORTS            (PW_PORTS),
         .WIN_BASE         (FLOW_WIN_BASE),
-        .COMMIT_OFFSET    (FLOW_COMMIT_OFFSET)
+        .COMMIT_ADDR      (FLOW_COMMIT_ADDR)
     ) u_flow_table (
         .clk            (clk),
         .rst_n          (rst_n),          // table survives the datapath soft-reset

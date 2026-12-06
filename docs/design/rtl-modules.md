@@ -632,7 +632,7 @@ it accumulates the **true** one-way latency *per sample* — min/max/sum and the
 histogram all bin the corrected value. This replaces the earlier SW read-time
 single-offset correction, which left min/max/avg smeared by the ~1.6 ppm skew.
 **Per-flow (Stage 2):** the data plane holds a `lat_corr_table[NUM_FLOWS]`
-(written by the CSR window `0x0180 + slot*8`, atomic LO-stage/HI-commit). For
+(written by the CSR window `0x1_0000 + slot*8`, atomic LO-stage/HI-commit). For
 each classified TEST_RX event it looks up `corr[local_flow_id]` and — crucially,
 to hold dp_clk timing — **registers it (with the key/wts/result) one extra cycle
 (+5) before the checker**, so the 16:1 table mux is off the checker's
@@ -695,7 +695,11 @@ pwfpga_top
 ### pcie_endpoint / bar_csr
 
 - Wrap the Xilinx PCIe Gen3 hard IP.
-- Expose BAR0 as a 64 KB CSR space (AXI-Lite).
+- Expose BAR0 as a 1 MB CSR space (AXI-Lite; 20 address bits. 64 KB before
+  `CAP_WIDE_MAP`). `pw_csr_full` decodes the registers and fixed windows in the
+  low 64 KB and the per-flow windows above it (`csr-map.md`); windows that
+  decode a 16-bit offset (SPI, punt, inject) are gated to the low 64 KB so a
+  write above it cannot alias onto them.
 - Implement the read-latch behaviour for 64-bit counter pairs
   (`_low` read latches `_high`).
 - No DMA in Phase 1. Phase 2 adds slow-path RX / TX DMA rings.
@@ -829,7 +833,7 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
   builds the mask (relaxing modifier-randomized / match-narrowed bits), and
   searches a **seed** that places the masked keys at most `WAYS` to a bucket. The compiler
   routes `classify: header` flows here; the field classifier carries punt/
-  forward. CSR: `PWFPGA_WIN_FC_HASH` @ 0x3000 + mask window @ 0x2F00 + seed reg.
+  forward. CSR: `PWFPGA_WIN_FC_HASH` @ 0x8_0000 + mask window @ 0x2F00 + seed reg.
 
 ### flowid_map (`pw_flowid_map`)
 

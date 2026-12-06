@@ -8,6 +8,44 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (register map: 1 MB BAR0, per-flow windows above 64 KB)
+
+First step of scaling the flow count past 32. **Not synthesized and not on
+hardware yet** — no resource, timing or hardware numbers exist for this change.
+The flow count itself is unchanged (32).
+
+**Needs a new bitstream and the matching host software together.** Phase 3
+capabilities are now `0x3AD` (new bit 9, `CAP_WIDE_MAP`). The library refuses
+to program flows or hash entries into a bitstream without the bit, and an older
+library cannot program this bitstream (its windows are at retired addresses).
+
+- **BAR0 grows from 64 KB to 1 MB** (XDMA AXI-Lite master aperture, clock
+  converter and CSR address width 16 → 20 bits).
+- **Windows sized by the flow count moved above 64 KB**, each on its own
+  64 KB-aligned base with room for several hundred flows:
+
+  | Window | Old base | New base | Per entry | Room |
+  |---|---|---|---|---|
+  | latency correction | `0x0180` | `0x1_0000` | 8 B | — |
+  | flow table | `0x5000` | `0x2_0000` | 640 B | 409 rows |
+  | histogram | `0xA000` | `0x6_0000` | 128 B | 512 flows |
+  | stats snapshot | `0xC000` | `0x7_0000` | 128 B | 510 flows |
+  | hash table | `0x3000` | `0x8_0000` | 64 B | 2048 slots |
+
+  The registers, the fixed-size windows (flow-id map, SPI, classifier, hash
+  mask / seed) and the flow commit (`0x9FFC`), snapshot trigger (`0xFFFC`),
+  stats clear (`0xFFF8`) and data-plane reset (`0xFFF4`) registers keep their
+  addresses. The old low window addresses are retired (writes ignored, reads 0).
+- **SPI window writes are gated to the low 64 KB.** The SPI window decodes a
+  16-bit offset, so without the gate a flow-table or hash write with the same
+  low 16 bits would have landed on the SPI control registers. Covered by a new
+  `tb_csr_full` scenario (`no_alias`), which fails with the gate removed.
+- Host: `PWFPGA_CSR_DMA_OFFSET` and its probe are removed (0x10000 is a CSR
+  window now); window capacity macros follow the new map; the fake backend
+  advertises `CAP_WIDE_MAP`.
+- The phase-1 / phase-2 board tops share the PCIe IP configuration, so their
+  BAR0 is 1 MB too; they decode the low 4 KB as before.
+
 ### Changed (RX checker: two-cycle read-modify-write)
 
 The bitstream validated on hardware (build_id `0x6b154556`) was built from a

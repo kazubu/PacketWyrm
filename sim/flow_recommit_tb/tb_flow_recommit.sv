@@ -17,8 +17,8 @@ import pw_axis_pkg::*;
 import pw_flow_sim_pkg::*;
 
 module tb_flow_recommit;
-    localparam int DEPTH = 8, IW = $clog2(DEPTH), ADDR_W = 16;
-    localparam logic [15:0] WIN_BASE = 16'h5000, COMMIT_AD = 16'h9FFC;
+    localparam int DEPTH = 8, IW = $clog2(DEPTH), ADDR_W = 20;
+    localparam logic [ADDR_W-1:0] WIN_BASE = 20'h2_0000, COMMIT_AD = 20'h0_9FFC;
     localparam int USED = PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS * PW_FLOW_BEAT_WORDS;
     localparam logic [63:0] TS = 64'h0123_4567_89AB_CDEF;
     localparam int FLEN = 200;
@@ -36,7 +36,7 @@ module tb_flow_recommit;
     logic [DEPTH-1:0] row_bank;
 
     pw_flow_table_bram #(.ADDR_W(ADDR_W), .DEPTH(DEPTH), .PORTS(1),
-                         .WIN_BASE(WIN_BASE), .COMMIT_OFFSET(16'h4FFC)) u_tbl (
+                         .WIN_BASE(WIN_BASE), .COMMIT_ADDR(COMMIT_AD)) u_tbl (
         .clk(clk), .rst_n(rst_n), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
         .flow_sched_o(sched), .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
         .tmpl_addr_i(taddr), .tmpl_en_i(ten), .tmpl_o(tmpl),
@@ -113,7 +113,7 @@ module tb_flow_recommit;
         repeat (rnd() % 3) @(negedge clk);
     endtask
     task automatic program_row(input wrow_t w);
-        for (int i = 0; i < USED; i++) csr_write(WIN_BASE + 16'(i*4), w[i*32 +: 32]);
+        for (int i = 0; i < USED; i++) csr_write(WIN_BASE + ADDR_W'(i*4), w[i*32 +: 32]);
         csr_write(COMMIT_AD, 32'h1);
     endtask
 

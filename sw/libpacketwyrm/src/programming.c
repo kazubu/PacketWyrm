@@ -24,10 +24,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 
-/* The hash window (0x3000..0x4FFF) holds PWFPGA_HASH_WINDOW_SLOTS entries, and
+/* The hash window holds PWFPGA_HASH_WINDOW_SLOTS entries, and
  * the bucket/way split must agree with PWFPGA_HASH_LOG2_DEPTH. */
 _Static_assert(PWFPGA_HASH_SLOTS <= PWFPGA_HASH_WINDOW_SLOTS,
-               "hash buckets x ways exceed the 128-slot CSR window");
+               "hash buckets x ways exceed the hash CSR window");
 _Static_assert((1u << PWFPGA_HASH_LOG2_DEPTH) == PWFPGA_HASH_DEPTH,
                "PWFPGA_HASH_LOG2_DEPTH != log2(PWFPGA_HASH_DEPTH)");
 _Static_assert((PWFPGA_HASH_WAYS & (PWFPGA_HASH_WAYS - 1u)) == 0u && PWFPGA_HASH_WAYS >= 1u,
@@ -119,6 +119,26 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
                   "software cannot program its generator -- update the bitstream "
                   "(or use the matching older host software)",
                   (unsigned)info.capabilities, (unsigned)PWFPGA_CAP_FLOW_TEMPLATE);
+        return PW_E_BACKEND;
+    }
+
+    /* This library addresses the per-flow windows (flow table, statistics,
+     * histogram, latency correction, hash table) above 64 KB in a 1 MB BAR. A
+     * bitstream without the wide map keeps them at their old low addresses in
+     * a 64 KB BAR, so none of those writes would land: refuse, same conditions
+     * as the format check above plus hash-only programs. */
+    if (have_info && info.num_local_flows != 0 &&
+        (cp->n_flow_rows > 0 || cp->n_hash_entries > 0) &&
+        !(info.capabilities & PWFPGA_CAP_WIDE_MAP)) {
+        char path[32];
+        snprintf(path, sizeof(path), "card%u", (unsigned)cp->card_id);
+        prog_diag(diag, PW_E_BACKEND, path,
+                  "bitstream does not advertise the 1 MB register map "
+                  "(capabilities 0x%08x lacks WIDE_MAP 0x%08x); this host "
+                  "software addresses the flow windows above 64 KB and cannot "
+                  "program it -- update the bitstream (or use the matching "
+                  "older host software)",
+                  (unsigned)info.capabilities, (unsigned)PWFPGA_CAP_WIDE_MAP);
         return PW_E_BACKEND;
     }
 
