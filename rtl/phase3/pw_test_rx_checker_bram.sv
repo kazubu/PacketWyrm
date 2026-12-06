@@ -164,24 +164,47 @@ module pw_test_rx_checker_bram #(
     logic [15:0]                   s1_bytelen;
     logic [$clog2(NUM_BUCKETS)-1:0] s1_bucket;
 
-    // bypass register: the record just written by the previous RMW.
-    logic             s2_we;
-    logic [AW-1:0]    s2_idx;
-    logic [REC_W-1:0] s2_rec;
-    // "The event now in stage 1 hits the flow the previous event just wrote":
-    // the bypass select, registered. It used to be the combinational compare
-    // s2_we && s2_idx == s1_idx at the head of the RMW path, driving the
-    // REC_W-wide record mux -- the start of the design's longest path. The same
-    // value is known a cycle earlier, when both operands are still on their way
-    // into s1_idx / s2_idx: the event entering stage 1 (result_i) against the
-    // one in stage 1 now. (Whenever an event is in stage 1, the previous cycle
-    // took the normal branch below, so s1_idx was loaded from result_i then.)
-    logic             byp_q;
+    // ---- stage 2: the event being updated this cycle ----
+    // The RMW is spread over two cycles so that the update arithmetic (64-bit
+    // sequence compares, adders) starts from a flip-flop, not from the block
+    // RAM's output -- the RAM's clock-to-out and the routing from it were the
+    // head of the design's longest path. Timeline of an event presented in
+    // cycle c:
+    //   c     address issued to the RAM (stage 0)
+    //   c+1   RAM data out (a_rd_q); event in the s1_* registers
+    //   c+2   record in rec2, event in the e2_* registers; update computed;
+    //         written back at the end of this cycle
+    // A read-first RAM does not show the read at c+1 the write of the event
+    // presented at c-2 (same edge), nor of course that of c-1 (not written
+    // yet). Both are forwarded when rec2 is loaded: the previous event's result
+    // straight from the update logic (nr), the one before from w_rec.
+    logic                          e2_valid;
+    logic                          e2_is_test;
+    logic [AW-1:0]                 e2_idx;
+    logic [63:0]                   e2_seq;
+    logic [63:0]                   e2_lat;
+    logic [15:0]                   e2_bytelen;
+    logic [$clog2(NUM_BUCKETS)-1:0] e2_bucket;
+    logic [REC_W-1:0]              rec2;      // record the stage-2 event updates
+    logic [REC_W-1:0]              w_rec;     // record written by the last update
+    // Forwarding selects for the event now in stage 1, registered: computed a
+    // cycle earlier from the event entering stage 1 (result_i) against the one
+    // then in stage 1 (-> byp1_q: take nr) and in stage 2 (-> byp2_q: take
+    // w_rec). An accepted event always completes, so "valid" is all they need.
+    logic                          byp1_q, byp2_q;
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) byp_q <= 1'b0;
-        else        byp_q <= (!clearing) && s1_valid &&
-                             (s1_idx == result_i.local_flow_id[AW-1:0]);
+        if (!rst_n) begin
+            byp1_q <= 1'b0; byp2_q <= 1'b0;
+        end else begin
+            byp1_q <= s1_valid && (s1_idx == result_i.local_flow_id[AW-1:0]);
+            byp2_q <= e2_valid && (e2_idx == result_i.local_flow_id[AW-1:0]);
+        end
     end
+    // The clear walk goes through the same one-cycle delay as the events, so an
+    // event accepted just before a clear (in stage 2 when the walk starts) and
+    // the walk's first write never want the write port in the same cycle.
+    logic                          cw_we_q;
+    logic [AW-1:0]                 cw_addr_q;
 
     always_comb begin
         // Port-A read address: during a clear walk none (clear owns writes);
@@ -238,20 +261,20 @@ module pw_test_rx_checker_bram #(
         // defaults (assign every signal on every path -> no latches)
         rec = '0; nr = '0; exp = '0; seen = 1'b0;
         prev = '0; lat32 = '0; curmin = '0; curmax = '0; jmin = '0; jmax = '0; jd = '0;
-        a_we = 1'b0; a_waddr = s1_idx; a_wdata = '0;
+        a_we = 1'b0; a_waddr = e2_idx; a_wdata = '0;
         lost_inc = 1'b0;
 
-        if (clearing) begin
-            a_we    = (clear_idx < NUM_FLOWS[AW:0]);
-            a_waddr = clear_idx[AW-1:0];
+        if (!e2_valid) begin
+            // no event to update: the (delayed) clear walk may use the port
+            a_we    = cw_we_q;
+            a_waddr = cw_addr_q;
             a_wdata = blank_rec();
-        end else if (s1_valid) begin
-            // source record: bypass the previous write if same flow.
-            rec    = byp_q ? s2_rec : a_rd_q;
+        end else begin
+            rec    = rec2;
             exp    = rec[OFF_EXP  +: 64];
             seen   = rec[OFF_SEEN];
             prev   = rec[OFF_PREVL +: 32];
-            lat32  = s1_lat[31:0];
+            lat32  = e2_lat[31:0];
             curmin = rec[OFF_MINL +: 32];
             curmax = rec[OFF_MAXL +: 32];
             jmin   = rec[OFF_JMIN +: 32];
@@ -260,14 +283,14 @@ module pw_test_rx_checker_bram #(
 
             // rx_frames + rx_bytes count every classified frame (test or not).
             nr[OFF_RXF  +: 64] = rec[OFF_RXF  +: 64] + 64'd1;
-            nr[OFF_RXB  +: 64] = rec[OFF_RXB  +: 64] + 64'(s1_bytelen);
+            nr[OFF_RXB  +: 64] = rec[OFF_RXB  +: 64] + 64'(e2_bytelen);
 
             // Sequence + latency + jitter need the test header; only update them
             // for is_test frames. Header-defined flows with no test header count
             // rx only (everything else holds its prior / blank value).
-            if (s1_is_test) begin
-                nr[OFF_LAST +: 64] = s1_seq;
-                nr[OFF_SUML +: 64] = rec[OFF_SUML +: 64] + s1_lat;
+            if (e2_is_test) begin
+                nr[OFF_LAST +: 64] = e2_seq;
+                nr[OFF_SUML +: 64] = rec[OFF_SUML +: 64] + e2_lat;
                 nr[OFF_SAMP +: 64] = rec[OFF_SAMP +: 64] + 64'd1;
                 if (lat32 < curmin) nr[OFF_MINL +: 32] = lat32;
                 if (lat32 > curmax) nr[OFF_MAXL +: 32] = lat32;
@@ -283,15 +306,15 @@ module pw_test_rx_checker_bram #(
 
                 // sequence-gap classification (same as pw_test_rx_checker).
                 if (!seen) begin
-                    nr[OFF_EXP +: 64] = s1_seq + 64'd1;
+                    nr[OFF_EXP +: 64] = e2_seq + 64'd1;
                     nr[OFF_SEEN]      = 1'b1;
-                end else if (s1_seq == exp) begin
+                end else if (e2_seq == exp) begin
                     nr[OFF_EXP +: 64] = exp + 64'd1;
-                end else if (s1_seq > exp) begin
-                    nr[OFF_LOST +: 64] = rec[OFF_LOST +: 64] + (s1_seq - exp);
-                    nr[OFF_EXP  +: 64] = s1_seq + 64'd1;
+                end else if (e2_seq > exp) begin
+                    nr[OFF_LOST +: 64] = rec[OFF_LOST +: 64] + (e2_seq - exp);
+                    nr[OFF_EXP  +: 64] = e2_seq + 64'd1;
                     lost_inc = 1'b1;   // missing frames -> pulse the health LED
-                end else if (s1_seq == exp - 64'd1) begin
+                end else if (e2_seq == exp - 64'd1) begin
                     nr[OFF_DUP +: 64] = rec[OFF_DUP +: 64] + 64'd1;
                 end else begin
                     nr[OFF_OOO +: 64] = rec[OFF_OOO +: 64] + 64'd1;
@@ -299,7 +322,7 @@ module pw_test_rx_checker_bram #(
             end
 
             a_we    = 1'b1;
-            a_waddr = s1_idx;
+            a_waddr = e2_idx;
             a_wdata = nr;
         end
     end
@@ -311,23 +334,35 @@ module pw_test_rx_checker_bram #(
         b_rd_q <= mem[rd_addr_i];
     end
 
-    // bypass + histogram-event registers
+    // stage-2, forwarding and histogram-event registers
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            s2_we <= 1'b0; s2_idx <= '0; s2_rec <= '0;
+            e2_valid <= 1'b0; e2_is_test <= 1'b0; e2_idx <= '0; e2_seq <= '0; e2_lat <= '0;
+            e2_bytelen <= '0; e2_bucket <= '0; rec2 <= '0; w_rec <= '0;
+            cw_we_q <= 1'b0; cw_addr_q <= '0;
             hist_ev_o <= 1'b0; hist_flow_o <= '0; hist_bucket_o <= '0;
             rd_valid_o <= 1'b0; lost_event_o <= 1'b0;
         end else begin
-            s2_we  <= (!clearing) && s1_valid;
-            s2_idx <= s1_idx;
-            s2_rec <= a_wdata;     // == nr when s1_valid
-            // histogram event one cycle behind the RMW, mirroring the event.
+            // stage 1 -> stage 2
+            e2_valid   <= s1_valid;
+            e2_is_test <= s1_is_test;
+            e2_idx     <= s1_idx;
+            e2_seq     <= s1_seq;
+            e2_lat     <= s1_lat;
+            e2_bytelen <= s1_bytelen;
+            e2_bucket  <= s1_bucket;
+            rec2       <= byp1_q ? nr : byp2_q ? w_rec : a_rd_q;
+            if (e2_valid) w_rec <= nr;
+            // the clear walk, one cycle behind the walk counter
+            cw_we_q    <= clearing && (clear_idx < NUM_FLOWS[AW:0]);
+            cw_addr_q  <= clear_idx[AW-1:0];
+            // histogram event one cycle behind the update, mirroring the event.
             // Only test frames carry a latency, so non-test frames don't bin.
-            hist_ev_o     <= (!clearing) && s1_valid && s1_is_test;
-            hist_flow_o   <= 16'(s1_idx);
-            hist_bucket_o <= 16'(s1_bucket);
+            hist_ev_o     <= e2_valid && e2_is_test;
+            hist_flow_o   <= 16'(e2_idx);
+            hist_bucket_o <= 16'(e2_bucket);
             rd_valid_o    <= rd_en_i;
-            lost_event_o  <= (!clearing) && s1_valid && s1_is_test && lost_inc;
+            lost_event_o  <= e2_valid && e2_is_test && lost_inc;
         end
     end
 

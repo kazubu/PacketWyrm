@@ -8,6 +8,28 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (RX checker: two-cycle read-modify-write)
+
+The bitstream validated on hardware (build_id `0x6b154556`) was built from a
+development commit with the same `rtl/` and `fpga/` trees as `3b1be72` and carries
+that commit's git id, `3e65369`.
+
+- **The RX checker updates a flow's record over two cycles.** The record read
+  from block RAM is registered before the update arithmetic, with forwarding
+  from the two preceding events, so the path that set the design's WNS (RAM
+  output → update → RAM input, +0.100 ns) no longer starts at the RAM. Counters,
+  latency / jitter statistics, histogram events and the lost-event pulse are
+  the same, **one clock cycle (6.4 ns) later**; the snapshot read port timing is
+  unchanged. `sim_cequiv` checks the new checker against the frozen reference
+  with exactly that one-cycle offset. **Measured (`3b1be72`):** timing met, WNS
+  +0.286 ns, now set by the PCIe IP; the checker's worst path has +1.5 ns
+  (was +0.100). FF +930 per checker. **Validated on hardware** (build_id
+  `0x6b154556`): 18 line-rate runs with tx = rx and no loss / duplicate /
+  reorder, injected sequence errors counted as before, clears during traffic,
+  histogram totals, full regression. The forwarding between consecutive events
+  is verified in simulation only: on 10 GbE two events are never closer than
+  about ten cycles, so real traffic cannot exercise it.
+
 ### Changed (parser: index the held header by word offset)
 
 Commit ids: `bdeafdc` (parser) and `3f3627b` (checker) are the commits in this history.
