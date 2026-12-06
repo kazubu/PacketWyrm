@@ -149,13 +149,16 @@ module pw_flow_gen_multi #(
     // round, so the scan finds it less than one of its own periods late.
     //
     // The scan finds a slot up to one scan period after its bucket filled. So
-    // that this delay does not cost rate, a lazily evaluated bucket may run up
-    // to (cap + cost - 1) instead of cap: the tokens that accrued while the slot
-    // was waiting to be noticed (or waiting for the port) are kept, up to just
-    // under one more frame. The burst limit is unchanged -- (cap + cost - 1)
-    // still buys only cap/cost frames back to back -- and no token is ever
-    // created, so a flow never exceeds its configured rate. A HOT unit clamps at
-    // cap, as the per-slot registers did.
+    // that this delay does not cost rate, a lazily evaluated bucket may run past
+    // cap by what the flow accrues in one scan period (rate * NUM_SLOTS cycles),
+    // and never by a whole frame: the tokens that accrued while the slot was
+    // waiting to be noticed are kept. The allowance is deliberately no larger
+    // than that. A bucket that could hold cap plus most of a frame would send
+    // its burst_size frames and then one more almost at once; with the
+    // allowance tied to the scan period, the frame after a burst follows no
+    // sooner than one scan period short of the flow's own frame interval. No
+    // token is ever created, so a flow never exceeds its configured rate. A HOT
+    // unit clamps at cap, as the per-slot registers did.
     logic [TW-1:0] now_q;                       // free-running cycle stamp
 
     logic [16+64-1:0]      sl_mem [NUM_SLOTS];
@@ -669,7 +672,7 @@ module pw_flow_gen_multi #(
     logic [SELW-1:0] fx_slot;
     logic [HW-1:0]   fx_unit;
     logic [TW-1:0]   fx_dt;
-    logic [31:0]     fx_r;
+    logic [31:0]     fx_r, fx_cap, fx_cost;
 
     logic            s1_v, s1_fix, s1_mine;
     logic [SELW-1:0] s1_slot;
@@ -683,7 +686,7 @@ module pw_flow_gen_multi #(
     logic [HW-1:0]   s2_unit;
     logic [32:0]     s2_tok;
     logic [TW-1:0]   s2_dt, s2_tb;
-    logic [31:0]     s2_cap, s2_cost;
+    logic [31:0]     s2_cap, s2_cost, s2_r;
     (* use_dsp = "yes" *) logic [32+TW-1:0] s2_p;   // rate * age
 
     // S2 decision.
@@ -695,7 +698,10 @@ module pw_flow_gen_multi #(
             if (u_valid[k] && (u_slot[k] == s2_slot)) begin s2_hit = 1'b1; s2_hk = HW'(k); end
     end
     wire [32+TW:0] s2_vu   = {{TW{1'b0}}, s2_tok} + {1'b0, s2_p};
-    wire [33:0]    s2_capS = {2'b0, s2_cap} + {2'b0, s2_cost} - 34'd1;
+    // Allowance above cap: one scan period of accrual, under one frame.
+    wire [32+SELW:0] s2_rd   = {1'b0, s2_r, {SELW{1'b0}}};
+    wire [31:0]      s2_slk  = (s2_rd >= {{(SELW+1){1'b0}}, s2_cost}) ? s2_cost - 32'd1 : s2_rd[31:0];
+    wire [33:0]    s2_capS = {2'b0, s2_cap} + {2'b0, s2_slk};
     wire [32:0]    s2_val  = (s2_vu > {{(TW-1){1'b0}}, s2_capS}) ? s2_capS[32:0] : s2_vu[32:0];
     wire           s2_rdy  = (s2_val >= {1'b0, s2_cost});
     wire           s2_old  = (s2_dt >= DT_REFRESH);
@@ -732,11 +738,13 @@ module pw_flow_gen_multi #(
     logic [SELW-1:0] fa_slot;
     logic [HW-1:0]   fa_unit;
     logic [33:0]     fa_m;
+    logic [33:0]     fa_lim;                    // most the unit can hold after the launch
     wire             fa_ok  = fa_v && u_valid[fa_unit] && u_fix[fa_unit] && (u_slot[fa_unit] == fa_slot);
-    // Before the launch the bucket was min(cap + cost - 1, scanned + accrued);
-    // the launch took one frame, so the unit holds at most cap afterwards.
+    // Before the launch the bucket was at most cap + allowance; the launch took
+    // one frame, so the unit holds at most cap + allowance - cost afterwards
+    // (fa_lim, worked out in S2 from the slot's rate / cap / cost).
     wire [34:0]      fa_sum = {2'b0, u_tok[fa_unit]} + {1'b0, fa_m};
-    wire [32:0]      fa_val = (fa_sum > {3'b0, u_cap[fa_unit]}) ? {1'b0, u_cap[fa_unit]} : fa_sum[32:0];
+    wire [32:0]      fa_val = (fa_sum > {1'b0, fa_lim}) ? fa_lim[32:0] : fa_sum[32:0];
     wire sc_stall = s2_we && dw_v;
     // Visit sc_idx now? Not while an earlier visit of it is still in flight.
     wire sc_go    = sc_any && !(s1_v && !s1_fix && (s1_slot == sc_idx))
@@ -781,12 +789,12 @@ module pw_flow_gen_multi #(
             end
             sc_idx <= '0; sc_any <= 1'b0;
             dw_v <= 1'b0; dw_slot <= '0; dw_unit <= '0;
-            fa_v <= 1'b0; fa_slot <= '0; fa_unit <= '0; fa_m <= '0;
-            fx_v <= 1'b0; fx_slot <= '0; fx_unit <= '0; fx_dt <= '0; fx_r <= '0;
+            fa_v <= 1'b0; fa_slot <= '0; fa_unit <= '0; fa_m <= '0; fa_lim <= '0;
+            fx_v <= 1'b0; fx_slot <= '0; fx_unit <= '0; fx_dt <= '0; fx_r <= '0; fx_cap <= '0; fx_cost <= '0;
             s1_v <= 1'b0; s1_fix <= 1'b0; s1_mine <= 1'b0; s1_slot <= '0; s1_unit <= '0;
             s1_tok <= '0; s1_dt <= '0; s1_tb <= '0; s1_r <= '0; s1_cap <= '0; s1_cost <= '0;
             s2_v <= 1'b0; s2_fix <= 1'b0; s2_mine <= 1'b0; s2_slot <= '0; s2_unit <= '0;
-            s2_tok <= '0; s2_dt <= '0; s2_tb <= '0; s2_cap <= '0; s2_cost <= '0; s2_p <= '0;
+            s2_tok <= '0; s2_dt <= '0; s2_tb <= '0; s2_cap <= '0; s2_cost <= '0; s2_r <= '0; s2_p <= '0;
         end else begin
             now_q <= now_q + 1'b1;
 
@@ -822,6 +830,7 @@ module pw_flow_gen_multi #(
             fa_slot <= s2_slot;
             fa_unit <= s2_unit;
             fa_m    <= s2_m;
+            fa_lim  <= s2_capS - {2'b0, s2_cost};
             dw_v    <= (launch && hit) || fa_ok;
             dw_slot <= fa_ok ? fa_slot : pick_qq;
             dw_unit <= fa_ok ? fa_unit : hk;
@@ -854,11 +863,12 @@ module pw_flow_gen_multi #(
                 s2_v    <= s1_v;
                 s2_fix  <= s1_fix;  s2_mine <= s1_mine; s2_slot <= s1_slot; s2_unit <= s1_unit;
                 s2_tok  <= s1_tok;  s2_dt   <= s1_dt;   s2_tb   <= s1_tb;
-                s2_cap  <= s1_cap;  s2_cost <= s1_cost;
+                s2_cap  <= s1_cap;  s2_cost <= s1_cost; s2_r <= s1_r;
                 s2_p    <= s1_r * s1_dt;
                 if (fx_v) begin
                     s1_v <= 1'b1; s1_fix <= 1'b1; s1_slot <= fx_slot; s1_unit <= fx_unit;
                     s1_tok <= '0; s1_dt <= fx_dt; s1_r <= fx_r; s1_mine <= 1'b1;
+                    s1_cap <= fx_cap; s1_cost <= fx_cost;
                     fx_v <= 1'b0;
                 end else begin
                     s1_v    <= sc_go;
@@ -952,6 +962,8 @@ module pw_flow_gen_multi #(
                             fx_unit <= vk;
                             fx_dt   <= now_q + 1'b1 - tl_qq;
                             fx_r    <= tokens_fp_qq;
+                            fx_cap  <= cap_qq;
+                            fx_cost <= cost_qq;
                         end
                     end
                 end

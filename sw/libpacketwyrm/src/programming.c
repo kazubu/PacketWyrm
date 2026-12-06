@@ -125,10 +125,11 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
     /* This library addresses the per-flow windows (flow table, statistics,
      * histogram, latency correction, hash table) above 64 KB in a 1 MB BAR. A
      * bitstream without the wide map keeps them at their old low addresses in
-     * a 64 KB BAR, so none of those writes would land: refuse, same conditions
-     * as the format check above plus hash-only programs. */
+     * a 64 KB BAR, so none of those writes would land. Refuse even an empty
+     * program: with nothing to write the mismatch would otherwise surface
+     * later as an unexplained failure (seen on hardware: a daemon started
+     * with no flows against such a bitstream gave no reason). */
     if (have_info && info.num_local_flows != 0 &&
-        (cp->n_flow_rows > 0 || cp->n_hash_entries > 0) &&
         !(info.capabilities & PWFPGA_CAP_WIDE_MAP)) {
         char path[32];
         snprintf(path, sizeof(path), "card%u", (unsigned)cp->card_id);

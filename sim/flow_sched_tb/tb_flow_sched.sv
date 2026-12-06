@@ -12,9 +12,11 @@
 //   * a single flow is paced to the cycle exactly as before (same launch
 //     intervals), at line rate and when rate limited;
 //   * every launch conforms to the flow's token bucket: a TB-side bucket of
-//     depth cap + cost - 1 filled at the configured rate must hold the frame's
-//     cost (so a flow never exceeds its rate, and never sends more than
-//     burst_size frames back to back);
+//     depth cap + (one scan period of accrual, under one frame) filled at the
+//     configured rate must hold the frame's cost (so a flow never exceeds its
+//     rate);
+//   * a flow that waited behind other traffic sends no more than burst_size
+//     frames back to back;
 //   * with many flows, each flow gets its configured rate (compared with the
 //     nominal count and with the old scheduler's count);
 //   * a saturated port is shared round-robin and carries what it did before;
@@ -136,7 +138,9 @@ module tb_flow_sched;
             automatic int s = int'(u_dut.sel);
             automatic longint unsigned r    = longint'(f_sched[s].tokens_fp);
             automatic longint unsigned cost = longint'(f_sched[s].cost);
-            automatic longint unsigned capS = longint'(f_sched[s].cap) + cost - 1;
+            // allowance above cap: one scan period of accrual, under one frame
+            automatic longint unsigned slk  = (r * SLOTS >= cost) ? cost - 1 : r * SLOTS;
+            automatic longint unsigned capS = longint'(f_sched[s].cap) + slk;
             automatic longint unsigned lvl  = bk_lvl[s] + r * (cyc - bk_t[s]);
             if (lvl > capS) lvl = capS;
             dut_n[s] <= dut_n[s] + 1;
@@ -401,6 +405,47 @@ module tb_flow_sched;
                                 tot_nom, tot_dut, tot_ref, worst_pm / 10, worst_pm % 10, worst_ref_pm / 10, worst_ref_pm % 10,
                                 n_conf_bad, first_conf));
             end
+        end
+
+        // ---- 5b. bursts after waiting behind other traffic ----------------------------
+        // One 128-byte flow at 450 kpps with burst_size b, and 31 flows of 1518-byte
+        // frames at 1 kpps each: while a long frame holds the port the target's
+        // bucket fills, and when the port frees it sends what it holds. The longest
+        // run of target frames less than 1.5 frame times apart must not exceed b
+        // (nor what the old scheduler does, if that is more).
+        begin
+            automatic int bs [3] = '{1, 4, 16};
+            automatic string detail = "";
+            automatic int n_bad = 0;
+            for (int bi = 0; bi < 3; bi++) begin
+                automatic int b = bs[bi];
+                automatic int s = 40;
+                automatic int run_d = 1, run_r = 1, mx_d = 1, mx_r = 1;
+                automatic longint min_d = 1 << 30, min_r = 1 << 30;
+                restart();
+                // 450 kpps of 128 B: tokens = 128 * 65536 * 450e3 / 156.25e6
+                f_rows[s] = mk(0, 128, 32'd24159, b);
+                for (int i = 0; i < 31; i++)
+                    f_rows[(i < s) ? i : i + 1] = mk(0, 1514, 32'd635, 1);
+                run(1500000);
+                for (int i = 1; i < dut_t[s].size(); i++) begin
+                    automatic longint g = dut_t[s][i] - dut_t[s][i-1];
+                    if (g < min_d) min_d = g;
+                    run_d = (g < 24) ? run_d + 1 : 1;
+                    if (run_d > mx_d) mx_d = run_d;
+                end
+                for (int i = 1; i < ref_t[s].size(); i++) begin
+                    automatic longint g = ref_t[s][i] - ref_t[s][i-1];
+                    if (g < min_r) min_r = g;
+                    run_r = (g < 24) ? run_r + 1 : 1;
+                    if (run_r > mx_r) mx_r = run_r;
+                end
+                detail = {detail, $sformatf(" [burst %0d: longest run new %0d, old %0d; shortest gap new %0d, old %0d cycles; frames new %0d, old %0d]",
+                                            b, mx_d, mx_r, min_d, min_r, dut_n[s], ref_n[s])};
+                if (mx_d > b && mx_d > mx_r) n_bad++;
+                if (n_conf_bad != 0) n_bad++;
+            end
+            check("burst_size 1 / 4 / 16 behind 1518-byte traffic: no run longer than burst_size", n_bad == 0, detail);
         end
 
         // ---- 6. a row goes away and comes back ------------------------------------------

@@ -533,7 +533,7 @@ its select ≈ 600 / 2,112, `cur_len` ≈ 80 / 512, the counter RAM and its read
 plane as a whole the parsers (≈ 21 k LUT each) and the field classifier
 (≈ 16 k) are now the larger items.
 
-**Scheduler state in RAM.** *Not on hardware yet.* The per-slot flip-flops above
+**Scheduler state in RAM.** The per-slot flip-flops above
 (sequence number, swept length, token bucket, and the per-slot rate / cap / cost
 registers) are gone; a slot now costs RAM depth:
 
@@ -553,10 +553,13 @@ registers) are gone; a slot now costs RAM depth:
   flow that can launch more often than the scan comes round always has a unit.
   A slot handed a unit after a scanned launch gets the tokens that accrued
   between its stamp and the launch added a few cycles later (same multiplier).
-- A scanned bucket may hold up to cap + cost − 1 instead of cap, so the tokens a
-  flow accrues while it waits to be found (or for the port) are not lost. That
-  is less than one extra frame: the number of frames a flow can send back to
-  back is unchanged, and no token is created, so no flow exceeds its rate.
+- A scanned bucket may run past cap by what the flow accrues in one scan period
+  (rate × `NUM_SLOTS` cycles, and always under one frame), so the tokens a flow
+  accrues while it waits to be found are not lost. No token is created, so no
+  flow exceeds its rate. The allowance was first cap + cost − 1; on hardware
+  that let a flow send `burst_size` + 1 frames back to back after waiting for
+  the port (see below), so it is now tied to the scan period: the frame after a
+  burst follows no sooner than one scan period short of the flow's interval.
 - The generator reads `flow_sched_i` at two indices only (scan position, picked
   slot) plus one valid/egress bit per slot, which is what lets the scheduling
   descriptors move to RAM next.
@@ -576,9 +579,41 @@ The launch arithmetic was then restructured: every unit computes "accrued −
 cost" itself and a launch only selects it; a scanned launch starts its unit
 from a value registered a stage earlier; the hand-over correction is applied
 one stage after the multiplier; and a unit's level goes to `tk_mem` the cycle
-after it changes instead of in the launch cycle. **That version has not been
-synthesized** -- whether it meets timing, and its resource numbers, are not
-known. The simulation results below are from it.
+after it changes instead of in the launch cycle. That version (`8a573a0`,
+build_id `0x6b158d2b`) **meets timing and was validated on hardware**:
+
+| | `c3ada23` | `8f074d4` (failed) | `8a573a0` |
+|---|---:|---:|---:|
+| total CLB LUT | 89,691 (55.12%) | 93,267 (57.32%) | 94,175 (57.88%) |
+| total FF | 92,225 | 89,055 | 89,182 |
+| block RAM tiles / DSP | 199.5 / 6 | 199.5 / 10 | 199.5 / 10 |
+| WNS / WHS | +0.134 / +0.010 ns | −0.209 / +0.003 ns | +0.198 / +0.010 ns |
+| generator logic LUT, port 0 / 1 | 7,030 / 5,775 | 6,970 / 7,386 | 7,995 / 7,181 |
+| generator LUTRAM, port 0 / 1 | 124 / 124 | 244 / 244 | 268 / 268 |
+| generator FF, port 0 / 1 | 5,516 / 4,493 | 3,420 / 3,419 | 3,496 / 3,486 |
+
+At 32 flows the RAM-based scheduler is therefore **larger in LUTs** than the
+flip-flop one (+965 / +1,406 logic LUT per generator) and smaller in FF
+(−2,020 / −1,007); what it buys is that the slot count no longer multiplies the
+logic. WNS is set by the PCIe IP; the generator's worst path is `pick_q` →
+`paylen_l` at +0.420 ns, the unit token registers have +1.0 ns and the `tk_mem`
+data inputs +0.6 ns.
+
+On hardware (`8a573a0` against `c3ada23`): single rate-limited flow at 1 M /
+100 k / 10 k pps within 20 ppm of before; 32 flows at 50–205 Mbps each within
+−0.136%..−0.024% of the configured rate (before: −1.074%..−0.292%); a saturated
+port carries the same total with the same per-flow spread; no flow more than
+44 ppm slower than before in any test; line rate 14.205–14.206 Mpps at 64 B;
+stop / restart, 2,000 re-commits, soft reset, the 293-flow pattern matrix byte
+for byte and a 6-minute soak pass. **One difference was a defect:** a flow with
+`burst_size` 16 that had waited for the port sent 17 frames back to back
+(`burst_size` 4: 4, where the previous scheduler sent 3), and a `burst_size` 1
+flow sent one frame 123 ticks after the previous instead of 352. Cause: the
+cap + cost − 1 allowance. The allowance is now one scan period of accrual
+(above); **that fix has not been synthesized or run on hardware.** In
+simulation `sim_sched` reproduces the 17 with the old allowance and gives
+1 / 4 / 16 with the new one (previous scheduler: 1 / 4 / 16). The simulation
+results below are from the fixed version.
 
 What changes for traffic: **when** a frame leaves. Frame contents, sequence
 numbers, per-flow frame order and the round-robin are the same.
@@ -590,12 +625,13 @@ with these results in simulation:
 |---|---|
 | one flow, burst 1, 8 rates × 3 frame sizes (line rate down to a frame per ~4,000 cycles) | 29,914 launch intervals, all identical to the previous scheduler |
 | one flow, burst 2..16 | frame count within 1 of the previous scheduler |
-| 8 / 40 / 128 flows, ~50% load, 400,000 cycles | frames nominal 7,320 / 9,185 / 7,624; new 7,288 / 9,180 / 7,620; previous 7,288 / 9,162 / 7,616 |
+| one 450 kpps flow with burst 1 / 4 / 16 behind 31 flows of 1518-byte frames | longest back-to-back run 1 / 4 / 16 (previous 1 / 4 / 16); shortest gap at burst 1: 229 cycles (previous 353) |
+| 8 / 40 / 128 flows, ~50% load, 400,000 cycles | frames nominal 7,320 / 9,185 / 7,624; new 7,288 / 9,178 / 7,617; previous 7,288 / 9,162 / 7,616 |
 | 12 / 128 flows saturating the port, 300,000 cycles | frames new 33,329 / 33,290, previous 33,330 / 33,298; per-flow spread 1 frame in both |
-| 4 / 8 / 12 fast flows (60% of the port) + 100 slow flows | worst fast-flow shortfall from nominal: new 11.0 / 7.7 / 6.6%, previous 11.4 / 8.1 / 7.1% |
+| 4 / 8 / 12 fast flows (60% of the port) + 100 slow flows | worst fast-flow shortfall from nominal: new 10.5 / 6.4 / 4.9%, previous 11.4 / 8.1 / 7.1% |
 | row invalidated, then valid again | stops within 16 cycles; resumes at its rate with the next sequence number |
 | flows slower than the stamp range (a frame per 1,100 .. 30,000 cycles) | frame counts equal to the previous scheduler |
-| every launch, all scenarios | conforms to a testbench token bucket of depth cap + cost − 1 (0 violations) |
+| every launch, all scenarios | conforms to a testbench token bucket of depth cap + one scan period of accrual (0 violations) |
 
 The shortfall from nominal in the 8-flow and fast-flow rows is not new: with
 `burst_size: 1` the bucket is one frame deep, so whatever accrues while a full

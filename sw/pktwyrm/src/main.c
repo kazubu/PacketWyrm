@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>   /* strncasecmp */
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 #include <math.h>
@@ -1278,7 +1279,9 @@ static int cmd_firmware(int argc, char **argv) {
      * fallback below). Its sysfs node is the parent directory of the card's. */
     char parent[64] = "";
     {
-        char link[256], real[512];
+        /* realpath() needs a PATH_MAX buffer (a smaller one aborts under
+         * _FORTIFY_SOURCE). */
+        char link[256], real[PATH_MAX];
         snprintf(link, sizeof link, "/sys/bus/pci/devices/%s", cbdf);
         if (realpath(link, real)) {
             char *sl = strrchr(real, '/');

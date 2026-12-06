@@ -2899,20 +2899,22 @@ static void test_program_capacity_reject(void) {
     PW_ASSERT_EQ(pw_program_card_tables(&noinfo, b.ctx, &cp), PW_OK);
 
     /* A bitstream without the template flow-table format is refused with a
-     * diagnostic naming the capability -- but only when there are rows to
-     * program (clearing an old card still works). */
+     * diagnostic naming the capability. */
     struct pw_card_backend_ops oldfmt = *b.ops;
     oldfmt.card_info = old_format_card_info;
     struct pw_diag d2 = {0};
     PW_ASSERT_EQ(pw_program_card_tables_diag(&oldfmt, b.ctx, &cp, &d2), PW_E_BACKEND);
     PW_ASSERT(strstr(d2.message, "FLOW_TEMPLATE") != NULL);
     PW_ASSERT(strstr(d2.message, "bitstream") != NULL);
+    /* (With nothing to program the format check does not apply, but such a
+     * bitstream also predates the 1 MB map, which is refused regardless.) */
     cp.n_flow_rows = 0;
-    PW_ASSERT_EQ(pw_program_card_tables(&oldfmt, b.ctx, &cp), PW_OK);
+    PW_ASSERT_EQ(pw_program_card_tables(&oldfmt, b.ctx, &cp), PW_E_BACKEND);
 
     /* A bitstream with the 64 KB register map (per-flow windows at their old
      * low addresses) is refused too: flow rows or hash entries would be
-     * written where it does not decode them. An empty program still passes. */
+     * written where it does not decode them. An empty program is refused as
+     * well, so that the reason is always reported. */
     struct pw_card_backend_ops narrow = *b.ops;
     narrow.card_info = narrow_map_card_info;
     struct pw_diag d3 = {0};
@@ -2926,7 +2928,9 @@ static void test_program_capacity_reject(void) {
     cp.hash_entries = &nhe; cp.n_hash_entries = 1;
     PW_ASSERT_EQ(pw_program_card_tables(&narrow, b.ctx, &cp), PW_E_BACKEND);
     cp.hash_entries = NULL; cp.n_hash_entries = 0;
-    PW_ASSERT_EQ(pw_program_card_tables(&narrow, b.ctx, &cp), PW_OK);
+    struct pw_diag d4 = {0};
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&narrow, b.ctx, &cp, &d4), PW_E_BACKEND);
+    PW_ASSERT(strstr(d4.message, "WIDE_MAP") != NULL);
 
     pw_card_backend_close(&b);
 }

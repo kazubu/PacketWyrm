@@ -10,12 +10,26 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Changed (generator: scheduler state in RAM)
 
-Second step of scaling the flow count past 32 (count still 32). **Not on
-hardware yet.** No register, capability or host change. The first build
-(`8f074d4`) missed timing (WNS −0.209 ns, 382 endpoints, in the new launch
-arithmetic) and was not flashed; the arithmetic has been restructured since and
-**that version has not been synthesized**. Measured numbers of the failed build
-and what changed: `docs/design/rtl-modules.md` ("Scheduler state in RAM").
+Second step of scaling the flow count past 32 (count still 32). No register or
+capability change. The first build (`8f074d4`) missed timing (WNS −0.209 ns) and
+was not flashed. The restructured one (`8a573a0`, build_id `0x6b158d2b`) meets
+timing (WNS +0.198 ns, set by the PCIe IP) and was validated on hardware; at 32
+flows it uses more LUTs than before (total 94,175 vs 89,691) and fewer FF. On
+hardware it showed one defect — `burst_size` + 1 frames back to back after a
+flow had waited for the port — which is fixed here by tying the kept-token
+allowance to the scan period; **the fix has not been synthesized or run on
+hardware.** Numbers and the hardware comparison: `docs/design/rtl-modules.md`
+("Scheduler state in RAM").
+
+Host fixes found by the same hardware run:
+
+- `pktwyrm firmware update --boot` aborted with "buffer overflow detected"
+  right after triggering the reload (a 512-byte buffer passed to `realpath`,
+  added with the bridge re-enumeration fallback). The flash was already written
+  and verified; the card needed a manual remove + rescan. Fixed; the fallback
+  itself is still not run on hardware.
+- A bitstream without `CAP_WIDE_MAP` is now refused even when there is nothing
+  to program, so a daemon started with no flows reports the reason too.
 
 - **Per-slot scheduler state moved from flip-flops to RAM**: sequence number and
   swept length in `sl_mem`, token buckets in `tk_mem`. A bucket is evaluated
@@ -29,8 +43,8 @@ and what changed: `docs/design/rtl-modules.md` ("Scheduler state in RAM").
   identical to the previous scheduler in simulation (29,914 intervals). With
   many flows, a flow that is not among the 16 most recent is noticed up to one
   scan period (≤ the number of flows on the port, in cycles) after its bucket
-  fills; the tokens it accrues meanwhile are kept (up to just under one frame),
-  so its rate is unaffected. No flow exceeds its rate or its `burst_size`.
+  fills; the tokens it accrues in that time are kept, so its rate is
+  unaffected. No flow exceeds its rate.
 - `sim_equiv` now requires identical frames per flow rather than identical
   output every cycle. New `sim_sched` compares pacing, rates and bursts with the
   previous scheduler (frozen in `sim/ref/pw_flow_gen_multi_sref.sv`) and checks
