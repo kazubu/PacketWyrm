@@ -1285,8 +1285,8 @@ static int cmd_firmware(int argc, char **argv) {
             if (sl) {
                 *sl = '\0';
                 char *ps = strrchr(real, '/');
-                unsigned d, b, v, f; char tail;
-                if (ps && sscanf(ps + 1, "%x:%x:%x.%x%c", &d, &b, &v, &f, &tail) == 4)
+                unsigned pd, pb, pv, pf; char tail;
+                if (ps && sscanf(ps + 1, "%x:%x:%x.%x%c", &pd, &pb, &pv, &pf, &tail) == 4)
                     snprintf(parent, sizeof parent, "%s", ps + 1);
             }
         }
