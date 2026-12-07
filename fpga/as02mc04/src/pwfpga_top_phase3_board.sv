@@ -42,9 +42,9 @@ module pwfpga_top_phase3_board (
     inout  wire        sfp_sda [2]          // per-SFP I2C data  (open-drain)
 );
     import pw_pkg::*;
-    localparam int ADDR_W = 16;
+    localparam int ADDR_W = 20;      // 1 MB CSR map (XDMA AXI-Lite master BAR)
 
-    // --- PCIe -> AXI4-Lite (16-bit CSR window) ------------------------------
+    // --- PCIe -> AXI4-Lite (20-bit, 1 MB CSR window) -------------------------
     wire        axi_aclk, axi_aresetn, pcie_link_up;
     wire [ADDR_W-1:0] aw, ar;  wire [31:0] wd, rd;  wire [3:0] ws;
     wire awv,awr,wv,wr,bv,br,arv,arr,rv,rr;  wire [1:0] bresp,rresp;

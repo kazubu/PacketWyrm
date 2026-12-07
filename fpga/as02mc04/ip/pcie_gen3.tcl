@@ -7,8 +7,9 @@
 # ---------------------------------------------------------------------------
 # WHY xdma DMA mode + AXI-Lite Master (and not pcie4_uscale_plus / AXI_Bridge)
 # ---------------------------------------------------------------------------
-# Phase 1 needs a *memory-mapped* BAR that the host reads as a 64 KB CSR
-# window, i.e. the IP must present an AXI4-Lite **master** (m_axil_*)
+# Phase 1 needs a *memory-mapped* BAR that the host reads as a CSR
+# window (1 MB since the phase-3 wide map; the phase-1/2 tops decode only the
+# low 4 KB of it), i.e. the IP must present an AXI4-Lite **master** (m_axil_*)
 # driven by host MMIO. src/pcie_axi_lite_bridge.sv / pcie_gen3_stub.sv
 # are wired for exactly that.
 #
@@ -47,7 +48,7 @@ create_ip -name xdma \
 
 # Config validated key-by-key against the xdma IP in Vivado 2025.2
 # (see ip/probe_xdma.tcl). The BAR0 CSR window is exposed as the IP's
-# AXI-Lite *master* (axilite_master_en), 64 KB, not via pf0_bar0_type.
+# AXI-Lite *master* (axilite_master_en), 1 MB, not via pf0_bar0_type.
 set_property -dict [list \
     CONFIG.mode_selection                      {Advanced}             \
     CONFIG.functional_mode                     {DMA}                  \
@@ -58,8 +59,8 @@ set_property -dict [list \
     CONFIG.xdma_axi_intf_mm                     {AXI_Stream}          \
     CONFIG.xdma_axilite_slave                   {false}               \
     CONFIG.axilite_master_en                    {true}                \
-    CONFIG.axilite_master_scale                 {Kilobytes}           \
-    CONFIG.axilite_master_size                  {64}                  \
+    CONFIG.axilite_master_scale                 {Megabytes}           \
+    CONFIG.axilite_master_size                  {1}                   \
     CONFIG.pf0_device_id                        {A502}                \
     CONFIG.vendor_id                            {10EE}                \
     CONFIG.pf0_subsystem_vendor_id              {10EE}                \

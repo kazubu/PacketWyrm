@@ -34,11 +34,13 @@
 import pw_axis_pkg::*;
 
 module pw_flow_table_bram #(
-    parameter int ADDR_W   = 16,
+    parameter int ADDR_W   = 20,
     parameter int DEPTH    = 32,
     parameter int PORTS    = 2,                 // independent generator read ports
-    parameter logic [ADDR_W-1:0] WIN_BASE      = 16'h5000,
-    parameter logic [ADDR_W-1:0] COMMIT_OFFSET = 16'h4FFC
+    parameter logic [ADDR_W-1:0] WIN_BASE    = 20'h2_0000,   // rows: WIN_BASE + row * 640
+    // The commit register is not part of the row window any more: it stays at
+    // its long-standing address in the low register page.
+    parameter logic [ADDR_W-1:0] COMMIT_ADDR = 20'h0_9FFC
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
@@ -91,7 +93,7 @@ module pw_flow_table_bram #(
     end
 
     wire [ADDR_W-1:0]  rel           = wr_addr - WIN_BASE;
-    wire               is_commit_reg = (wr_addr == (WIN_BASE + COMMIT_OFFSET));
+    wire               is_commit_reg = (wr_addr == COMMIT_ADDR);
     wire               is_row        = (wr_addr >= WIN_BASE) &&
                                        (rel < ADDR_W'(DEPTH * PW_FLOW_WROW_BYTES)) &&
                                        !is_commit_reg;

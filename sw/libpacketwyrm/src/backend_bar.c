@@ -74,9 +74,9 @@ struct bar_ctx {
     void          *base;
     size_t         size;
     volatile uint32_t *reg;
-    /* CSR window offset within BAR0: 0 on the legacy 64 KB BAR, or
-     * PWFPGA_CSR_DMA_OFFSET (0x10000) on the DMA build where the XDMA control
-     * registers occupy the low half. Added to every CSR (reg_at) access. */
+    /* CSR window offset within BAR0. Always 0: the AXI-Lite CSR is BAR0 from
+     * offset 0 and the XDMA control registers are BAR1. Kept as a field so
+     * every CSR access and range check goes through one place. */
     uint32_t              csr_off;
     /* When use_vfio is set, the mapping is owned by `vfio` and torn
      * down with pw_vfio_close(); otherwise it came from sysfs mmap. */
@@ -205,12 +205,9 @@ static pw_status bar_flow_write(void *vctx, uint32_t row,
     if (r != PW_OK) return r;
     uint64_t base  = (uint64_t)PWFPGA_WIN_FLOW_TABLE + (uint64_t)row * PWFPGA_FLOW_STRIDE;
     size_t   bytes = (size_t)PWFPGA_FLOW_ROW_USED_WORDS * 4u;
-    /* Keep the write inside the flow-table window: its actual extent (the used
-     * words, NOT the full stride) must not reach the flow-commit register --
-     * which sits in the unused tail of the last row's slot -- nor spill into the
-     * histogram window past it. Checking the real size (not the stride) keeps
-     * the final row (31) usable while still refusing row 32. */
-    if (base + bytes > PWFPGA_REG_FLOW_COMMIT) return PW_E_OUT_OF_RANGE;
+    /* Keep the write inside the flow-table window (it ends where the
+     * histogram window begins). */
+    if (row >= PWFPGA_FLOW_TABLE_ROWS) return PW_E_OUT_OF_RANGE;
     if (!csr_range_ok(c, base, bytes)) return PW_E_OUT_OF_RANGE;
     bar_copy_words(reg_at(c, (uint32_t)base), wire.w, bytes);
     return PW_OK;
@@ -669,17 +666,9 @@ static pw_status bar_backend_attach(void *base, size_t sz,
     /* CSR window offset. On the DMA build (verified on silicon 2026-07-04) the
      * IP exposes TWO 64 KB BARs -- BAR0 = AXI-Lite CSR at offset 0 (UNCHANGED
      * from the legacy build), BAR1 = XDMA control registers -- NOT one 128 KB
-     * split BAR0. So the CSR base does not move: csr_off = 0. (The probe below
-     * still self-selects if a future build ever puts the CSR at +0x10000 in a
-     * single big BAR.) */
+     * split BAR0. So the CSR base does not move: csr_off = 0. (BAR0 is 1 MB
+     * on a wide-map bitstream; the per-flow windows live above 64 KB there.) */
     c->csr_off = 0;
-    if (sz >= (size_t)PWFPGA_CSR_DMA_OFFSET + 0x1000) {
-        volatile uint32_t *b = base;
-        uint32_t at0  = b[PWFPGA_REG_DEVICE_ID / 4];
-        uint32_t athi = b[(PWFPGA_CSR_DMA_OFFSET + PWFPGA_REG_DEVICE_ID) / 4];
-        if ((athi >> 16) == 0xA502u && (at0 >> 16) != 0xA502u)
-            c->csr_off = PWFPGA_CSR_DMA_OFFSET;
-    }
 
     /* Never dereference the mapping before checking it covers what we read: a
      * truncated BAR image (path-backed test file) or an undersized BAR must

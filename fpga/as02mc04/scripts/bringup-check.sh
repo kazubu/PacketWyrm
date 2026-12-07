@@ -4,7 +4,7 @@
 # After programming the Phase 1 bitstream and rescanning the PCIe
 # bus (or warm-rebooting), this script verifies:
 #   1. lspci sees a device with the AS02MC04 vendor / device ID
-#   2. a 64 KB BAR is mapped
+#   2. the CSR BAR is mapped (1 MB on a wide-map bitstream, 64 KB before)
 #   3. the first eight 32-bit words of the CSR BAR contain the
 #      expected identity registers (device_id, version, build_id,
 #      git_hash, capabilities, num_local_ports, ...)
