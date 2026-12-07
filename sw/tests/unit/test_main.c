@@ -1454,9 +1454,11 @@ static void test_header_classify_fold_is_crc32(void) {
     const struct pw_card_program *cp = &prog->per_card[0];
     PW_ASSERT_EQ(cp->n_hash_entries, 1u);
     /* key = {dst c0000202, src c0000201, ports c000c351, 0800, proto 17}:
-     * zlib crc32 = 0x654e971e; first seed 0x9e3779b2 -> (crc * (seed|1)) >> 25. */
+     * zlib crc32 = 0x654e971e; first seed 0x9e3779b2 ->
+     * (crc * (seed|1)) >> (32 - log2 buckets). */
     PW_ASSERT_EQ(cp->hash_seed, 0x9E3779B2u);
-    PW_ASSERT_EQ(cp->hash_entries[0].index, (uint16_t)((0x654E971Eu * 0x9E3779B3u) >> 25));
+    PW_ASSERT_EQ(cp->hash_entries[0].index,
+                 (uint16_t)((0x654E971Eu * 0x9E3779B3u) >> (32u - PWFPGA_HASH_LOG2_DEPTH)));
     PW_ASSERT_EQ(cp->hash_entries[0].way, 0u);
     pw_program_free(prog);
     pw_config_free(cfg);
@@ -1466,7 +1468,7 @@ static void test_header_classify_fold_is_crc32(void) {
  * made the old XOR fold collapse many flows onto one value (the source address
  * and the destination port both carry the flow number, or two addresses do) --
  * must all be placed, each in its own table slot. */
-static void seq_flows_yaml(char *buf, size_t n, int kind) {
+static void seq_flows_yaml(char *buf, size_t n, int kind, int count) {
     size_t o = (size_t)snprintf(buf, n,
         "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
         "cards:\n"
@@ -1474,7 +1476,7 @@ static void seq_flows_yaml(char *buf, size_t n, int kind) {
         "    pci: \"0000:07:00.0\"\n"
         "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
         "flows:\n");
-    for (int i = 0; i < 32 && o < n; i++) {
+    for (int i = 0; i < count && o < n; i++) {
         char src[32], dst[32]; unsigned dport;
         if (kind == 0)      { snprintf(src, sizeof src, "192.0.2.%d", i);     snprintf(dst, sizeof dst, "198.51.100.2"); dport = 1000u + (unsigned)i; }
         else if (kind == 1) { snprintf(src, sizeof src, "10.0.%d.1", i);      snprintf(dst, sizeof dst, "10.1.%d.1", i); dport = 50001u; }
@@ -1486,21 +1488,23 @@ static void seq_flows_yaml(char *buf, size_t n, int kind) {
             "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
             "    ipv4: { src: \"%s\", dst: \"%s\" }\n"
             "    udp:  { src_port: 49152, dst_port: %u }\n"
-            "    traffic: { frame_len: 256, rate_bps: 100000000 }\n",
+            "    traffic: { frame_len: 256, rate_bps: 10000000 }\n",
             i + 1, src, dst, dport);
     }
 }
 static void test_header_classify_sequential_flows(void) {
-    static char yaml[16384];
-    for (int kind = 0; kind < 3; kind++) {
-        seq_flows_yaml(yaml, sizeof yaml, kind);
+    /* 32 flows, and 128 -- the number of checker slots the bitstream has. */
+    static char yaml[65536];
+    for (int kind = 0; kind < 6; kind++) {
+        unsigned count = (kind < 3) ? 32u : 128u;
+        seq_flows_yaml(yaml, sizeof yaml, kind % 3, (int)count);
         struct pw_config *cfg = pw_config_new();
         struct pw_diag d = {0};
         PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
         struct pw_program *prog = pw_program_new();
         PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
         const struct pw_card_program *cp = &prog->per_card[0];
-        PW_ASSERT_EQ(cp->n_hash_entries, 32u);
+        PW_ASSERT_EQ(cp->n_hash_entries, count);
         unsigned char used[PWFPGA_HASH_SLOTS];
         memset(used, 0, sizeof used);
         unsigned clash = 0;
@@ -1958,8 +1962,8 @@ static void test_program_card_tables(void) {
     /* configured rules: WORD0+LFID+LIF (3); disabled tail rules: WORD0 (1). */
     PW_ASSERT_EQ(wc.fc_rule,
                  (uint32_t)cp->n_fc_rules * 3u + (PWFPGA_NUM_RULE - (uint32_t)cp->n_fc_rules));
-    /* HASH_DEPTH bucket invalidations + (if any) mask + seed + per-entry writes. */
-    uint32_t exp_hash = PWFPGA_HASH_DEPTH + (cp->n_hash_entries
+    /* One invalidation per entry slot + (if any) mask + seed + per-entry writes. */
+    uint32_t exp_hash = PWFPGA_HASH_SLOTS + (cp->n_hash_entries
         ? (uint32_t)(PWFPGA_HASH_KEY_WORDS + 1u +
                      cp->n_hash_entries * (PWFPGA_HASH_KEY_WORDS + 1u))
         : 0u);

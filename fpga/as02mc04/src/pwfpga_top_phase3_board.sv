@@ -276,11 +276,13 @@ module pwfpga_top_phase3_board (
     // so the small 16-entry classifier (routable; a wider one is congestion-
     // bound, WNS -1.58 at 32) now only carries non-test rules (PUNT/FORWARD).
     // The flow count is bounded by the checker/generator (NUM_FLOWS), not the
-    // classifier -- 32 measured flows over the SFP+ loopback at loss=0.
+    // classifier. 128 flow slots; the hash exact table is 512 buckets x 2
+    // entries so that 128 header-classified flows can be placed (a bucket
+    // holds two, and a seed that puts no three in one is easy to find).
     pwfpga_top_phase3 #(
         .ADDR_W(ADDR_W), .CAPABILITIES(PW_PHASE3_CAPABILITIES),
-        .NUM_PORTS(2), .NUM_FLOWS(32), .NUM_CLASSIFIER(16), .NUM_HIST_BINS(16),
-        .NUM_CMP(12), .NUM_UDF(2), .NUM_RULE(32), .SLICE_WIN(48), .HASH_DEPTH(128), .HASH_WAYS(1),
+        .NUM_PORTS(2), .NUM_FLOWS(128), .NUM_CLASSIFIER(16), .NUM_HIST_BINS(16),
+        .NUM_CMP(12), .NUM_UDF(2), .NUM_RULE(32), .SLICE_WIN(48), .HASH_DEPTH(512), .HASH_WAYS(2),
         .SAF_DEPTH_BEATS(2048)   // 16 KB per-ingress forward/punt SAF for jumbo (MTU 9000)
     ) u_dp (
         .clk(dp_clk), .rst_n(dp_aresetn),
