@@ -26,7 +26,14 @@ module tb_flow_table_bram;
     logic [ADDR_W-1:0] wr_addr;
     logic [31:0]       wr_data;
 
+    logic [IW-1:0]    s_addr [PORTS*2];
+    pw_flow_sched_t   s_out  [PORTS*2];
+    logic [DEPTH-1:0] s_mine [PORTS];
+    // The table no longer exports every scheduling descriptor at once; rebuild
+    // that view from its RAM + valid bits for the checks below.
     pw_flow_sched_t sched [DEPTH];
+    always_comb for (int s = 0; s < DEPTH; s++)
+        sched[s] = dut.s_valid[s] ? pw_flow_sched_t'(dut.smem[s]) : '0;
     logic [IW-1:0]  rd_addr [PORTS];
     pw_flow_desc_t  rd_desc [PORTS];
     logic [IW+PW_FLOW_BEAT_AW-1:0] t_addr [PORTS];
@@ -42,7 +49,7 @@ module tb_flow_table_bram;
     ) dut (
         .clk(clk), .rst_n(rst_n),
         .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
-        .flow_sched_o(sched),
+        .sched_addr_i(s_addr), .sched_o(s_out), .mine_o(s_mine),
         .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
         .tmpl_addr_i(t_addr), .tmpl_en_i(t_en), .tmpl_o(t_out),
         .tmpl_bank_i(t_bank), .row_bank_o(row_bank),
@@ -180,6 +187,26 @@ module tb_flow_table_bram;
         commit();
         chk("sched[31].valid", sched[DEPTH-1].valid, 1);
         chkb("sched[31] == host row", sched[DEPTH-1] === pw_flow_sched_unpack(pw_sim_desc_words(w31), 1'b1));
+        // The generator-facing view: every read port returns the addressed
+        // slot's descriptor (all-zero for a slot that is not valid), and mine_o
+        // marks exactly the valid slots of each egress port.
+        begin
+            automatic bit rd_ok = 1'b1, mine_ok = 1'b1;
+            automatic int n_valid = 0;
+            for (int a = 0; a < DEPTH; a++) begin
+                for (int q = 0; q < PORTS*2; q++) s_addr[q] = IW'((a + q * 7) % DEPTH);
+                #1;
+                for (int q = 0; q < PORTS*2; q++)
+                    if (s_out[q] !== sched[(a + q * 7) % DEPTH]) rd_ok = 1'b0;
+            end
+            for (int s = 0; s < DEPTH; s++) begin
+                if (sched[s].valid) n_valid++;
+                for (int q = 0; q < PORTS; q++)
+                    if (s_mine[q][s] !== (sched[s].valid && (sched[s].egress == 4'(q)))) mine_ok = 1'b0;
+            end
+            chkb("sched read ports return the addressed slot", rd_ok);
+            chkb("mine_o marks the valid slots of each port", mine_ok && n_valid >= 2);
+        end
         chk_template("port0 slot31", 0, DEPTH-1, w31);
         chk("row 1 unaffected", sched[1].valid, 1);
 

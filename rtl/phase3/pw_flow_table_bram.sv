@@ -8,12 +8,19 @@
 //     CSR write at offset N*640 + w*4.
 //   * On commit, a word-serial walk reads the staging RAM (one word per cycle)
 //     and routes each word: descriptor words are collected and, at the end of
-//     the row, written to a per-egress-port descriptor RAM plus the per-slot
-//     SCHEDULING descriptor flip-flops; template words are collected five at a
-//     time and written as one {SEL, M, T} beat into a per-port template RAM.
-//   * Each generator schedules from flow_sched_o[] (all slots, every cycle),
-//     reads the picked slot's descriptor (rd_addr_i -> rd_desc_o, 1 cycle) and
-//     streams the template beats (tmpl_addr_i / tmpl_en_i -> tmpl_o, 1 cycle).
+//     the row, written to a per-egress-port descriptor RAM plus the SCHEDULING
+//     descriptor RAM; template words are collected five at a time and written
+//     as one {SEL, M, T} beat into a per-port template RAM.
+//   * Each generator knows which slots are its own from mine_o (one bit per
+//     slot), reads scheduling descriptors at two addresses of its choice
+//     (sched_addr_i -> sched_o, combinational), reads the picked slot's
+//     descriptor (rd_addr_i -> rd_desc_o, 1 cycle) and streams the template
+//     beats (tmpl_addr_i / tmpl_en_i -> tmpl_o, 1 cycle).
+//
+// The scheduling descriptors are in a small distributed RAM, not per-slot
+// flip-flops; only each slot's valid bit and egress port stay in flip-flops
+// (they must reset, and every generator needs all of them at once to know its
+// slots). A slot whose valid bit is clear reads as an all-zero descriptor.
 //
 // A row is live only if its valid bit is set, it carries the row magic, and it
 // was written COMPLETELY since the last reset: block RAM keeps its contents
@@ -49,8 +56,12 @@ module pw_flow_table_bram #(
     input  wire [ADDR_W-1:0]     wr_addr,
     input  wire [31:0]           wr_data,
 
-    // Compact per-slot scheduling descriptors (registered; all slots).
-    output pw_flow_sched_t       flow_sched_o [DEPTH],
+    // Scheduling descriptors: two combinational read ports per generator
+    // (ports 2p and 2p+1 belong to generator p), and per generator one bit per
+    // slot: the slot is valid and targets that generator's egress port.
+    input  wire  [$clog2(DEPTH)-1:0] sched_addr_i [PORTS*2],
+    output pw_flow_sched_t           sched_o      [PORTS*2],
+    output logic [DEPTH-1:0]         mine_o       [PORTS],
 
     // Per-generator descriptor read port (registered, 1-cycle latency).
     input  wire  [$clog2(DEPTH)-1:0] rd_addr_i [PORTS],
@@ -218,13 +229,29 @@ module pw_flow_table_bram #(
         if (wr_en && is_row) stg[wword] <= wr_data;
     end
 
-    // --- scheduling descriptor (registered) ----------------------------------
+    // --- scheduling descriptors ------------------------------------------------
+    localparam int SCHW = $bits(pw_flow_sched_t);
+    wire pw_flow_sched_t wsched = pw_flow_sched_unpack(desc_acc, row_written[row_idx]);
+    logic [SCHW-1:0]  smem [DEPTH];
+    logic [DEPTH-1:0] s_valid;
+    logic [3:0]       s_egress [DEPTH];
+    always_ff @(posedge clk)
+        if (row_done) smem[row_idx] <= wsched;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            for (int s = 0; s < DEPTH; s++) flow_sched_o[s] <= '0;
+            s_valid <= '0;
+            for (int s = 0; s < DEPTH; s++) s_egress[s] <= '0;
         end else if (row_done) begin
-            flow_sched_o[row_idx] <= pw_flow_sched_unpack(desc_acc, row_written[row_idx]);
+            s_valid[row_idx]  <= wsched.valid;
+            s_egress[row_idx] <= wsched.egress;
         end
+    end
+    always_comb begin
+        for (int q = 0; q < PORTS*2; q++)
+            sched_o[q] = s_valid[sched_addr_i[q]] ? pw_flow_sched_t'(smem[sched_addr_i[q]]) : '0;
+        for (int p = 0; p < PORTS; p++)
+            for (int s = 0; s < DEPTH; s++)
+                mine_o[p][s] = s_valid[s] && (s_egress[s] == 4'(p));
     end
 
     // --- per-port descriptor + template RAMs ----------------------------------

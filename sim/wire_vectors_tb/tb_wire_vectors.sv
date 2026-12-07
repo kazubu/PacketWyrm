@@ -72,7 +72,14 @@ module tb_wire_vectors;
     logic                          fwen;
     logic [ADDR_W-1:0]             fwaddr;
     logic [31:0]                   fwdata;
-    pw_flow_sched_t                ft_sched [NUM_FLOWS];
+    logic [$clog2(NUM_FLOWS)-1:0]  ft_saddr [VEC_FLOWS*2];
+    pw_flow_sched_t                ft_sout  [VEC_FLOWS*2];
+    logic [NUM_FLOWS-1:0]          ft_mine  [VEC_FLOWS];
+    // The table no longer exports every scheduling descriptor at once; rebuild
+    // that view from its RAM + valid bits for the checks below.
+    pw_flow_sched_t ft_sched [NUM_FLOWS];
+    always_comb for (int s = 0; s < NUM_FLOWS; s++)
+        ft_sched[s] = u_ft.s_valid[s] ? pw_flow_sched_t'(u_ft.smem[s]) : '0;
     logic [$clog2(NUM_FLOWS)-1:0]  ft_rd_addr [VEC_FLOWS];
     pw_flow_desc_t                 ft_rd_desc [VEC_FLOWS];
     logic [TAW-1:0]                ft_taddr   [VEC_FLOWS];
@@ -86,7 +93,8 @@ module tb_wire_vectors;
     ) u_ft (
         .clk(clk), .rst_n(rst_n),
         .wr_en(fwen), .wr_addr(fwaddr), .wr_data(fwdata),
-        .flow_sched_o(ft_sched), .rd_addr_i(ft_rd_addr), .rd_desc_o(ft_rd_desc),
+        .sched_addr_i(ft_saddr), .sched_o(ft_sout), .mine_o(ft_mine),
+        .rd_addr_i(ft_rd_addr), .rd_desc_o(ft_rd_desc),
         .tmpl_addr_i(ft_taddr), .tmpl_en_i(ft_ten), .tmpl_o(ft_tmpl),
         .tmpl_bank_i(ft_tbank), .row_bank_o(ft_row_bank),
         .commit_pulse_o()
@@ -101,7 +109,8 @@ module tb_wire_vectors;
         for (genvar g = 0; g < VEC_FLOWS; g++) begin : g_gen
             pw_flow_gen_multi #(.EGRESS_PORT(g), .NUM_SLOTS(NUM_FLOWS)) u_gen (
                 .clk(clk), .rst_n(rst_n), .timestamp_i(VEC_TS),
-                .flow_sched_i(ft_sched),
+                .mine_i(ft_mine[g]), .sched_scan_addr_o(ft_saddr[2*g]), .sched_scan_i(ft_sout[2*g]),
+                .sched_pick_addr_o(ft_saddr[2*g+1]), .sched_pick_i(ft_sout[2*g+1]),
                 .rd_addr_o(ft_rd_addr[g]), .rd_desc_i(ft_rd_desc[g]),
                 .tmpl_addr_o(ft_taddr[g]), .tmpl_en_o(ft_ten[g]), .tmpl_i(ft_tmpl[g]),
                 .row_bank_i(ft_row_bank), .tmpl_bank_o(ft_tbank[g]),

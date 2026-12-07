@@ -81,9 +81,14 @@ module tb_flow_sched;
 
     // ---- device under test -----------------------------------------------------------
     logic dut_tv, dut_tl;
+    logic [SW-1:0] tbsa_0, tbpa_0;
+    logic [SLOTS-1:0] tbm_0;
+    always_comb for (int s = 0; s < SLOTS; s++) tbm_0[s] = f_sched[s].valid && (f_sched[s].egress == 4'd0);
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS), .HOT(HOT)) u_dut (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
-        .flow_sched_i(f_sched), .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
+        .mine_i(tbm_0), .sched_scan_addr_o(tbsa_0), .sched_scan_i(f_sched[tbsa_0]),
+        .sched_pick_addr_o(tbpa_0), .sched_pick_i(f_sched[tbpa_0]),
+        .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
         .tmpl_addr_o(dut_taddr), .tmpl_en_o(dut_ten), .tmpl_i(dut_tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),
