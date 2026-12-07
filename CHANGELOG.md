@@ -46,7 +46,8 @@ re-commits and of `8da17a8`: all four combinations of the `84b77cc` / `8da17a8`
 bitstream and library show it (5–13 of 24 runs each, always one flow, always by
 one, always in this direction), it appears with zero re-commits (7 of 24), and
 never when the clear is issued while the flows are stopped (0 of 24 with 2,000
-re-commits). Once present the difference does not grow. In the RTL the
+re-commits on either bitstream; 0 of 4 each with 32-flow and 128-flow
+configurations on `8da17a8`). Once present the difference does not grow. In the RTL the
 transmit counters clear in the cycle of the clear, while the RX checker walks
 its record RAM (`NUM_FLOWS` + 1 cycles) and drops events during the walk, and
 the latency histogram does the same over `NUM_FLOWS` × 16 cycles: at 128 flows
