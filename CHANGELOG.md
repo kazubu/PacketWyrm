@@ -32,7 +32,22 @@ post-route, one run each:
 15,600 LUT and 81.5 block RAM tiles; the block RAM is mostly the two template
 banks per flow in the flow table. Timing is met with +0.013 ns, on generator 0
 `pick_qq` → the `sl_mem` write enable; that write is registered in the commit
-after `84b77cc` (**not synthesized**).
+after it. That version (`8da17a8`, build_id `0x6b166d31`) is **measured and on
+hardware**: WNS +0.139 ns (flow-table staging RAM → `beat_acc`), the `sl_mem`
+write enable has +2.4 ns or more, total LUT 106,313 (65.33%), FF 86,008, 281
+block RAM tiles. With it `flow_commit()` takes 255–306 µs again, the matrix
+flow that had lost its first frames reads from the first frame, and rates,
+bursts, line rate and the 128-flow tests match `84b77cc` (no flow more than
+100 ppm slower).
+
+**Open:** in the test that re-commits two configurations 2,000 times under
+traffic, `8da17a8` sometimes ends with one flow at tx = rx + 1 (4 of 11 runs
+with 4 flows, 1 of 2 with 32, 0 of 1 with 128; never without re-commits). The
+MAC transmit count equals the tx counters, loss / duplicate / reorder and
+unmatched are 0. Earlier images showed a one-frame difference in this test in
+the other direction (rx = tx + 1). Which of the two changes in `8da17a8` (the
+registered `sl_mem` write, the shorter commit wait) is involved, and which
+frame is not counted, has not been established.
 
 On hardware with 128 flows: `classify: map` 64 + 64 flows in both directions,
 `classify: header` 128 flows, and a 96-flow mix all end with tx = rx and no
@@ -50,9 +65,10 @@ Observed and not changed:
 - The shortest interval of a `burst_size: 1` flow after waiting for the port is
   335 ticks (352 with 32 slots): the kept-token allowance is one scan period,
   which is now up to 128 cycles.
-- With `test start`, 60 of 128 flows had a histogram total one below the
-  received count; with `flow start` all match. `test start` clears statistics
-  after generation has begun. Not checked on a 32-flow image.
+- With `test start`, histogram totals fall short of the received count by one
+  or two frames in many flows (60 of 128; all 32 of a 32-flow configuration,
+  so not a consequence of 128 flows); with `flow start` all match. `test
+  start` clears statistics after generation has begun.
 
 One regression test failed and is addressed below: a byte-for-byte matrix flow
 (`ip-sweep-60-1518-131`) lost its first 8–9 frames to the reading tool, which
@@ -69,8 +85,8 @@ reports another geometry (register `0x0028`). Capabilities are unchanged
 
 - Board top: `NUM_FLOWS` 32 → 128, `HASH_DEPTH` / `HASH_WAYS` 128 / 1 → 512 / 2.
 - Host: hash geometry constants follow. The wait after a flow commit is now
-  the commit walk of the card's row count plus half (128 rows: about 205 µs;
-  32 rows: about 51 µs) instead of a fixed time. **Not run on hardware.**
+  the commit walk of the card's row count plus half (128 rows: about 215 µs)
+  instead of a fixed time.
 - Unit test: 128 header-classified flows of three numbering shapes are placed,
   each in its own table slot.
 
