@@ -140,10 +140,17 @@ module pw_test_rx_checker_bram #(
         return b;
     endfunction
 
-    // ---- clear walk: BRAM has no async reset, so walk it writing blanks ----
-    logic            clearing;
-    logic [AW:0]     clear_idx;
-    wire             clear_busy = clearing;
+    // ---- clear ----
+    // A block RAM cannot be blanked in one cycle, so every flow has a flag:
+    // set for all flows by reset and by clear_i, it makes the flow's record
+    // read as blank_rec() -- to the event path and to the snapshot port --
+    // until the flow's next event writes the RAM word. To the outside this is
+    // the same as blanking every record in the cycle of the clear, and no
+    // event is dropped for it: an event whose update is being computed in the
+    // cycle of the clear (stage 2) belongs to before the clear and is wiped
+    // with the rest; every later one is counted from blank.
+    logic [NUM_FLOWS-1:0] blank;
+    logic                 b_blank_q;      // the snapshot read addressed a blank flow
 
     // ---- stage 0: event decode + issue port-A read ----
     // A classified TEST_RX frame is counted whether or not it carries a
@@ -200,31 +207,15 @@ module pw_test_rx_checker_bram #(
             byp2_q <= e2_valid && (e2_idx == result_i.local_flow_id[AW-1:0]);
         end
     end
-    // The clear walk goes through the same one-cycle delay as the events, so an
-    // event accepted just before a clear (in stage 2 when the walk starts) and
-    // the walk's first write never want the write port in the same cycle.
-    logic                          cw_we_q;
-    logic [AW-1:0]                 cw_addr_q;
 
     always_comb begin
-        // Port-A read address: during a clear walk none (clear owns writes);
-        // otherwise the incoming event's flow index.
+        // Port-A read address: the incoming event's flow index.
         a_raddr = result_i.local_flow_id[AW-1:0];
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             s1_valid <= 1'b0;
-            clearing <= 1'b1;     // clear once after reset to seed min = FFFF
-            clear_idx <= '0;
-        end else if (clear_i && !clearing) begin
-            s1_valid <= 1'b0;
-            clearing <= 1'b1;
-            clear_idx <= '0;
-        end else if (clearing) begin
-            s1_valid <= 1'b0;     // drop events while clearing
-            if (clear_idx == NUM_FLOWS[AW:0]) clearing <= 1'b0;
-            else clear_idx <= clear_idx + 1'b1;
         end else begin
             // Corrected cross-card latency can go slightly NEGATIVE (over-
             // correction within the inter-card sync residual) or, on a misconfig,
@@ -264,12 +255,7 @@ module pw_test_rx_checker_bram #(
         a_we = 1'b0; a_waddr = e2_idx; a_wdata = '0;
         lost_inc = 1'b0;
 
-        if (!e2_valid) begin
-            // no event to update: the (delayed) clear walk may use the port
-            a_we    = cw_we_q;
-            a_waddr = cw_addr_q;
-            a_wdata = blank_rec();
-        end else begin
+        if (e2_valid) begin
             rec    = rec2;
             exp    = rec[OFF_EXP  +: 64];
             seen   = rec[OFF_SEEN];
@@ -333,13 +319,14 @@ module pw_test_rx_checker_bram #(
         a_rd_q <= mem[a_raddr];
         b_rd_q <= mem[rd_addr_i];
     end
+    wire [REC_W-1:0] b_rec = b_blank_q ? blank_rec() : b_rd_q;
 
     // stage-2, forwarding and histogram-event registers
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             e2_valid <= 1'b0; e2_is_test <= 1'b0; e2_idx <= '0; e2_seq <= '0; e2_lat <= '0;
             e2_bytelen <= '0; e2_bucket <= '0; rec2 <= '0; w_rec <= '0;
-            cw_we_q <= 1'b0; cw_addr_q <= '0;
+            blank <= '1; b_blank_q <= 1'b1;
             hist_ev_o <= 1'b0; hist_flow_o <= '0; hist_bucket_o <= '0;
             rd_valid_o <= 1'b0; lost_event_o <= 1'b0;
         end else begin
@@ -351,36 +338,48 @@ module pw_test_rx_checker_bram #(
             e2_lat     <= s1_lat;
             e2_bytelen <= s1_bytelen;
             e2_bucket  <= s1_bucket;
-            rec2       <= byp1_q ? nr : byp2_q ? w_rec : a_rd_q;
-            if (e2_valid) w_rec <= nr;
-            // the clear walk, one cycle behind the walk counter
-            cw_we_q    <= clearing && (clear_idx < NUM_FLOWS[AW:0]);
-            cw_addr_q  <= clear_idx[AW-1:0];
+            // The record the stage-1 event will update: forwarded from the one
+            // or two events before it, else the RAM word -- or blank if the
+            // flow has not been written since the last clear. In the cycle of
+            // a clear everything before it is void: the stage-1 event starts
+            // from blank, and w_rec (what a later event may be forwarded) is
+            // blank too.
+            rec2       <= clear_i ? blank_rec()
+                        : byp1_q  ? nr
+                        : byp2_q  ? w_rec
+                        : blank[s1_idx] ? blank_rec() : a_rd_q;
+            if (clear_i)       w_rec <= blank_rec();
+            else if (e2_valid) w_rec <= nr;
+            // blank flags: a written flow is no longer blank; a clear blanks all
+            if (e2_valid) blank[e2_idx] <= 1'b0;
+            if (clear_i)  blank <= '1;
+            b_blank_q  <= clear_i || blank[rd_addr_i];
             // histogram event one cycle behind the update, mirroring the event.
             // Only test frames carry a latency, so non-test frames don't bin.
-            hist_ev_o     <= e2_valid && e2_is_test;
+            // The event updated in the cycle of a clear is void (see above).
+            hist_ev_o     <= e2_valid && e2_is_test && !clear_i;
             hist_flow_o   <= 16'(e2_idx);
             hist_bucket_o <= 16'(e2_bucket);
             rd_valid_o    <= rd_en_i;
-            lost_event_o  <= e2_valid && e2_is_test && lost_inc;
+            lost_event_o  <= e2_valid && e2_is_test && lost_inc && !clear_i;
         end
     end
 
     // ---- snapshot read outputs (port B, registered) ----
     always_comb begin
-        rd_rx_frames_o    = b_rd_q[OFF_RXF  +: 64];
-        rd_rx_bytes_o     = b_rd_q[OFF_RXB  +: 64];
-        rd_lost_o         = b_rd_q[OFF_LOST +: 64];
-        rd_duplicate_o    = b_rd_q[OFF_DUP  +: 64];
-        rd_out_of_order_o = b_rd_q[OFF_OOO  +: 64];
-        rd_last_seq_o     = b_rd_q[OFF_LAST +: 64];
-        rd_sum_latency_o  = b_rd_q[OFF_SUML +: 64];
-        rd_sample_count_o = b_rd_q[OFF_SAMP +: 64];
-        rd_jitter_sum_o   = b_rd_q[OFF_JSUM +: 64];
-        rd_min_latency_o  = {32'h0, b_rd_q[OFF_MINL +: 32]};
-        rd_max_latency_o  = {32'h0, b_rd_q[OFF_MAXL +: 32]};
-        rd_jitter_min_o   = {32'h0, b_rd_q[OFF_JMIN +: 32]};
-        rd_jitter_max_o   = {32'h0, b_rd_q[OFF_JMAX +: 32]};
+        rd_rx_frames_o    = b_rec[OFF_RXF  +: 64];
+        rd_rx_bytes_o     = b_rec[OFF_RXB  +: 64];
+        rd_lost_o         = b_rec[OFF_LOST +: 64];
+        rd_duplicate_o    = b_rec[OFF_DUP  +: 64];
+        rd_out_of_order_o = b_rec[OFF_OOO  +: 64];
+        rd_last_seq_o     = b_rec[OFF_LAST +: 64];
+        rd_sum_latency_o  = b_rec[OFF_SUML +: 64];
+        rd_sample_count_o = b_rec[OFF_SAMP +: 64];
+        rd_jitter_sum_o   = b_rec[OFF_JSUM +: 64];
+        rd_min_latency_o  = {32'h0, b_rec[OFF_MINL +: 32]};
+        rd_max_latency_o  = {32'h0, b_rec[OFF_MAXL +: 32]};
+        rd_jitter_min_o   = {32'h0, b_rec[OFF_JMIN +: 32]};
+        rd_jitter_max_o   = {32'h0, b_rec[OFF_JMAX +: 32]};
     end
 
 endmodule
