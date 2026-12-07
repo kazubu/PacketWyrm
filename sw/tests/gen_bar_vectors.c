@@ -1,6 +1,6 @@
 /* Vector generator for the C-side <-> RTL-side wire-format check.
  *
- * Opens a 64 KB tmpfs file as a synthetic BAR0, runs the real
+ * Opens a tmpfs file (the size of the window map) as a synthetic BAR0, runs the real
  * pw_bar_backend ops to program a set of known flows, then dumps
  *
  *   <out.hex>     the BAR image as a Verilog $readmemh-friendly hex file
@@ -35,7 +35,7 @@
 #include "packetwyrm/packetwyrm.h"
 #include "packetwyrm/flow_template.h"
 
-#define BAR_SIZE 65536u
+#define BAR_SIZE ((uint32_t)PWFPGA_WIN_END)
 
 /* Must match sim/wire_vectors_tb/tb_wire_vectors.sv. */
 #define VEC_FLOWS  5

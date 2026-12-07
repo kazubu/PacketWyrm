@@ -72,19 +72,26 @@ enum {
      * computes lat = (rx_wire_ts + corr[slot]) - tx_ts PER FLOW, so a single RX
      * card can mix same-card flows (corr 0) and cross-card flows from different
      * TX cards (each its own inter-card offset). The daemon servo writes these.
-     * Replaces the Stage-1 single global correction (0x0144/0x0148). */
-    PWFPGA_REG_LAT_CORRECTION_BASE  = 0x0180,   /* .. 0x0180 + NUM_FLOWS*8 */
+     * Replaces the Stage-1 single global correction (0x0144/0x0148).
+     * Lives above 64 KB (wide map, PWFPGA_CAP_WIDE_MAP): 8 B per flow. */
+    PWFPGA_REG_LAT_CORRECTION_BASE  = 0x10000,  /* .. 0x10000 + NUM_FLOWS*8 */
 
     /* NOTE: 0x0200..0x03FF was an early per-port control/status placeholder
      * that pw_csr_full never implemented (per-port status + stats are surfaced
-     * through the stats-snapshot window at 0xC000). The low half (0x0200..
+     * through the stats-snapshot window). The low half (0x0200..
      * 0x02FF) now holds the generic slice-classifier windows (below);
      * 0x0300..0x03FF stays reserved. */
 
-    /* Wide map for 64 flows / 64 classifier rows. Commit-bearing
-     * windows are 16 KB apart (8 KB data + commit reg above it); the
-     * live-read histogram gets 8 KB. Fills the 64 KB BAR; the former
-     * SLOW_RX/TX placeholders (0x8000/0x9000) are reclaimed. */
+    /* Wide map (PWFPGA_CAP_WIDE_MAP): BAR0 is 1 MB. The low 64 KB keeps the
+     * registers and the fixed-size windows (flow-id map, SPI, classifier,
+     * hash mask/seed) plus the commit/trigger registers at their historical
+     * addresses (0x9FFC, 0xFFF4..0xFFFC). Every window whose size grows with
+     * the flow count sits above 64 KB with room for several hundred flows:
+     *   0x1_0000 latency correction   8 B/flow
+     *   0x2_0000 flow table         640 B/row   (up to 0x5_FFFF: 409 rows)
+     *   0x6_0000 histogram          128 B/flow  (64 KB: 512 flows)
+     *   0x7_0000 stats snapshot     ports @+0, flows @+0x100, 128 B/flow
+     *   0x8_0000 hash exact table    64 B/slot  (128 KB: 2048 slots) */
     /* TEST_RX flow-id map: 256 entries x 4 B = 0x0400..0x07FF (between the
      * identity regs and the SPI window). entry[flow_id] at base + flow_id*4,
      * data = {[31] valid, [15:0] local_flow_id}. A test frame's test_flow_id
@@ -107,10 +114,11 @@ enum {
      * @+0x18 (commit). Indexed by the SW-computed bucket. seed reg just below. */
     PWFPGA_WIN_HASH_MASK            = 0x2F00,  /* 11 words: global key mask */
     PWFPGA_REG_HASH_SEED            = 0x2FFC,
-    PWFPGA_WIN_FC_HASH              = 0x3000,  /* HASH_DEPTH x 64 B (0x3000..0x4FFF) */
-    PWFPGA_WIN_FLOW_TABLE           = 0x5000,  /* 0x5000..0x9FFF (32 x 640 B template rows) */
-    PWFPGA_WIN_HISTOGRAM            = 0xA000,  /* 0xA000..0xBFFF (8 KB) */
-    PWFPGA_WIN_STATS_SNAPSHOT       = 0xC000,  /* 0xC000..0xFFFF */
+    PWFPGA_WIN_FLOW_TABLE           = 0x20000, /* 0x2_0000..0x5_FFFF (640 B template rows) */
+    PWFPGA_WIN_HISTOGRAM            = 0x60000, /* 0x6_0000..0x6_FFFF */
+    PWFPGA_WIN_STATS_SNAPSHOT       = 0x70000, /* 0x7_0000..0x7_FFFF */
+    PWFPGA_WIN_FC_HASH              = 0x80000, /* 0x8_0000..0x9_FFFF (slots x 64 B) */
+    PWFPGA_WIN_END                  = 0xA0000, /* first address above the last window */
 };
 
 /* LEGACY alias: the parallel pw_classifier is retired (replaced by the field+UDF
@@ -139,10 +147,10 @@ enum {
  * control word @+0x2C {[31] valid, [lfw-1:0] local_flow_id} commits. A GLOBAL
  * key mask (PWFPGA_WIN_HASH_MASK, 11 words) is ANDed in before hashing + verify
  * -- mask out a field/bits the generator randomizes so the flow still classes. */
-#define PWFPGA_HASH_DEPTH          128u   /* buckets */
-#define PWFPGA_HASH_WAYS           1u     /* entries per bucket (power of two) */
+#define PWFPGA_HASH_DEPTH          512u   /* buckets */
+#define PWFPGA_HASH_WAYS           2u     /* entries per bucket (power of two) */
 #define PWFPGA_HASH_SLOTS          (PWFPGA_HASH_DEPTH * PWFPGA_HASH_WAYS)
-#define PWFPGA_HASH_WINDOW_SLOTS   128u   /* 0x3000..0x4FFF holds 128 x 64 B */
+#define PWFPGA_HASH_WINDOW_SLOTS   2048u  /* 0x8_0000..0x9_FFFF holds 2048 x 64 B */
 #define PWFPGA_HASH_KEY_WORDS      11u
 /* An entry's slot in the window: bucket * WAYS + way. */
 #define PWFPGA_HASH_SLOT(bucket, way)    ((bucket) * PWFPGA_HASH_WAYS + (way))
@@ -155,7 +163,7 @@ enum {
 #define PWFPGA_HASH_GEOM_LOG2_DEPTH(g)   ((g) & 0xFFu)
 #define PWFPGA_HASH_GEOM_WAYS(g)         (((g) >> 8) & 0xFFu)
 #define PWFPGA_HASH_GEOM_FOLD(g)         (((g) >> 16) & 0xFFu)
-#define PWFPGA_HASH_LOG2_DEPTH           7u   /* log2(PWFPGA_HASH_DEPTH) */
+#define PWFPGA_HASH_LOG2_DEPTH           9u   /* log2(PWFPGA_HASH_DEPTH) */
 #define PWFPGA_HASH_GEOM_EXPECTED \
     ((PWFPGA_HASH_FOLD_CRC32 << 16) | (PWFPGA_HASH_WAYS << 8) | PWFPGA_HASH_LOG2_DEPTH)
 #define PWFPGA_HASH_MASK_WORD(base, w)   ((base) + (w) * 4u)
@@ -256,7 +264,7 @@ enum {
     PWFPGA_CAP_HAS_MIRROR         = 1u << 5,
     PWFPGA_CAP_HAS_PUNT           = 1u << 6,  /* slow-path RX/TX windows */
     /* The flow table takes host-built TEMPLATE rows (struct pwfpga_flow_row,
-     * 640 B at PWFPGA_WIN_FLOW_TABLE = 0x5000) instead of the structured
+     * 640 B at PWFPGA_WIN_FLOW_TABLE) instead of the structured
      * 256-byte pwfpga_flow_config rows at 0x6000. A bitstream without this bit
      * decodes the old layout and MUST NOT be programmed by this library (and a
      * bitstream with it ignores old-layout rows: no row magic -> never valid). */
@@ -266,6 +274,11 @@ enum {
      * bit XOR-folds the key: this library would compute different buckets, so
      * it MUST NOT program header-classified flows into it. */
     PWFPGA_CAP_HASH_GEOM          = 1u << 8,
+    /* BAR0 is 1 MB and the per-flow windows (latency correction, flow table,
+     * histogram, stats snapshot, hash table) sit above 64 KB -- see the window
+     * map. A bitstream without this bit has a 64 KB BAR with those windows at
+     * their old low addresses and MUST NOT be programmed by this library. */
+    PWFPGA_CAP_WIDE_MAP           = 1u << 9,
 };
 
 /* Classifier actions. */
@@ -654,9 +667,7 @@ struct pwfpga_test_hdr {
  *         -- UNCHANGED from the legacy (non-DMA) build; the CSR did NOT move.
  *   BAR1  XDMA DMA/SGDMA control registers (this block).
  * So the backend maps BAR0 for CSR (offset 0, csr_off=0) and BAR1 for the XDMA
- * engine. PWFPGA_CSR_DMA_OFFSET below is retained only as a fallback for a
- * hypothetical future single-big-BAR build (the backend probes DEVICE_ID at 0
- * and at that offset and self-selects); on THIS build it is unused (csr_off=0).
+ * engine. (BAR0 is 1 MB on a PWFPGA_CAP_WIDE_MAP bitstream, 64 KB before.)
  *
  * NB (HW bring-up, done): the XDMA control-register bit positions + completion
  * semantics were confirmed on silicon -- the single-descriptor completed-count
@@ -675,11 +686,6 @@ struct pwfpga_test_hdr {
  *   bytes 5-6  byte_len (LE) -- frame length, SAF-measured in the dp domain
  *   byte  7    reserved (0)
  * Inject header (host->card): byte 0 = egress port; the engine strips it. */
-
-/* CSR-window offset for a hypothetical future single-big-BAR layout where the
- * CSR sits in the upper half (the backend probes + self-selects). On the current
- * two-BAR DMA build the CSR is BAR0 offset 0, so this is unused (csr_off=0). */
-#define PWFPGA_CSR_DMA_OFFSET   0x10000u
 
 /* XDMA register targets (each block is 0x1000; PG195 Table "PCIe DMA reg space").
  * Single H2C + single C2H channel on this build (H2C/C2H_XDMA_CHNL=0x0F). */
@@ -779,11 +785,11 @@ struct pwfpga_xdma_poll_wb {
  *     row N data:     PWFPGA_WIN_CLASSIFIER + N * PWFPGA_CLASSIFIER_STRIDE
  *     commit:         PWFPGA_REG_CLASSIFIER_COMMIT
  *
- *   flow window 0x2000..0x2FFF
+ *   flow window
  *     row N data:     PWFPGA_WIN_FLOW_TABLE + N * PWFPGA_FLOW_STRIDE
  *     commit:         PWFPGA_REG_FLOW_COMMIT
  *
- *   stats snapshot window 0x3000..0x3FFF
+ *   stats snapshot window
  *     trigger:        PWFPGA_REG_STATS_SNAPSHOT_TRIGGER (write 1)
  *     port[N] block:  PWFPGA_WIN_STATS_SNAPSHOT + N * PWFPGA_PORT_STATS_STRIDE
  *     flow[N] block:  PWFPGA_WIN_STATS_SNAPSHOT + PWFPGA_FLOW_STATS_BASE +
@@ -805,35 +811,27 @@ struct pwfpga_xdma_poll_wb {
  * address before its stride would carry the access OUT of its own window and
  * alias the neighbouring one (which is still inside the BAR, so a bare
  * "within BAR" bound would not catch it). Derived from the window map above:
- *  - flow-table rows fill the window (0x5000) up to the histogram window
- *    (0xA000): 32 stride slots of 640 B. The flow-commit register is the LAST
- *    dword of row 31's slot (0x9FFC); a row only occupies its first
- *    PWFPGA_FLOW_ROW_USED_WORDS dwords, so all 32 rows are usable.
- *  - histogram slots end where the stats-snapshot window begins (0xC000);
- *  - flow-stats slots (inside the snapshot window, above the port blocks) end
- *    at the window's control registers (DP_RESET at window + 0x3FF4).
- * These are defensive ceilings; the operational count is card_info's
- * num_local_flows (<= these). */
+ * each window ends where the next one begins. These are defensive ceilings;
+ * the operational count is card_info's num_local_flows (<= these). */
 #define PWFPGA_FLOW_TABLE_ROWS \
     ((PWFPGA_WIN_HISTOGRAM - PWFPGA_WIN_FLOW_TABLE) / PWFPGA_FLOW_STRIDE)
 #define PWFPGA_FLOW_HIST_SLOTS \
     ((PWFPGA_WIN_STATS_SNAPSHOT - PWFPGA_WIN_HISTOGRAM) / PWFPGA_FLOW_HIST_STRIDE)
 #define PWFPGA_FLOW_STATS_SLOTS \
-    ((PWFPGA_REG_DP_RESET - (PWFPGA_WIN_STATS_SNAPSHOT + PWFPGA_FLOW_STATS_BASE)) \
+    ((PWFPGA_WIN_FC_HASH - (PWFPGA_WIN_STATS_SNAPSHOT + PWFPGA_FLOW_STATS_BASE)) \
      / PWFPGA_FLOW_STATS_STRIDE)
+#define PWFPGA_LAT_CORRECTION_SLOTS \
+    ((PWFPGA_WIN_FLOW_TABLE - PWFPGA_REG_LAT_CORRECTION_BASE) / 8u)
 
-/* Commit/trigger/clear registers sit above each window's 8 KB data
- * region (64 rows * 128 B), at window + 0x3FFC / 0x3FF8. */
+/* Commit/trigger/clear registers. They keep their historical absolute
+ * addresses in the low 64 KB; the windows they act on moved above it. */
 #define PWFPGA_REG_CLASSIFIER_COMMIT       (PWFPGA_WIN_CLASSIFIER + 0x3FFCu)
-/* The flow window is 0x5000..0x9FFF (20 KB = 32 rows x 640 B); its commit
- * register keeps its historical absolute address 0x9FFC, i.e. the LAST dword
- * of row 31's slot (a row only uses PWFPGA_FLOW_ROW_USED_WORDS of its 160). */
-#define PWFPGA_REG_FLOW_COMMIT             (PWFPGA_WIN_FLOW_TABLE + 0x4FFCu)
-#define PWFPGA_REG_STATS_SNAPSHOT_TRIGGER  (PWFPGA_WIN_STATS_SNAPSHOT + 0x3FFCu)
+#define PWFPGA_REG_FLOW_COMMIT             0x9FFCu
+#define PWFPGA_REG_STATS_SNAPSHOT_TRIGGER  0xFFFCu
 /* Write 1: soft-clear all RX checker counters + re-baseline sequence
  * tracking (no rst_n). `test arm` uses this so a measurement run starts
  * from zero. */
-#define PWFPGA_REG_STATS_CLEAR             (PWFPGA_WIN_STATS_SNAPSHOT + 0x3FF8u)
+#define PWFPGA_REG_STATS_CLEAR             0xFFF8u
 /* Write 1: data-plane soft reset -- clears the wedge-prone datapath
  * state machines (generators, store-and-forward FIFOs, egress/punt
  * arbiters) so a wedged data plane recovers without a JTAG reconfig.
@@ -844,7 +842,7 @@ struct pwfpga_xdma_poll_wb {
  * runs; does NOT cover the MAC/PCS/GT, the RX CDC, or a stopped TX clock
  * (those still need an ICAP reboot / power cycle). Configuration
  * (classifier / flow tables) is preserved. */
-#define PWFPGA_REG_DP_RESET                (PWFPGA_WIN_STATS_SNAPSHOT + 0x3FF4u)
+#define PWFPGA_REG_DP_RESET                0xFFF4u
 
 /* In-system SPI flash master (pw_spi_flash) -- lives in the free reg
  * region. Lets the host erase/program/read the config flash live over

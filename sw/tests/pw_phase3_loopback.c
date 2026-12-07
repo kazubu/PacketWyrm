@@ -69,7 +69,9 @@ int main(int argc, char **argv) {
      *    hash table -- via the shared library path (same code the daemon uses),
      *    so every CSR write is error-checked in one place. */
     const struct pw_card_program *cp = &prog->per_card[0];
-    if (pw_program_card_tables(o, be.ctx, cp) != PW_OK) {
+    struct pw_diag pdiag = {0};
+    if (pw_program_card_tables_diag(o, be.ctx, cp, &pdiag) != PW_OK) {
+        if (pdiag.message[0]) fprintf(stderr, "FATAL: %s\n", pdiag.message);
         fprintf(stderr, "FATAL: card programming failed (BAR write error / card drop?)\n");
         return 1;
     }

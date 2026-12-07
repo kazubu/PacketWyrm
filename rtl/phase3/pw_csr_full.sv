@@ -1,22 +1,22 @@
 // PacketWyrm Phase 3 full CSR fabric.
 //
-// AXI4-Lite slave (16-bit address space, covering BAR0's first
-// 64 KB) that wraps (window bases per packetwyrm/csr.h):
+// AXI4-Lite slave (20-bit address space = the 1 MB BAR0) that wraps
+// (window bases per packetwyrm/csr.h; map details at the localparams below):
 //   - The identity / global control / timestamp registers from
 //     pw_csr_min.
 //   - The TEST_RX flow-id map (0x0400..0x07FF).
 //   - The unified field+UDF+hash classifier programming: comparators
 //     (0x2000), UDFs (0x2100), rules (0x2200), hash key-mask (0x2F00)
-//     and the hash exact table (0x3000..0x4FFF). (The legacy
+//     and the hash exact table (0x8_0000..). (The legacy
 //     pw_classifier_window has been retired.)
-//   - The flow table window (0x5000..0x9FFF): template rows, forwarded to the
+//   - The flow table window (0x2_0000..): template rows, forwarded to the
 //     data plane's pw_flow_table_bram.
-//   - The latency-histogram window (0xA000..0xBFFF) as an addressed
+//   - The latency-histogram window (0x6_0000..) as an addressed
 //     pass-through to the data plane's BRAM histogram
 //     (pw_lat_histogram): the read address decodes to a flat
 //     (flow,bucket) BRAM address and the 64-bit count returns one
 //     cycle later.
-//   - The stats snapshot window (0xC000..0xFFFF) via pw_stats_snapshot.
+//   - The stats snapshot window (0x7_0000..) via pw_stats_snapshot.
 //
 // A single AXI-Lite write decode produces the `wr_en/wr_addr/wr_data`
 // strobe that the classifier and flow windows consume. Writes to
@@ -29,7 +29,7 @@ import pw_classifier_pkg::*;
 import pw_axis_pkg::*;
 
 module pw_csr_full #(
-    parameter int          ADDR_W          = 16,
+    parameter int          ADDR_W          = 20,   // 1 MB map; the per-flow windows sit above 64 KB
     parameter logic [31:0] CAPABILITIES    = 32'h0,
     parameter int          NUM_PORTS       = 2,
     parameter int          NUM_FLOWS       = 8,
@@ -276,16 +276,28 @@ module pw_csr_full #(
     // HI commits {HI,shadow} as a single 64-bit write pulse to the data plane's
     // per-slot table (so the RX checker corrects each flow independently --
     // same-card slots keep 0, cross-card slots carry their TX card's offset).
-    localparam logic [15:0] REG_LAT_CORRECTION_BASE = 16'h0180; // .. 0x0180 + NUM_FLOWS*8
+    localparam logic [19:0] WIN_LATC_BASE = 20'h1_0000;  // .. + NUM_FLOWS*8 (was 0x0180)
     localparam logic [31:0] REBOOT_MAGIC       = 32'h5242_4F54;  // "RBOT"
 
-    // Wide CSR address map (64 flows / 64 classifier rows). Each
-    // table window holds 64 rows * 128 B = 8 KB of data; the
-    // commit-bearing windows are spaced 16 KB apart so the commit /
-    // trigger / clear registers sit ABOVE the 8 KB data region
-    // (COMMIT_OFF = 0x3FFC, clear = 0x3FF8). The histogram has no
-    // commit (live read), so it gets an 8 KB slot. The whole 64 KB
-    // BAR is used; the unused SLOW_RX/TX placeholders are reclaimed.
+    // CSR address map. The low 64 KB holds the registers and the fixed-size
+    // windows (flow-id map, SPI, classifier comparators / rules, hash mask) at
+    // the addresses they have always had, plus the commit / trigger registers
+    // (flow commit 0x9FFC, stats snapshot 0xFFFC, stats clear 0xFFF8, data-plane
+    // reset 0xFFF4). Everything sized by the number of flows lives above 64 KB,
+    // one window per 64 KB-aligned base, so the flow count is no longer bounded
+    // by the address map:
+    //   0x1_0000  latency correction   8 B / flow
+    //   0x2_0000  flow table         640 B / row    (to 0x5_FFFF: 409 rows)
+    //   0x6_0000  histogram          128 B / flow   (to 0x6_FFFF: 512 flows)
+    //   0x7_0000  stats snapshot     ports @0, flows @0x100 + 128 B / flow
+    //   0x8_0000  hash table          64 B / slot   (to 0x9_FFFF: 2048 slots)
+    // The low-map regions those windows used to occupy (0x0180.., 0x3000..,
+    // 0x5000.., 0xA000.., 0xC000..) are retired: writes are ignored, reads
+    // return 0.
+    initial begin
+        if (ADDR_W < 20) $error("pw_csr_full: ADDR_W must be at least 20");
+        if (NUM_FLOWS > 409) $error("pw_csr_full: NUM_FLOWS exceeds the flow-table window");
+    end
     // Unified field+UDF classifier windows occupy the old classifier region
     // (0x2000..; the legacy pw_classifier is retired). 16 B/entry, last sub-word
     // commits: comparator (src@+0, mask@+4, value@+8); udf (offset@+0, mask@+4,
@@ -301,26 +313,23 @@ module pw_csr_full #(
     localparam logic [15:0] WIN_HMASK_BASE    = 16'h2F00;  // 11 words: global key mask
     localparam logic [15:0] WIN_HMASK_END     = 16'h2F30;
     localparam logic [15:0] REG_HASH_SEED     = 16'h2FFC;
-    localparam logic [15:0] WIN_HASH_BASE     = 16'h3000;  // 0x3000.. HASH_DEPTH x 64B
-    localparam logic [15:0] WIN_HASH_END      = 16'h5000;
-    // The window holds (0x5000-0x3000)/64 = 128 entry slots: bucket*WAYS + way.
+    localparam logic [19:0] WIN_HASH_BASE     = 20'h8_0000;  // HASH_DEPTH*HASH_WAYS x 64B
+    localparam logic [19:0] WIN_HASH_END      = 20'hA_0000;
+    // The window holds 0x20000/64 = 2048 entry slots: bucket*WAYS + way.
     initial begin
-        if (HASH_DEPTH * HASH_WAYS * 64 > 16'h2000)
-            $error("pw_csr_full: HASH_DEPTH*HASH_WAYS exceeds the 128-slot hash window");
+        if (HASH_DEPTH * HASH_WAYS * 64 > 20'h2_0000)
+            $error("pw_csr_full: HASH_DEPTH*HASH_WAYS exceeds the 2048-slot hash window");
         if (HASH_WAYS < 1 || (HASH_WAYS & (HASH_WAYS - 1)) != 0)
             $error("pw_csr_full: HASH_WAYS must be a power of two");
     end
-    localparam logic [15:0] WIN_FLOW_BASE      = 16'h5000;  // 0x5000..0x9FFF (32 x 640 B template rows; commit @0x9FFC)
     localparam logic [15:0] WIN_FIDMAP_BASE    = 16'h0400;  // 0x0400..0x07FF (TEST_RX flow-id map)
     localparam logic [15:0] WIN_FIDMAP_END     = 16'h0800;
-    localparam logic [15:0] WIN_HIST_BASE      = 16'hA000;  // 0xA000..0xBFFF (8 KB)
-    localparam logic [15:0] WIN_STATS_BASE     = 16'hC000;  // 0xC000..0xFFFF
-    localparam logic [15:0] WIN_SPAN_16K       = 16'h4000;
-    localparam logic [15:0] WIN_SPAN_8K        = 16'h2000;
-    localparam logic [15:0] COMMIT_OFF         = 16'h3FFC;
-    localparam logic [15:0] STATS_TRIGGER_ADDR = WIN_STATS_BASE + COMMIT_OFF;
-    localparam logic [15:0] STATS_CLEAR_ADDR   = WIN_STATS_BASE + 16'h3FF8;
-    localparam logic [15:0] DP_RESET_ADDR      = WIN_STATS_BASE + 16'h3FF4;
+    localparam logic [19:0] WIN_HIST_BASE      = 20'h6_0000;  // 64 KB
+    localparam logic [19:0] WIN_STATS_BASE     = 20'h7_0000;  // 64 KB
+    localparam logic [19:0] WIN_SPAN_64K       = 20'h1_0000;
+    localparam logic [15:0] STATS_TRIGGER_ADDR = 16'hFFFC;
+    localparam logic [15:0] STATS_CLEAR_ADDR   = 16'hFFF8;
+    localparam logic [15:0] DP_RESET_ADDR      = 16'hFFF4;
     // In-system SPI flash window: sits in the free reg region (below the
     // 0x2000 table windows). Spans CTRL/LEN + 512 B TX + 512 B RX.
     localparam logic [15:0] SPI_BASE           = 16'h0800;
@@ -471,10 +480,10 @@ module pw_csr_full #(
                 // Per-flow lat correction window (0x0180 .. +NUM_FLOWS*8). LO
                 // (offset&4==0) stages the shadow; HI (offset&4) commits
                 // {wdata, shadow} as a one-cycle write pulse to slot off>>3.
-                if (awaddr_q >= REG_LAT_CORRECTION_BASE &&
-                    awaddr_q <  REG_LAT_CORRECTION_BASE + 16'(NUM_FLOWS*8)) begin
+                if (awaddr_q >= WIN_LATC_BASE &&
+                    awaddr_q <  WIN_LATC_BASE + 20'(NUM_FLOWS*8)) begin
                     logic [15:0] lc_off;
-                    lc_off = awaddr_q - REG_LAT_CORRECTION_BASE;
+                    lc_off = 16'(awaddr_q - WIN_LATC_BASE);
                     if (lc_off[2]) begin
                         lat_corr_wr_data_o <= {s_axi_wdata, lat_corr_lo_shadow};
                         lat_corr_wr_slot_o <= lc_off[3 +: $clog2(NUM_FLOWS)];
@@ -636,7 +645,7 @@ module pw_csr_full #(
         .wr_en    (wr_en && inj_wr_sel),
         .wr_addr  (wr_addr - INJ_BASE),
         .wr_data  (wr_data),
-        .rd_addr  (s_axi_araddr[15:0] - INJ_BASE),
+        .rd_addr  (ADDR_W'(s_axi_araddr[15:0] - INJ_BASE)),
         .rd_data  (inj_rdata),
         .m_tdata  (inj_m_tdata),
         .m_tkeep  (inj_m_tkeep),
@@ -655,10 +664,13 @@ module pw_csr_full #(
     ) u_spi (
         .clk      (s_axi_aclk),
         .rst_n    (s_axi_aresetn),
-        .wr_en    (wr_en),
+        // The SPI window decodes a 16-bit offset: gate its writes to the low
+        // 64 KB so a flow-table / hash write above it (same low 16 bits) can
+        // never alias onto the SPI control registers or TX buffer.
+        .wr_en    (wr_en && (wr_addr[ADDR_W-1:16] == '0)),
         .wr_addr  (wr_addr),
         .wr_data  (wr_data),
-        .rd_addr  (s_axi_araddr[15:0]),
+        .rd_addr  (ADDR_W'(s_axi_araddr[15:0])),
         .rd_data  (spi_rdata),
         .sck      (spi_sck_o),
         .cs_n     (spi_cs_n_o),
@@ -672,7 +684,7 @@ module pw_csr_full #(
     // flat BRAM address (driven into the data plane) and a dword-half
     // select; the registered 64-bit count comes back on hist_rd_data_i
     // one cycle later (handled by the read FSM's wait state below).
-    wire [15:0] h_off   = (s_axi_araddr[15:0] - WIN_HIST_BASE) & 16'hFFFC;
+    wire [15:0] h_off   = s_axi_araddr[15:0] & 16'hFFFC;   // WIN_HIST_BASE is 64 KB-aligned
     wire [15:0] h_flow  = h_off / HIST_STRIDE;
     wire [15:0] h_boff  = h_off - h_flow * HIST_STRIDE;
     wire [15:0] h_bkt   = h_boff >> 3;
@@ -683,13 +695,14 @@ module pw_csr_full #(
     // Punt window read: combinational address out, registered data back one
     // cycle later (same timing as the histogram). rd_en keeps the window's
     // registered read tracking the current address.
-    wire punt_sel_rd   = (s_axi_araddr[15:0] >= PUNT_BASE) &&
+    wire ar_low        = (s_axi_araddr[ADDR_W-1:16] == '0);     // in the low 64 KB
+    wire punt_sel_rd   = ar_low && (s_axi_araddr[15:0] >= PUNT_BASE) &&
                          (s_axi_araddr[15:0] <  (PUNT_BASE + PUNT_SPAN));
     assign punt_rd_en_o   = punt_sel_rd;
     assign punt_rd_addr_o = s_axi_araddr[15:0] - PUNT_BASE;
     // SPI flash buffers are now block RAM (registered read), so the SPI window
     // read returns one cycle later -- handled by spi_pend like the punt window.
-    wire spi_sel_rd    = (s_axi_araddr[15:0] >= SPI_BASE) &&
+    wire spi_sel_rd    = ar_low && (s_axi_araddr[15:0] >= SPI_BASE) &&
                          (s_axi_araddr[15:0] <  (SPI_BASE + SPI_SPAN));
 
     // The flow table itself is now BRAM-backed and lives in pw_data_plane_axis
@@ -734,7 +747,7 @@ module pw_csr_full #(
         .flow_tx_i      (flow_tx_i),
         .flow_tx_bytes_i(flow_tx_bytes_i),
         .flow_rx_bytes_i(flow_rx_bytes_i),
-        .rd_addr_i      (s_axi_araddr[15:0] - WIN_STATS_BASE),
+        .rd_addr_i      (s_axi_araddr[15:0]),          // WIN_STATS_BASE is 64 KB-aligned
         .rd_data_o      (stats_rdata)
     );
 
@@ -778,7 +791,7 @@ module pw_csr_full #(
                 s_axi_arready <= 1'b1;
                 s_axi_rresp   <= 2'b00;
                 if (s_axi_araddr >= WIN_HIST_BASE &&
-                    s_axi_araddr < (WIN_HIST_BASE + WIN_SPAN_8K)) begin
+                    s_axi_araddr < (WIN_HIST_BASE + WIN_SPAN_64K)) begin
                     // BRAM read launched this cycle; capture it next cycle.
                     hist_pend   <= 1'b1;
                     hist_half_q <= h_half;
@@ -793,7 +806,8 @@ module pw_csr_full #(
                     s_axi_rvalid <= 1'b1;
                     // Stats is the topmost window (0xC000..0xFFFF), so an
                     // open-ended lower-bound check avoids 16-bit wrap.
-                    if (s_axi_araddr >= WIN_STATS_BASE) begin
+                    if (s_axi_araddr >= WIN_STATS_BASE &&
+                        s_axi_araddr < (WIN_STATS_BASE + WIN_SPAN_64K)) begin
                         s_axi_rdata <= stats_rdata;
                     end else if (s_axi_araddr >= INJ_BASE &&
                                  s_axi_araddr < (INJ_BASE + INJ_SPAN)) begin

@@ -60,9 +60,9 @@ module pw_data_plane_axis #(
     parameter int HASH_DEPTH        = 128,   // hash exact-table buckets (header-keyed)
     parameter int HASH_WAYS         = 1,     // hash entries per bucket (power of two)
     parameter int SAF_DEPTH_BEATS   = 512,   // per-ingress forward buffer (x8 bytes)
-    parameter int FLOW_ADDR_W       = 16,    // CSR address width for the flow window
-    parameter logic [15:0] FLOW_WIN_BASE      = 16'h5000,   // matches pw_csr_full
-    parameter logic [15:0] FLOW_COMMIT_OFFSET = 16'h4FFC
+    parameter int FLOW_ADDR_W       = 20,    // CSR address width (matches pw_csr_full)
+    parameter logic [19:0] FLOW_WIN_BASE    = 20'h2_0000,   // flow-table rows
+    parameter logic [19:0] FLOW_COMMIT_ADDR = 20'h0_9FFC    // flow commit register
 ) (
     input  wire                   clk,
     input  wire                   rst_n,
@@ -643,13 +643,17 @@ module pw_data_plane_axis #(
     // Stage-1 single global correction (which forced same-card-only / single-TX
     // per RX card); per-flow lifts that.
     // ------------------------------------------------------------
-    logic [63:0] lat_corr_table [PW_NUM_FLOWS];
+    // The table is a small RAM (written in a reset-less block, read
+    // combinationally into the registered stage below). A RAM cannot be zeroed
+    // by reset, so a per-slot flag stands in: set for every slot by reset, it
+    // makes the slot read as 0 until the slot is written.
+    logic [63:0]             lat_corr_table [PW_NUM_FLOWS];
+    logic [PW_NUM_FLOWS-1:0] lat_corr_zero;
+    always_ff @(posedge clk)
+        if (lat_corr_wr_en_i) lat_corr_table[lat_corr_wr_slot_i] <= lat_corr_wr_data_i;
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            for (int i = 0; i < PW_NUM_FLOWS; i++) lat_corr_table[i] <= '0;
-        end else if (lat_corr_wr_en_i) begin
-            lat_corr_table[lat_corr_wr_slot_i] <= lat_corr_wr_data_i;
-        end
+        if (!rst_n)                lat_corr_zero <= '1;
+        else if (lat_corr_wr_en_i) lat_corr_zero[lat_corr_wr_slot_i] <= 1'b0;
     end
 
     generate
@@ -672,7 +676,8 @@ module pw_data_plane_axis #(
                     corr_sel_q <= '0; chk_kv_q <= 1'b0; chk_key_q <= '0;
                     chk_wts_q  <= '0; chk_flen_q <= '0; chk_eff_q <= '0;
                 end else begin
-                    corr_sel_q <= lat_corr_table[rx_eff[gp].local_flow_id[$clog2(PW_NUM_FLOWS)-1:0]];
+                    corr_sel_q <= lat_corr_zero[rx_eff[gp].local_flow_id[$clog2(PW_NUM_FLOWS)-1:0]] ? 64'h0
+                                : lat_corr_table[rx_eff[gp].local_flow_id[$clog2(PW_NUM_FLOWS)-1:0]];
                     chk_kv_q   <= rx_kv_d[gp];
                     chk_key_q  <= rx_key_d[gp];
                     chk_wts_q  <= rx_wts_d[gp];
@@ -979,7 +984,9 @@ module pw_data_plane_axis #(
     // ------------------------------------------------------------
     // BRAM-backed flow table (one read port per egress generator)
     // ------------------------------------------------------------
-    pw_flow_sched_t flow_sched [PW_NUM_FLOWS];
+    logic [$clog2(PW_NUM_FLOWS)-1:0] gen_sched_addr [PW_PORTS*2];
+    pw_flow_sched_t                  gen_sched      [PW_PORTS*2];
+    logic [PW_NUM_FLOWS-1:0]         gen_mine       [PW_PORTS];
     logic [$clog2(PW_NUM_FLOWS)-1:0] gen_rd_addr [PW_PORTS];
     pw_flow_desc_t                   gen_rd_desc [PW_PORTS];
     logic [$clog2(PW_NUM_FLOWS)+PW_FLOW_BEAT_AW-1:0] gen_tmpl_addr [PW_PORTS];
@@ -995,14 +1002,16 @@ module pw_data_plane_axis #(
         .DEPTH            (PW_NUM_FLOWS),
         .PORTS            (PW_PORTS),
         .WIN_BASE         (FLOW_WIN_BASE),
-        .COMMIT_OFFSET    (FLOW_COMMIT_OFFSET)
+        .COMMIT_ADDR      (FLOW_COMMIT_ADDR)
     ) u_flow_table (
         .clk            (clk),
         .rst_n          (rst_n),          // table survives the datapath soft-reset
         .wr_en          (flow_wr_en_i),
         .wr_addr         (flow_wr_addr_i),
         .wr_data         (flow_wr_data_i),
-        .flow_sched_o   (flow_sched),
+        .sched_addr_i   (gen_sched_addr),
+        .sched_o        (gen_sched),
+        .mine_o         (gen_mine),
         .rd_addr_i      (gen_rd_addr),
         .rd_desc_o      (gen_rd_desc),
         .tmpl_addr_i    (gen_tmpl_addr),
@@ -1036,7 +1045,11 @@ module pw_data_plane_axis #(
                 .clk         (clk),
                 .rst_n       (dp_rst_n),   // soft-reset clears wedged generator
                 .timestamp_i (timestamp_i),
-                .flow_sched_i(flow_sched),
+                .mine_i           (gen_mine[gp]),
+                .sched_scan_addr_o(gen_sched_addr[2*gp]),
+                .sched_scan_i     (gen_sched[2*gp]),
+                .sched_pick_addr_o(gen_sched_addr[2*gp+1]),
+                .sched_pick_i     (gen_sched[2*gp+1]),
                 .rd_addr_o   (gen_rd_addr[gp]),
                 .rd_desc_i   (gen_rd_desc[gp]),
                 .tmpl_addr_o (gen_tmpl_addr[gp]),

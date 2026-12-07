@@ -22,8 +22,8 @@ module tb_wire_vectors;
     localparam int NUM_PORTS = 2;
     localparam int NUM_FLOWS = 8;
     localparam int NUM_HIST  = 16;
-    localparam int ADDR_W    = 16;
-    localparam int N_DWORDS  = 65536 / 4;
+    localparam int ADDR_W    = 20;
+    localparam int N_DWORDS  = 'hA_0000 / 4;   // PWFPGA_WIN_END (sw/tests/gen_bar_vectors.c)
 
     logic clk = 0; always #5 clk = ~clk;
     logic rst_n = 0;
@@ -72,7 +72,14 @@ module tb_wire_vectors;
     logic                          fwen;
     logic [ADDR_W-1:0]             fwaddr;
     logic [31:0]                   fwdata;
-    pw_flow_sched_t                ft_sched [NUM_FLOWS];
+    logic [$clog2(NUM_FLOWS)-1:0]  ft_saddr [VEC_FLOWS*2];
+    pw_flow_sched_t                ft_sout  [VEC_FLOWS*2];
+    logic [NUM_FLOWS-1:0]          ft_mine  [VEC_FLOWS];
+    // The table no longer exports every scheduling descriptor at once; rebuild
+    // that view from its RAM + valid bits for the checks below.
+    pw_flow_sched_t ft_sched [NUM_FLOWS];
+    always_comb for (int s = 0; s < NUM_FLOWS; s++)
+        ft_sched[s] = u_ft.s_valid[s] ? pw_flow_sched_t'(u_ft.smem[s]) : '0;
     logic [$clog2(NUM_FLOWS)-1:0]  ft_rd_addr [VEC_FLOWS];
     pw_flow_desc_t                 ft_rd_desc [VEC_FLOWS];
     logic [TAW-1:0]                ft_taddr   [VEC_FLOWS];
@@ -82,11 +89,12 @@ module tb_wire_vectors;
     pw_flow_tmpl_t                 ft_tmpl    [VEC_FLOWS];
     pw_flow_table_bram #(
         .ADDR_W(ADDR_W), .DEPTH(NUM_FLOWS), .PORTS(VEC_FLOWS),
-        .WIN_BASE(16'h5000), .COMMIT_OFFSET(16'h4FFC)
+        .WIN_BASE(20'h2_0000), .COMMIT_ADDR(20'h0_9FFC)
     ) u_ft (
         .clk(clk), .rst_n(rst_n),
         .wr_en(fwen), .wr_addr(fwaddr), .wr_data(fwdata),
-        .flow_sched_o(ft_sched), .rd_addr_i(ft_rd_addr), .rd_desc_o(ft_rd_desc),
+        .sched_addr_i(ft_saddr), .sched_o(ft_sout), .mine_o(ft_mine),
+        .rd_addr_i(ft_rd_addr), .rd_desc_o(ft_rd_desc),
         .tmpl_addr_i(ft_taddr), .tmpl_en_i(ft_ten), .tmpl_o(ft_tmpl),
         .tmpl_bank_i(ft_tbank), .row_bank_o(ft_row_bank),
         .commit_pulse_o()
@@ -101,7 +109,8 @@ module tb_wire_vectors;
         for (genvar g = 0; g < VEC_FLOWS; g++) begin : g_gen
             pw_flow_gen_multi #(.EGRESS_PORT(g), .NUM_SLOTS(NUM_FLOWS)) u_gen (
                 .clk(clk), .rst_n(rst_n), .timestamp_i(VEC_TS),
-                .flow_sched_i(ft_sched),
+                .mine_i(ft_mine[g]), .sched_scan_addr_o(ft_saddr[2*g]), .sched_scan_i(ft_sout[2*g]),
+                .sched_pick_addr_o(ft_saddr[2*g+1]), .sched_pick_i(ft_sout[2*g+1]),
                 .rd_addr_o(ft_rd_addr[g]), .rd_desc_i(ft_rd_desc[g]),
                 .tmpl_addr_o(ft_taddr[g]), .tmpl_en_o(ft_ten[g]), .tmpl_i(ft_tmpl[g]),
                 .row_bank_i(ft_row_bank), .tmpl_bank_o(ft_tbank[g]),
@@ -323,37 +332,43 @@ module tb_wire_vectors;
         // ---- replay every non-zero dword in the classifier and
         //      flow window regions as an AXI-Lite write. Identity
         //      registers (offset < 0x2000) are read-only; skip them.
-        //      The classifier windows sit at 0x2000..0x4FFF and the
-        //      flow window at 0x5000..0x9FFF (commit reg at 0x9FFC);
-        //      replay that whole span, in ascending address order as
-        //      the host writes it. ----
+        //      The classifier windows sit at 0x2000..0x2FFF, the hash
+        //      table at 0x8_0000.. and the flow window at 0x2_0000..
+        //      (commit reg at 0x9FFC); replay them in the order the
+        //      host writes them. ----
         scenario = "replay";
         begin
             int writes;
             writes = 0;
-            for (int i = 16'h2000 / 4; i < 16'h5000 / 4; i++) begin
+            for (int i = 'h2000 / 4; i < 'h3000 / 4; i++) begin
                 if (image[i] != 32'h0) begin
-                    axi_write(16'(i * 4), image[i]);
+                    axi_write(ADDR_W'(i * 4), image[i]);
                     writes++;
                 end
             end
             // Flow window: the host writes a row whole (every used word, zeros
             // included, in ascending order) -- the table only takes a row that
             // arrived that way -- so replay a programmed row whole too.
-            for (int r = 0; r < 32; r++) begin
-                automatic int rb = 16'h5000 / 4 + r * PW_FLOW_WROW_WORDS;
+            for (int i = 'h8_0000 / 4; i < 'hA_0000 / 4; i++) begin
+                if (image[i] != 32'h0) begin
+                    axi_write(ADDR_W'(i * 4), image[i]);
+                    writes++;
+                end
+            end
+            for (int r = 0; r < NUM_FLOWS; r++) begin
+                automatic int rb = 'h2_0000 / 4 + r * PW_FLOW_WROW_WORDS;
                 automatic bit programmed = 1'b0;
                 for (int w = 0; w < PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS*PW_FLOW_BEAT_WORDS; w++)
                     if (image[rb + w] != 32'h0) programmed = 1'b1;
                 if (programmed)
                     for (int w = 0; w < PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS*PW_FLOW_BEAT_WORDS; w++) begin
-                        axi_write(16'((rb + w) * 4), image[rb + w]);
+                        axi_write(ADDR_W'((rb + w) * 4), image[rb + w]);
                         writes++;
                     end
             end
             // ... and the commit strobe last (the window's final dword).
-            check_eq("image carries the flow commit", (image[16'h9FFC / 4] != 32'h0) ? 1 : 0, 1);
-            axi_write(16'h9FFC, image[16'h9FFC / 4]);
+            check_eq("image carries the flow commit", (image['h9FFC / 4] != 32'h0) ? 1 : 0, 1);
+            axi_write(20'h0_9FFC, image['h9FFC / 4]);
             $display("[info replay] %0d dwords applied", writes);
             check_eq("at least one write happened", (writes > 0) ? 1 : 0, 1);
         end

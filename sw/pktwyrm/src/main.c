@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>   /* strncasecmp */
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 #include <math.h>
@@ -1274,6 +1275,25 @@ static int cmd_firmware(int argc, char **argv) {
     /* PCIe remove + rescan so the host re-enumerates the reloaded device. */
     char rm[256]; char cbdf[13];
     if (pw_pci_normalize_bdf(bdf, cbdf) != PW_OK) { fprintf(stderr, "bad BDF %s\n", bdf); return 1; }
+    /* Remember the upstream bridge while the device still exists (see the
+     * fallback below). Its sysfs node is the parent directory of the card's. */
+    char parent[64] = "";
+    {
+        /* realpath() needs a PATH_MAX buffer (a smaller one aborts under
+         * _FORTIFY_SOURCE). */
+        char link[256], real[PATH_MAX];
+        snprintf(link, sizeof link, "/sys/bus/pci/devices/%s", cbdf);
+        if (realpath(link, real)) {
+            char *sl = strrchr(real, '/');
+            if (sl) {
+                *sl = '\0';
+                char *ps = strrchr(real, '/');
+                unsigned pd, pb, pv, pf; char tail;
+                if (ps && sscanf(ps + 1, "%x:%x:%x.%x%c", &pd, &pb, &pv, &pf, &tail) == 4)
+                    snprintf(parent, sizeof parent, "%s", ps + 1);
+            }
+        }
+    }
     snprintf(rm, sizeof rm, "/sys/bus/pci/devices/%s/remove", cbdf);
     FILE *w = fopen(rm, "w"); if (w) { fputc('1', w); fclose(w); }
     struct timespec ts = { 2, 0 }; nanosleep(&ts, NULL);
@@ -1288,8 +1308,30 @@ static int cmd_firmware(int argc, char **argv) {
         if (pw_bar_backend_open(cbdf, &be2) == PW_OK) { reopened = 1; break; }
         w = fopen("/sys/bus/pci/rescan", "w"); if (w) { fputc('1', w); fclose(w); }
     }
+    /* A new image may ask for larger BARs than the one it replaces. A rescan of
+     * the card alone keeps the upstream bridge's memory window, and if the new
+     * BARs do not fit in it one of them is left unassigned ("can't assign; no
+     * space" in the kernel log). Removing the bridge and rescanning makes the
+     * kernel size its window again. */
+    if (!reopened && parent[0]) {
+        printf("card not usable after a plain rescan; re-enumerating through its "
+               "upstream bridge %s (resizes the bridge window)...\n", parent);
+        fflush(stdout);
+        snprintf(rm, sizeof rm, "/sys/bus/pci/devices/%s/remove", parent);
+        w = fopen(rm, "w"); if (w) { fputc('1', w); fclose(w); }
+        nanosleep(&ts, NULL);
+        w = fopen("/sys/bus/pci/rescan", "w"); if (w) { fputc('1', w); fclose(w); }
+        for (int attempt = 0; attempt < 5 && !reopened; attempt++) {
+            nanosleep(&ts, NULL);
+            pw_vfio_bind(cbdf);
+            if (pw_bar_backend_open(cbdf, &be2) == PW_OK) { reopened = 1; break; }
+        }
+    }
     if (!reopened) {
-        fprintf(stderr, "card did not re-enumerate after reload -- recover via JTAG\n");
+        fprintf(stderr, "card did not re-enumerate after reload. Check the kernel log "
+                "for \"can't assign; no space\" (a BAR that no longer fits the "
+                "bridge window: reboot the host, or remove the upstream bridge in "
+                "sysfs and rescan); otherwise recover via JTAG\n");
         return 1;
     }
     struct pw_card_info after = {0};

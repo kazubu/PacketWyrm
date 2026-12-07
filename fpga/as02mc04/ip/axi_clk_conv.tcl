@@ -16,7 +16,7 @@ create_ip -name axi_clock_converter \
 set_property -dict [list \
     CONFIG.PROTOCOL    {AXI4LITE} \
     CONFIG.DATA_WIDTH  {32}       \
-    CONFIG.ADDR_WIDTH  {16}       \
+    CONFIG.ADDR_WIDTH  {20}       \
     CONFIG.ID_WIDTH    {0}        \
 ] [get_ips $ip_name]
 

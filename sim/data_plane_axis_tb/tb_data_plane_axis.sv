@@ -112,7 +112,7 @@ module tb_data_plane_axis;
     // (flow_id 1), slot 1 -> egress 1 (flow_id 2); .valid toggles each generator.
     pw_flow_row_t flow_rows [FLOWS];
     logic         flow_wr_en   = 1'b0;
-    logic [15:0]  flow_wr_addr = 16'h0;
+    logic [19:0]  flow_wr_addr = 20'h0;
     logic [31:0]  flow_wr_data = 32'h0;
     // TEST_RX flow-id map programming (additive: default off -> classifier-only).
     logic        map_wr_en    = 1'b0;
@@ -153,8 +153,8 @@ module tb_data_plane_axis;
     logic                      hash_wr_valid   = 1'b0;
     logic [351:0]              hash_wr_key     = '0;
     logic [$clog2(FLOWS)-1:0]  hash_wr_lfid    = '0;
-    localparam logic [15:0] FBASE   = 16'h5000;          // FLOW_WIN_BASE
-    localparam logic [15:0] FCOMMIT = FBASE + 16'h4FFC;
+    localparam logic [19:0] FBASE   = 20'h2_0000;        // FLOW_WIN_BASE
+    localparam logic [19:0] FCOMMIT = 20'h0_9FFC;        // FLOW_COMMIT_ADDR
 
     // tb-side shadow arrays, filled by snap_all() from the BRAM read port.
     logic [63:0] flow_rx        [FLOWS];
@@ -383,7 +383,7 @@ module tb_data_plane_axis;
 
     // ----- flow-table programming: encode flow_rows[] to wire bytes and drive
     // the CSR write strobe + commit (the BRAM table walks them in on commit).
-    task automatic csr_w(input logic [15:0] a, input logic [31:0] d);
+    task automatic csr_w(input logic [19:0] a, input logic [31:0] d);
         @(posedge clk); flow_wr_en = 1'b1; flow_wr_addr = a; flow_wr_data = d;
         @(posedge clk); flow_wr_en = 1'b0; flow_wr_addr = 16'h0; flow_wr_data = 32'h0;
     endtask
@@ -397,12 +397,12 @@ module tb_data_plane_axis;
     endfunction
     task automatic prog_row(input int idx);
         logic [PW_FLOW_WROW_WORDS*32-1:0] wr;
-        logic [15:0] base;
+        logic [19:0] base;
         wr   = wire_row(idx, flow_rows[idx].valid);
-        base = FBASE + 16'(idx * PW_FLOW_WROW_BYTES);
+        base = FBASE + 20'(idx * PW_FLOW_WROW_BYTES);
         // (the host writes only the used words: descriptor + template beats)
         for (int w = 0; w < PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS * PW_FLOW_BEAT_WORDS; w++)
-            csr_w(base + 16'(w*4), wr[w*32 +: 32]);
+            csr_w(base + 20'(w*4), wr[w*32 +: 32]);
     endtask
     // Re-stage slots 0/1 (the only ones this tb uses) and commit; wait for walk.
     task automatic commit_flows();
@@ -420,7 +420,7 @@ module tb_data_plane_axis;
     task automatic set_enable(input int idx, input bit en);
         logic [PW_FLOW_WROW_WORDS*32-1:0] wr;
         wr = wire_row(idx, en);
-        csr_w(FBASE + 16'(idx * PW_FLOW_WROW_BYTES), wr[31:0]);
+        csr_w(FBASE + 20'(idx * PW_FLOW_WROW_BYTES), wr[31:0]);
         csr_w(FCOMMIT, 32'h1);
         repeat (FLOWS*PW_FLOW_WROW_WORDS + 16) @(posedge clk);
     endtask

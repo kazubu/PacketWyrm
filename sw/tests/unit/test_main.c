@@ -1454,9 +1454,11 @@ static void test_header_classify_fold_is_crc32(void) {
     const struct pw_card_program *cp = &prog->per_card[0];
     PW_ASSERT_EQ(cp->n_hash_entries, 1u);
     /* key = {dst c0000202, src c0000201, ports c000c351, 0800, proto 17}:
-     * zlib crc32 = 0x654e971e; first seed 0x9e3779b2 -> (crc * (seed|1)) >> 25. */
+     * zlib crc32 = 0x654e971e; first seed 0x9e3779b2 ->
+     * (crc * (seed|1)) >> (32 - log2 buckets). */
     PW_ASSERT_EQ(cp->hash_seed, 0x9E3779B2u);
-    PW_ASSERT_EQ(cp->hash_entries[0].index, (uint16_t)((0x654E971Eu * 0x9E3779B3u) >> 25));
+    PW_ASSERT_EQ(cp->hash_entries[0].index,
+                 (uint16_t)((0x654E971Eu * 0x9E3779B3u) >> (32u - PWFPGA_HASH_LOG2_DEPTH)));
     PW_ASSERT_EQ(cp->hash_entries[0].way, 0u);
     pw_program_free(prog);
     pw_config_free(cfg);
@@ -1466,7 +1468,7 @@ static void test_header_classify_fold_is_crc32(void) {
  * made the old XOR fold collapse many flows onto one value (the source address
  * and the destination port both carry the flow number, or two addresses do) --
  * must all be placed, each in its own table slot. */
-static void seq_flows_yaml(char *buf, size_t n, int kind) {
+static void seq_flows_yaml(char *buf, size_t n, int kind, int count) {
     size_t o = (size_t)snprintf(buf, n,
         "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
         "cards:\n"
@@ -1474,7 +1476,7 @@ static void seq_flows_yaml(char *buf, size_t n, int kind) {
         "    pci: \"0000:07:00.0\"\n"
         "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
         "flows:\n");
-    for (int i = 0; i < 32 && o < n; i++) {
+    for (int i = 0; i < count && o < n; i++) {
         char src[32], dst[32]; unsigned dport;
         if (kind == 0)      { snprintf(src, sizeof src, "192.0.2.%d", i);     snprintf(dst, sizeof dst, "198.51.100.2"); dport = 1000u + (unsigned)i; }
         else if (kind == 1) { snprintf(src, sizeof src, "10.0.%d.1", i);      snprintf(dst, sizeof dst, "10.1.%d.1", i); dport = 50001u; }
@@ -1486,21 +1488,23 @@ static void seq_flows_yaml(char *buf, size_t n, int kind) {
             "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
             "    ipv4: { src: \"%s\", dst: \"%s\" }\n"
             "    udp:  { src_port: 49152, dst_port: %u }\n"
-            "    traffic: { frame_len: 256, rate_bps: 100000000 }\n",
+            "    traffic: { frame_len: 256, rate_bps: 10000000 }\n",
             i + 1, src, dst, dport);
     }
 }
 static void test_header_classify_sequential_flows(void) {
-    static char yaml[16384];
-    for (int kind = 0; kind < 3; kind++) {
-        seq_flows_yaml(yaml, sizeof yaml, kind);
+    /* 32 flows, and 128 -- the number of checker slots the bitstream has. */
+    static char yaml[65536];
+    for (int kind = 0; kind < 6; kind++) {
+        unsigned count = (kind < 3) ? 32u : 128u;
+        seq_flows_yaml(yaml, sizeof yaml, kind % 3, (int)count);
         struct pw_config *cfg = pw_config_new();
         struct pw_diag d = {0};
         PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
         struct pw_program *prog = pw_program_new();
         PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
         const struct pw_card_program *cp = &prog->per_card[0];
-        PW_ASSERT_EQ(cp->n_hash_entries, 32u);
+        PW_ASSERT_EQ(cp->n_hash_entries, count);
         unsigned char used[PWFPGA_HASH_SLOTS];
         memset(used, 0, sizeof used);
         unsigned clash = 0;
@@ -1613,7 +1617,7 @@ static pw_status nogeom_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
-    out->capabilities    = 0xAD;  /* template bitstream with the XOR-fold hash table */
+    out->capabilities    = 0x2AD; /* template bitstream with the XOR-fold hash table */
     return PW_OK;
 }
 static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
@@ -1622,7 +1626,7 @@ static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
-    out->capabilities    = 0x1AD;
+    out->capabilities    = 0x3AD;
     return PW_OK;
 }
 static pw_status (*orig_fake_read32)(void *, uint32_t, uint32_t *);
@@ -1958,8 +1962,8 @@ static void test_program_card_tables(void) {
     /* configured rules: WORD0+LFID+LIF (3); disabled tail rules: WORD0 (1). */
     PW_ASSERT_EQ(wc.fc_rule,
                  (uint32_t)cp->n_fc_rules * 3u + (PWFPGA_NUM_RULE - (uint32_t)cp->n_fc_rules));
-    /* HASH_DEPTH bucket invalidations + (if any) mask + seed + per-entry writes. */
-    uint32_t exp_hash = PWFPGA_HASH_DEPTH + (cp->n_hash_entries
+    /* One invalidation per entry slot + (if any) mask + seed + per-entry writes. */
+    uint32_t exp_hash = PWFPGA_HASH_SLOTS + (cp->n_hash_entries
         ? (uint32_t)(PWFPGA_HASH_KEY_WORDS + 1u +
                      cp->n_hash_entries * (PWFPGA_HASH_KEY_WORDS + 1u))
         : 0u);
@@ -2016,14 +2020,14 @@ static void test_program_card_tables(void) {
 }
 
 static void test_bar_backend_path(void) {
-    /* Stage a 64K "BAR image" with the identity registers populated
+    /* Stage a "BAR image" with the identity registers populated
      * exactly as the FPGA would. The path-variant BAR backend mmaps
      * it and the test inspects what card_info() reads back. */
     char path[] = "/tmp/pw_bar_test_XXXXXX";
     int fd = mkstemp(path);
     PW_ASSERT(fd >= 0);
     if (fd < 0) return;
-    PW_ASSERT_EQ(ftruncate(fd, 65536), 0);
+    PW_ASSERT_EQ(ftruncate(fd, PWFPGA_WIN_END), 0);
 
     uint32_t hdr[10] = {0};
     hdr[0] = 0xA502BEEF;   /* device_id */
@@ -2403,7 +2407,7 @@ static void test_bar_backend_window_writes(void) {
     int fd = mkstemp(path);
     PW_ASSERT(fd >= 0);
     if (fd < 0) return;
-    PW_ASSERT_EQ(ftruncate(fd, 65536), 0);
+    PW_ASSERT_EQ(ftruncate(fd, PWFPGA_WIN_END), 0);
     close(fd);
 
     struct pw_card_backend b;
@@ -2428,7 +2432,7 @@ static void test_bar_backend_window_writes(void) {
 
     /* re-read (raw is first mapped here -- no prior mapping to release) */
     fd = open(path, O_RDONLY);
-    raw = mmap(NULL, 65536, PROT_READ, MAP_SHARED, fd, 0);
+    raw = mmap(NULL, PWFPGA_WIN_END, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     size_t flow_base = PWFPGA_WIN_FLOW_TABLE + 5 * PWFPGA_FLOW_STRIDE;
     /* The window holds the compiled template row, not the structured spec. */
@@ -2451,7 +2455,7 @@ static void test_bar_backend_window_writes(void) {
     memcpy(&commit_val, raw + PWFPGA_REG_FLOW_COMMIT, 4);
     PW_ASSERT_EQ(commit_val, 1u);
 
-    munmap(raw, 65536);
+    munmap(raw, PWFPGA_WIN_END);
     pw_card_backend_close(&b);
     unlink(path);
 }
@@ -2464,7 +2468,7 @@ static void test_bar_backend_stats_reads(void) {
     int fd = mkstemp(path);
     PW_ASSERT(fd >= 0);
     if (fd < 0) return;
-    PW_ASSERT_EQ(ftruncate(fd, 65536), 0);
+    PW_ASSERT_EQ(ftruncate(fd, PWFPGA_WIN_END), 0);
     /* Build a synthetic port_stats block for port 1 and a flow_stats
      * block for lfid 4. */
     struct pw_port_stats ps = {0};
@@ -2827,7 +2831,7 @@ static pw_status tiny_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 2;     /* only 2 real slots */
-    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE;
+    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_WIDE_MAP;
     return PW_OK;
 }
 static pw_status old_format_card_info(void *ctx, struct pw_card_info *out) {
@@ -2837,6 +2841,15 @@ static pw_status old_format_card_info(void *ctx, struct pw_card_info *out) {
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
     out->capabilities    = 0x2D;  /* a pre-template phase-3 bitstream */
+    return PW_OK;
+}
+static pw_status narrow_map_card_info(void *ctx, struct pw_card_info *out) {
+    (void)ctx;
+    if (!out) return PW_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->num_local_ports = PW_PORTS_PER_CARD;
+    out->num_local_flows = 32;
+    out->capabilities    = 0x1AD; /* template + CRC hash, but the 64 KB map */
     return PW_OK;
 }
 static pw_status zero_flows_card_info(void *ctx, struct pw_card_info *out) {
@@ -2890,16 +2903,38 @@ static void test_program_capacity_reject(void) {
     PW_ASSERT_EQ(pw_program_card_tables(&noinfo, b.ctx, &cp), PW_OK);
 
     /* A bitstream without the template flow-table format is refused with a
-     * diagnostic naming the capability -- but only when there are rows to
-     * program (clearing an old card still works). */
+     * diagnostic naming the capability. */
     struct pw_card_backend_ops oldfmt = *b.ops;
     oldfmt.card_info = old_format_card_info;
     struct pw_diag d2 = {0};
     PW_ASSERT_EQ(pw_program_card_tables_diag(&oldfmt, b.ctx, &cp, &d2), PW_E_BACKEND);
     PW_ASSERT(strstr(d2.message, "FLOW_TEMPLATE") != NULL);
     PW_ASSERT(strstr(d2.message, "bitstream") != NULL);
+    /* (With nothing to program the format check does not apply, but such a
+     * bitstream also predates the 1 MB map, which is refused regardless.) */
     cp.n_flow_rows = 0;
-    PW_ASSERT_EQ(pw_program_card_tables(&oldfmt, b.ctx, &cp), PW_OK);
+    PW_ASSERT_EQ(pw_program_card_tables(&oldfmt, b.ctx, &cp), PW_E_BACKEND);
+
+    /* A bitstream with the 64 KB register map (per-flow windows at their old
+     * low addresses) is refused too: flow rows or hash entries would be
+     * written where it does not decode them. An empty program is refused as
+     * well, so that the reason is always reported. */
+    struct pw_card_backend_ops narrow = *b.ops;
+    narrow.card_info = narrow_map_card_info;
+    struct pw_diag d3 = {0};
+    cp.n_flow_rows = 3;
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&narrow, b.ctx, &cp, &d3), PW_E_BACKEND);
+    PW_ASSERT(strstr(d3.message, "WIDE_MAP") != NULL);
+    PW_ASSERT(strstr(d3.message, "1 MB") != NULL);
+    cp.n_flow_rows = 0;
+    struct pw_fc_hash_entry nhe = {0};
+    nhe.index = 1; nhe.local_flow_id = 1;
+    cp.hash_entries = &nhe; cp.n_hash_entries = 1;
+    PW_ASSERT_EQ(pw_program_card_tables(&narrow, b.ctx, &cp), PW_E_BACKEND);
+    cp.hash_entries = NULL; cp.n_hash_entries = 0;
+    struct pw_diag d4 = {0};
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&narrow, b.ctx, &cp, &d4), PW_E_BACKEND);
+    PW_ASSERT(strstr(d4.message, "WIDE_MAP") != NULL);
 
     pw_card_backend_close(&b);
 }

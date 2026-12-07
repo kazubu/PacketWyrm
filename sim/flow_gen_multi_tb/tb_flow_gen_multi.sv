@@ -21,6 +21,10 @@ module tb_flow_gen_multi;
     // Model the BRAM-backed flow table: compact scheduling array (comb) + a
     // 1-cycle registered row read on the generator's rd_addr_o.
     pw_flow_sched_t f_sched [SLOTS];
+    logic [$clog2(SLOTS)-1:0] tbsa_0, tbpa_0;
+    logic [SLOTS-1:0] tbm_0;
+    always_comb for (int s = 0; s < SLOTS; s++) tbm_0[s] = f_sched[s].valid && (f_sched[s].egress == 4'd0);
+
     always_comb for (int s = 0; s < SLOTS; s++) begin
         automatic int test_pl = (f_rows[s].frame_template == 2'd0) ? 32 : 0;
         automatic int minl    = pw_frame_bytes(f_rows[s], test_pl);
@@ -56,7 +60,8 @@ module tb_flow_gen_multi;
 
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) gen (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
-        .flow_sched_i(f_sched), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
+        .mine_i(tbm_0), .sched_scan_addr_o(tbsa_0), .sched_scan_i(f_sched[tbsa_0]),
+        .sched_pick_addr_o(tbpa_0), .sched_pick_i(f_sched[tbpa_0]), .rd_addr_o(rd_addr), .rd_desc_i(rd_desc),
         .tmpl_addr_o(tmpl_addr), .tmpl_en_o(tmpl_en), .tmpl_i(tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(gtxc0), .tx_bytes_o(gtxb0),
@@ -88,10 +93,12 @@ module tb_flow_gen_multi;
     int      dip_distinct = 0; logic dip_hi_const = 1;
     logic [31:0] dip_prev;
 
-    // Raw-beat capture of the first emitted frame, to validate the IP csum.
+    // Raw-beat capture of the first frame of slot 0 (the IPv4 flow the checks
+    // below describe), to validate the IP csum. Which slot launches first is
+    // not fixed, so the frame is picked by slot, not by order.
     logic [7:0] cap [0:255]; int cap_n = 0; logic cap_done = 0;
     always_ff @(posedge clk) begin
-        if (rst_n && tv && !cap_done) begin
+        if (rst_n && tv && !cap_done && gen.sel == '0) begin
             for (int k = 0; k < 8; k++) if (tk[k]) begin
                 if (cap_n < 256) cap[cap_n] = td[k*8 +: 8];
                 cap_n++;
@@ -709,8 +716,8 @@ module tb_flow_gen_multi;
 
         $display("flow_gen_multi: fid1=%0d fid3=%0d len7={128:%0d,192:%0d,256:%0d} (%0d pass, %0d fail)",
                  seen_a, seen_b, len7_128, len7_192, len7_256, g_pass, g_fail);
-        if (g_fail == 0) $display("ALL FLOW_GEN_MULTI SCENARIOS PASS");
-        else $display("FAILED with %0d error(s)", g_fail);
+        if (g_fail != 0) $fatal(1, "tb_flow_gen_multi: FAILED with %0d error(s)", g_fail);
+        $display("ALL FLOW_GEN_MULTI SCENARIOS PASS");
         $finish;
     end
 

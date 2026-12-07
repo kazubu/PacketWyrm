@@ -463,9 +463,16 @@ replaced is kept, frozen, as a simulation-only reference
 runs it and the template generator side by side from the same flow
 configuration -- the reference from the decoded structured row, the new one from
 the wire row the real host builder produces (linked in over DPI-C) -- under the
-same random backpressure and `stats_clear`, and requires `tdata` / `tkeep` /
-`tlast` / `tvalid` / `tstampable` and the TX counters to be identical every
-cycle, across a directed feature matrix and random configurations.
+same random backpressure and `stats_clear`, across a directed feature matrix
+and random configurations. Until the scheduler moved into RAM (below) it
+required identical output every cycle; the two now schedule differently, so it
+requires that **every flow emits the same sequence of frames** (each beat's
+`tdata` / `tkeep`, and `tstampable`), with a launch timestamp made a function of
+(slot, frame number) so that it is comparable, and that the TX counters match a
+count of what was emitted. Slots that emit a frame of 16 bytes or less -- only
+reachable with lengths the host refuses -- are left out: after such a frame the
+next launch can precede the pipeline's re-read of the slot state, in the old
+generator and the new one alike.
 **Measured cost (AS02MC04, xcku3p-ffvb676-1-e).** Full builds of the commit
 before the template generator (`1599772`) and of the template generator
 (`9fbb236`, i.e. *before* the TX-counter RAM above), both with Vivado v2025.2,
@@ -525,6 +532,146 @@ its select ≈ 600 / 2,112, `cur_len` ≈ 80 / 512, the counter RAM and its read
 ≈ 260. Reducing it further means touching the scheduling logic. In the data
 plane as a whole the parsers (≈ 21 k LUT each) and the field classifier
 (≈ 16 k) are now the larger items.
+
+**Scheduler state in RAM.** The per-slot flip-flops above
+(sequence number, swept length, token bucket, and the per-slot rate / cap / cost
+registers) are gone; a slot now costs RAM depth:
+
+- `sl_mem` holds {swept length, sequence number}; read for the picked slot,
+  written at launch.
+- `tk_mem` holds each token bucket as {cycle stamp, tokens}, evaluated
+  **lazily**: level(t) = tokens + rate × (t − stamp), clamped. A **scan** visits
+  one of the port's slots per cycle (slots of other ports are skipped, so the
+  scan period is the number of flows on the port), evaluates its bucket with one
+  shared multiplier and sets the slot's `ready` bit once it holds a frame's
+  cost; it also re-bases old stamps and starts a new row's bucket at 0.
+- The `HOT` (default 16) most recently launched slots each keep a token register
+  that accrues every cycle, exactly as every slot's did before. A flow that
+  keeps transmitting is therefore paced to the cycle with no scan latency. A
+  frame occupies the port for at least 8 cycles, so no more than
+  `NUM_SLOTS`/8 launches fit in one scan period: with `HOT` above that, every
+  flow that can launch more often than the scan comes round always has a unit.
+  A slot handed a unit after a scanned launch gets the tokens that accrued
+  between its stamp and the launch added a few cycles later (same multiplier).
+- A scanned bucket may run past cap by what the flow accrues in one scan period
+  (rate × `NUM_SLOTS` cycles, and always under one frame), so the tokens a flow
+  accrues while it waits to be found are not lost. No token is created, so no
+  flow exceeds its rate. The allowance was first cap + cost − 1; on hardware
+  that let a flow send `burst_size` + 1 frames back to back after waiting for
+  the port (see below), so it is now tied to the scan period: the frame after a
+  burst follows no sooner than one scan period short of the flow's interval.
+- The generator reads scheduling descriptors at two indices only (scan
+  position, picked slot) and takes one "mine" bit per slot. The flow table
+  therefore keeps the descriptors in a distributed RAM with two read ports per
+  generator and only a valid bit + egress port per slot in flip-flops; the
+  per-flow latency-correction table is a RAM as well, with a per-slot flag
+  that makes it read 0 from reset until written. Measured (`c0747d2`, 32
+  flows, build only): flow table LUT / FF 4,777 / 5,452 → 1,792 / 1,423, the
+  2,048 latency-correction flip-flops gone, total LUT 93,818 → 89,854, WNS
+  +0.134 ns. With 128 flows (`84b77cc`, on hardware): generators 13,251 /
+  13,363 LUT and 4,288 / 4,319 FF, total LUT 105,494 (64.83%), 281 block RAM
+  tiles, WNS +0.013 ns (`pick_qq` → `sl_mem` write enable; that write is
+  registered since, not synthesized). Full table and hardware results:
+  `CHANGELOG.md` ("128 flows").
+
+The first build of this (`8f074d4`, build_id `0x6b158441`, same tool and flow,
+post-route, one run) **missed timing and was not put on hardware**: WNS
+−0.209 ns, 382 failing endpoints, 379 of them in the generators -- the unit
+token registers and the `tk_mem` data inputs, reached from the staged slot
+(`pick_qq`) or the correction's unit index through a 16:1 unit select followed
+by two carry chains (19 levels). Measured there, per generator (port 0 / 1):
+LUT 7,214 / 7,630 (was 7,154 / 5,899 in `c3ada23`), of which LUTRAM 244 (was
+124); FF 3,420 / 3,419 (was 5,516 / 4,493); 2 DSP48E2 each for the multiplier;
+`sl_mem`, `tk_mem` and `stat_mem` all inferred as distributed RAM. Whole
+design: LUT 93,267 (57.32%), FF 89,055, 199.5 block RAM tiles, 10 DSP.
+
+The launch arithmetic was then restructured: every unit computes "accrued −
+cost" itself and a launch only selects it; a scanned launch starts its unit
+from a value registered a stage earlier; the hand-over correction is applied
+one stage after the multiplier; and a unit's level goes to `tk_mem` the cycle
+after it changes instead of in the launch cycle. That version (`8a573a0`,
+build_id `0x6b158d2b`) **meets timing and was validated on hardware**:
+
+| | `c3ada23` | `8f074d4` (failed) | `8a573a0` |
+|---|---:|---:|---:|
+| total CLB LUT | 89,691 (55.12%) | 93,267 (57.32%) | 94,175 (57.88%) |
+| total FF | 92,225 | 89,055 | 89,182 |
+| block RAM tiles / DSP | 199.5 / 6 | 199.5 / 10 | 199.5 / 10 |
+| WNS / WHS | +0.134 / +0.010 ns | −0.209 / +0.003 ns | +0.198 / +0.010 ns |
+| generator logic LUT, port 0 / 1 | 7,030 / 5,775 | 6,970 / 7,386 | 7,995 / 7,181 |
+| generator LUTRAM, port 0 / 1 | 124 / 124 | 244 / 244 | 268 / 268 |
+| generator FF, port 0 / 1 | 5,516 / 4,493 | 3,420 / 3,419 | 3,496 / 3,486 |
+
+At 32 flows the RAM-based scheduler is therefore **larger in LUTs** than the
+flip-flop one (+965 / +1,406 logic LUT per generator) and smaller in FF
+(−2,020 / −1,007); what it buys is that the slot count no longer multiplies the
+logic. WNS is set by the PCIe IP; the generator's worst path is `pick_q` →
+`paylen_l` at +0.420 ns, the unit token registers have +1.0 ns and the `tk_mem`
+data inputs +0.6 ns.
+
+On hardware (`8a573a0` against `c3ada23`): single rate-limited flow at 1 M /
+100 k / 10 k pps within 20 ppm of before; 32 flows at 50–205 Mbps each within
+−0.136%..−0.024% of the configured rate (before: −1.074%..−0.292%); a saturated
+port carries the same total with the same per-flow spread; no flow more than
+44 ppm slower than before in any test; line rate 14.205–14.206 Mpps at 64 B;
+stop / restart, 2,000 re-commits, soft reset, the 293-flow pattern matrix byte
+for byte and a 6-minute soak pass. **One difference was a defect:** a flow with
+`burst_size` 16 that had waited for the port sent 17 frames back to back
+(`burst_size` 4: 4, where the previous scheduler sent 3), and a `burst_size` 1
+flow sent one frame 123 ticks after the previous instead of 352. Cause: the
+cap + cost − 1 allowance. The allowance is now one scan period of accrual
+(above). In simulation `sim_sched` reproduces the 17 with the old allowance and
+gives 1 / 4 / 16 with the new one (previous scheduler: 1 / 4 / 16). The
+simulation results below are from the fixed version.
+
+The fixed version (`46c52d2`, build_id `0x6b159bc6`) **meets timing and was
+validated on hardware**: total LUT 93,818 (57.66%), FF 89,376, 199.5 block RAM
+tiles, 10 DSP; WNS +0.060 ns, set by flow-table descriptor RAM → generator 0
+`csum_qq` (13 levels; +0.592 ns in `8a573a0`, so this path moves by several
+tenths of a ns between runs); generator logic LUT / FF 7,450 / 3,586 (port 0)
+and 7,285 / 3,566 (port 1); the unit token registers have +0.8 ns, the `tk_mem`
+data inputs +0.7 ns.
+
+| On hardware | `c3ada23` (flip-flops) | `8a573a0` | `46c52d2` |
+|---|---|---|---|
+| longest back-to-back run, `burst_size` 1 / 4 / 16 | 1 / 3 / 16 | 1 / 4 / 17 | 1 / 3 / 16 |
+| shortest frame interval, `burst_size` 1 | 352 ticks | 123 ticks | 352 ticks |
+| single flow at 1 M / 100 k / 10 k pps configured | 964,529.08 / 99,650.80 / 9,980.24 pps | within 20 ppm | within 25 ppm |
+| 32 flows at 50–205 Mbps: per-flow difference from the configured rate | −1.074%..−0.292% | −0.136%..−0.024% | −0.868%..−0.239% |
+| 32 flows saturating the port (256 B): total | 4,464,297.4 pps | 4,464,278.1 pps | 4,464,213.0 pps |
+| line-rate latency / jitter maximum (74 B) | 32–33 / 1–2 ticks | 34 / 2–3 ticks | 32 / 1–2 ticks |
+
+All tests end with tx = rx and no loss / duplicate / reorder; the regression
+set of the previous step passes (line rate 14.204–14.206 Mpps at 64 B, 2,000
+re-commits, soft reset, pattern matrix byte for byte, 6-minute soak). In the
+50–205 Mbps test every flow is faster than under the flip-flop scheduler
+(+534..+2,988 ppm) but further from the configured rate than `8a573a0` was:
+the large allowance had also covered the time a full bucket waits for the port,
+which the scan-period allowance does not. That wait is where `burst_size: 1`
+flows lose rate in all three (see the note under the table below).
+
+What changes for traffic: **when** a frame leaves. Frame contents, sequence
+numbers, per-flow frame order and the round-robin are the same.
+`sim/flow_sched_tb` (`make sim_sched`, 128 slots) runs the new scheduler next to
+the previous one (frozen as `sim/ref/pw_flow_gen_multi_sref.sv`) and checks,
+with these results in simulation:
+
+| Scenario | Result |
+|---|---|
+| one flow, burst 1, 8 rates × 3 frame sizes (line rate down to a frame per ~4,000 cycles) | 29,914 launch intervals, all identical to the previous scheduler |
+| one flow, burst 2..16 | frame count within 1 of the previous scheduler |
+| one 450 kpps flow with burst 1 / 4 / 16 behind 31 flows of 1518-byte frames | longest back-to-back run 1 / 4 / 16 (previous 1 / 4 / 16); shortest gap at burst 1: 229 cycles (previous 353) |
+| 8 / 40 / 128 flows, ~50% load, 400,000 cycles | frames nominal 7,320 / 9,185 / 7,624; new 7,288 / 9,178 / 7,617; previous 7,288 / 9,162 / 7,616 |
+| 12 / 128 flows saturating the port, 300,000 cycles | frames new 33,329 / 33,290, previous 33,330 / 33,298; per-flow spread 1 frame in both |
+| 4 / 8 / 12 fast flows (60% of the port) + 100 slow flows | worst fast-flow shortfall from nominal: new 10.5 / 6.4 / 4.9%, previous 11.4 / 8.1 / 7.1% |
+| row invalidated, then valid again | stops within 16 cycles; resumes at its rate with the next sequence number |
+| flows slower than the stamp range (a frame per 1,100 .. 30,000 cycles) | frame counts equal to the previous scheduler |
+| every launch, all scenarios | conforms to a testbench token bucket of depth cap + one scan period of accrual (0 violations) |
+
+The shortfall from nominal in the 8-flow and fast-flow rows is not new: with
+`burst_size: 1` the bucket is one frame deep, so whatever accrues while a full
+bucket waits (for the port, or the few cycles of the launch pipeline) is
+dropped. Both schedulers do this for a flow that keeps transmitting.
 
 `pw_csr_window` itself is untouched and still backs the legacy flow window + the
 classifier window. The legacy
@@ -632,7 +779,7 @@ it accumulates the **true** one-way latency *per sample* — min/max/sum and the
 histogram all bin the corrected value. This replaces the earlier SW read-time
 single-offset correction, which left min/max/avg smeared by the ~1.6 ppm skew.
 **Per-flow (Stage 2):** the data plane holds a `lat_corr_table[NUM_FLOWS]`
-(written by the CSR window `0x0180 + slot*8`, atomic LO-stage/HI-commit). For
+(written by the CSR window `0x1_0000 + slot*8`, atomic LO-stage/HI-commit). For
 each classified TEST_RX event it looks up `corr[local_flow_id]` and — crucially,
 to hold dp_clk timing — **registers it (with the key/wts/result) one extra cycle
 (+5) before the checker**, so the 16:1 table mux is off the checker's
@@ -695,7 +842,11 @@ pwfpga_top
 ### pcie_endpoint / bar_csr
 
 - Wrap the Xilinx PCIe Gen3 hard IP.
-- Expose BAR0 as a 64 KB CSR space (AXI-Lite).
+- Expose BAR0 as a 1 MB CSR space (AXI-Lite; 20 address bits. 64 KB before
+  `CAP_WIDE_MAP`). `pw_csr_full` decodes the registers and fixed windows in the
+  low 64 KB and the per-flow windows above it (`csr-map.md`); windows that
+  decode a 16-bit offset (SPI, punt, inject) are gated to the low 64 KB so a
+  write above it cannot alias onto them.
 - Implement the read-latch behaviour for 64-bit counter pairs
   (`_low` read latches `_high`).
 - No DMA in Phase 1. Phase 2 adds slow-path RX / TX DMA rings.
@@ -829,7 +980,7 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
   builds the mask (relaxing modifier-randomized / match-narrowed bits), and
   searches a **seed** that places the masked keys at most `WAYS` to a bucket. The compiler
   routes `classify: header` flows here; the field classifier carries punt/
-  forward. CSR: `PWFPGA_WIN_FC_HASH` @ 0x3000 + mask window @ 0x2F00 + seed reg.
+  forward. CSR: `PWFPGA_WIN_FC_HASH` @ 0x8_0000 + mask window @ 0x2F00 + seed reg.
 
 ### flowid_map (`pw_flowid_map`)
 

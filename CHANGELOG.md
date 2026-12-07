@@ -8,6 +8,246 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Flow scaling: commit ids used below
+
+The four sections that follow (128 flows, scheduling descriptors in RAM,
+scheduler state in RAM, 1 MB register map) quote commit ids of the development
+builds that were measured and put on hardware. Those commits are not in this
+history; the bitstreams carry their git ids. They correspond to this history as
+follows (identical `rtl/` and `fpga/` trees):
+
+| Development build | build_id | Commit here |
+|---|---|---|
+| `c3ada23` (1 MB map, 32 flows) | `0x6b15768e` | `8c726c0` |
+| `46c52d2` (scheduler in RAM, 32 flows) | `0x6b159bc6` | `c27f760` |
+| `8da17a8` (128 flows) | `0x6b166d31` | `32e97b4` |
+
+`8f074d4`, `8a573a0` (earlier forms of the scheduler), `c0747d2` (scheduling
+descriptors in RAM, 32 flows, build only) and `84b77cc` (128 flows before the
+sequence-RAM write was registered) have no counterpart here: `79ed91a` is
+`c0747d2` plus that registered write and was not built on its own.
+
+### Changed (128 flows)
+
+Last step of scaling the flow count: **the phase-3 bitstream now has 128 flow
+slots** (generator and checker; `num_local_flows` = 128). **Measured and
+validated on hardware** as `84b77cc` (build_id `0x6b161c3f`), with the 32-flow
+step before it (`c0747d2`, build only) for comparison; same tool and flow,
+post-route, one run each:
+
+| | `46c52d2` (32) | `c0747d2` (32) | `84b77cc` (128) |
+|---|---:|---:|---:|
+| total CLB LUT | 93,818 (57.66%) | 89,854 (55.22%) | 105,494 (64.83%) |
+| total FF | 89,376 | 83,249 | 85,866 |
+| block RAM tiles | 199.5 | 199.5 | 281 (78.06%) |
+| WNS | +0.060 ns | +0.134 ns | +0.013 ns |
+| flow table LUT / FF | 4,777 / 5,452 | 1,792 / 1,423 | 3,422 / 2,188 |
+| flow table RAMB36 | 42 | 42 | 113 |
+| generator LUT, port 0 / 1 | 7,718 / 7,553 | 7,535 / 7,523 | 13,251 / 13,363 |
+| generator FF, port 0 / 1 | 3,586 / 3,566 | 3,538 / 3,539 | 4,288 / 4,319 |
+| hash classifier RAMB36 (each of 2) | 5 | 5 | 10 |
+
+(LUT counts include LUTs used as RAM.) Going from 32 to 128 flows costs about
+15,600 LUT and 81.5 block RAM tiles; the block RAM is mostly the two template
+banks per flow in the flow table. Timing is met with +0.013 ns, on generator 0
+`pick_qq` → the `sl_mem` write enable; that write is registered in the commit
+after it. That version (`8da17a8`, build_id `0x6b166d31`) is **measured and on
+hardware**: WNS +0.139 ns (flow-table staging RAM → `beat_acc`), the `sl_mem`
+write enable has +2.4 ns or more, total LUT 106,313 (65.33%), FF 86,008, 281
+block RAM tiles. With it `flow_commit()` takes 255–306 µs again, the matrix
+flow that had lost its first frames reads from the first frame, and rates,
+bursts, line rate and the 128-flow tests match `84b77cc` (no flow more than
+100 ppm slower).
+
+**Clearing statistics under traffic leaves one flow at tx = rx + 1** in some
+runs. Seen in the 2,000 re-commit test, it turned out to be independent of
+re-commits and of `8da17a8`: all four combinations of the `84b77cc` / `8da17a8`
+bitstream and library show it (5–13 of 24 runs each, always one flow, always by
+one, always in this direction), it appears with zero re-commits (7 of 24), and
+never when the clear is issued while the flows are stopped (0 of 24 with 2,000
+re-commits on either bitstream; 0 of 4 each with 32-flow and 128-flow
+configurations on `8da17a8`). Once present the difference does not grow. In the RTL the
+transmit counters clear in the cycle of the clear, while the RX checker walks
+its record RAM (`NUM_FLOWS` + 1 cycles) and drops events during the walk, and
+the latency histogram does the same over `NUM_FLOWS` × 16 cycles: at 128 flows
+that is 129 and 2,048 cycles (0.83 and 13 µs), four times the 32-flow windows.
+That matches the direction (a frame counted by the generator, its arrival
+dropped), the histogram total falling further short than the frame count, and
+the direction having been the opposite (rx = tx + 1, a frame sent before the
+clear and received after it) on 32-flow images; it has not been confirmed by
+an experiment that changes the walk. **Not changed here.**
+
+Observed and not changed:
+
+- The shortest interval of a `burst_size: 1` flow after waiting for the port is
+  335 ticks (352 with 32 slots): the kept-token allowance is one scan period,
+  which is now up to 128 cycles.
+- With `test start`, histogram totals fall short of the received count by one
+  or two frames in many flows (60 of 128; all 32 of a 32-flow configuration,
+  so not a consequence of 128 flows); with `flow start` all match. `test
+  start` clears statistics after generation has begun.
+
+One regression test failed and is addressed below: a byte-for-byte matrix flow
+(`ip-sweep-60-1518-131`) lost its first 8–9 frames to the reading tool, which
+starts reading when `flow_commit()` returns. That call took 469–893 µs instead
+of 269–280 µs because the wait after a commit had been raised to a fixed
+400 µs. Frame contents matched; at 1/25 of the rate nothing was lost.
+
+**Needs a new bitstream and the matching host software together** for
+`classify: header` flows: the hash exact table is now 512 buckets × 2 entries
+(was 128 × 1) so that 128 header-classified flows can be placed, and the
+library refuses to program header-classified flows into a bitstream that
+reports another geometry (register `0x0028`). Capabilities are unchanged
+(`0x3AD`); `classify: map` flows and everything else work across the two.
+
+- Board top: `NUM_FLOWS` 32 → 128, `HASH_DEPTH` / `HASH_WAYS` 128 / 1 → 512 / 2.
+- Host: hash geometry constants follow. The wait after a flow commit is now
+  the commit walk of the card's row count plus half (128 rows: about 215 µs)
+  instead of a fixed time.
+- Unit test: 128 header-classified flows of three numbering shapes are placed,
+  each in its own table slot.
+
+### Changed (scheduling descriptors and latency correction in RAM)
+
+Third step of scaling the flow count (count still 32). **Not synthesized and
+not on hardware yet** — no resource, timing or hardware numbers exist for this
+change. No register, capability or host change.
+
+- The flow table's per-slot scheduling descriptors (131 flip-flops per slot)
+  are a distributed RAM with two read ports per generator; only each slot's
+  valid bit and egress port stay in flip-flops. The generators read them at
+  the scan position and the picked slot and take one "mine" bit per slot.
+- The per-flow latency-correction table is a RAM too; a per-slot flag makes a
+  slot read 0 from reset until it is written, as the reset-to-zero registers
+  did.
+
+### Changed (generator: scheduler state in RAM)
+
+Second step of scaling the flow count past 32 (count still 32). No register or
+capability change. The first build (`8f074d4`) missed timing (WNS −0.209 ns) and
+was not flashed. The restructured one (`8a573a0`, build_id `0x6b158d2b`) meets
+timing (WNS +0.198 ns, set by the PCIe IP) and was validated on hardware; at 32
+flows it uses more LUTs than before (total 94,175 vs 89,691) and fewer FF. On
+hardware it showed one defect — `burst_size` + 1 frames back to back after a
+flow had waited for the port — fixed by tying the kept-token allowance to the
+scan period. The fixed version (`46c52d2`, build_id `0x6b159bc6`) **meets
+timing (WNS +0.060 ns) and is validated on hardware**: runs of 1 / 3 / 16 for
+`burst_size` 1 / 4 / 16 and a 352-tick minimum interval, both as before the
+change; total LUT 93,818, FF 89,376. Numbers and the hardware comparison:
+`docs/design/rtl-modules.md` ("Scheduler state in RAM").
+
+Host fixes found by the same hardware run:
+
+- `pktwyrm firmware update --boot` aborted with "buffer overflow detected"
+  right after triggering the reload (a 512-byte buffer passed to `realpath`,
+  added with the bridge re-enumeration fallback). The flash was already written
+  and verified; the card needed a manual remove + rescan. Fixed and confirmed
+  on hardware (three updates, including 1 MB ↔ 64 KB BAR0 changes with the
+  bridge window already 2 MB); the fallback itself is still not run on hardware.
+- A bitstream without `CAP_WIDE_MAP` is now refused even when there is nothing
+  to program, so a daemon started with no flows reports the reason too
+  (confirmed on hardware).
+
+- **Per-slot scheduler state moved from flip-flops to RAM**: sequence number and
+  swept length in `sl_mem`, token buckets in `tk_mem`. A bucket is evaluated
+  lazily from {cycle stamp, tokens} by a scan that visits one of the port's
+  flows per cycle; the 16 most recently launched flows keep a per-cycle token
+  register (`HOT` units), so a flow that keeps transmitting is paced exactly as
+  before. Details and the simulation results table: `docs/design/rtl-modules.md`
+  ("Scheduler state in RAM").
+- **What changes on the wire: when a frame leaves.** Frame contents, sequence
+  numbers and per-flow order are the same. A single flow's launch intervals are
+  identical to the previous scheduler in simulation (29,914 intervals). With
+  many flows, a flow that is not among the 16 most recent is noticed up to one
+  scan period (≤ the number of flows on the port, in cycles) after its bucket
+  fills; the tokens it accrues in that time are kept, so its rate is
+  unaffected. No flow exceeds its rate.
+- `sim_equiv` now requires identical frames per flow rather than identical
+  output every cycle. New `sim_sched` compares pacing, rates and bursts with the
+  previous scheduler (frozen in `sim/ref/pw_flow_gen_multi_sref.sv`) and checks
+  every launch against a token bucket. Six mutations of the new scheduler were
+  tried; five are caught, the sixth was redundant logic, since removed.
+- `tb_flow_gen_multi` / `tb_flow_gen_encap` now fail the build on a failed
+  check (they printed the failure and exited 0).
+
+### Changed (register map: 1 MB BAR0, per-flow windows above 64 KB)
+
+First step of scaling the flow count past 32. The flow count itself is
+unchanged (32). **Measured and validated on hardware** as commit `c3ada23`
+(build_id `0x6b15768e`), same tool and flow as before, post-route, one run:
+
+| | main `85f4d63` (`0x6b154556`) | `c3ada23` (`0x6b15768e`) |
+|---|---:|---:|
+| total CLB LUT | 89,966 (55.29%) | 89,691 (55.12%) |
+| total FF | 92,195 | 92,225 |
+| block RAM tiles | 199.5 | 199.5 |
+| WNS / WHS | +0.286 / +0.011 ns | +0.134 / +0.010 ns |
+| `pw_csr_full` LUT (total / logic) | 7,571 / 7,103 | 7,201 / 6,733 |
+| `pw_csr_full` FF | 11,289 | 11,301 |
+
+Timing is met. The worst path is now flow-table descriptor RAM → generator 0
+checksum stage (`dmem` → `csum_qq`, 15 levels, +0.134 ns); the PCIe IP's own
+paths follow at +0.186 ns. Worst path into `pw_csr_full` +0.672 ns, out of it
++0.523 ns (main: +1.093 / +0.919 ns). The XDMA IP accepts a 1 MB AXI-Lite
+master aperture and the clock converter a 20-bit address.
+
+On hardware: `lspci` shows BAR0 1 MB and BAR1 (XDMA) 64 KB, capabilities
+`0x3AD`. 13 line-rate conditions with tx = rx and no loss / duplicate /
+reorder (14.205–14.206 Mpps at 64 B), histogram totals, statistics clear,
+soft reset, header classification, encapsulation, the 293-flow pattern matrix
+through the daemon and byte for byte, RFC 2544, a 6-minute soak and the SPI
+flash checks all pass. The relocated latency-correction window was checked by
+writing offsets to five slots under traffic: exactly those flows moved by
+exactly those amounts. The SPI controller stays idle while 32 flow rows are
+written (the aliasing case below). New library against the old bitstream is
+refused with the `WIDE_MAP` diagnostic. Not done: a host reboot with the 1 MB
+BAR, a two-card latency-correction run.
+
+**Going from a 64 KB image to this one needs the upstream bridge window
+re-sized once.** After the reload the kernel assigned BAR0 (1 MB) but not BAR1:
+the root port's memory window was 1 MB, sized at boot for two 64 KB BARs, and
+re-scanning the card alone does not grow it. Removing the root port in sysfs
+and re-scanning gave a 2 MB window and both BARs, without a host reboot.
+`pktwyrm firmware update --boot` now does this itself when the plain re-scan
+does not bring the card back (**that fallback has not been run on hardware**).
+Whether the BIOS sizes the window correctly at a cold boot is untested.
+
+**Needs a new bitstream and the matching host software together.** Phase 3
+capabilities are now `0x3AD` (new bit 9, `CAP_WIDE_MAP`). The library refuses
+to program flows or hash entries into a bitstream without the bit, and an older
+library cannot program this bitstream (its windows are at retired addresses).
+
+- **BAR0 grows from 64 KB to 1 MB** (XDMA AXI-Lite master aperture, clock
+  converter and CSR address width 16 → 20 bits).
+- **Windows sized by the flow count moved above 64 KB**, each on its own
+  64 KB-aligned base with room for several hundred flows:
+
+  | Window | Old base | New base | Per entry | Room |
+  |---|---|---|---|---|
+  | latency correction | `0x0180` | `0x1_0000` | 8 B | — |
+  | flow table | `0x5000` | `0x2_0000` | 640 B | 409 rows |
+  | histogram | `0xA000` | `0x6_0000` | 128 B | 512 flows |
+  | stats snapshot | `0xC000` | `0x7_0000` | 128 B | 510 flows |
+  | hash table | `0x3000` | `0x8_0000` | 64 B | 2048 slots |
+
+  The registers, the fixed-size windows (flow-id map, SPI, classifier, hash
+  mask / seed) and the flow commit (`0x9FFC`), snapshot trigger (`0xFFFC`),
+  stats clear (`0xFFF8`) and data-plane reset (`0xFFF4`) registers keep their
+  addresses. The old low window addresses are retired (writes ignored, reads 0).
+- **SPI window writes are gated to the low 64 KB.** The SPI window decodes a
+  16-bit offset, so without the gate a flow-table or hash write with the same
+  low 16 bits would have landed on the SPI control registers. Covered by a new
+  `tb_csr_full` scenario (`no_alias`), which fails with the gate removed.
+- Host: `PWFPGA_CSR_DMA_OFFSET` and its probe are removed (0x10000 is a CSR
+  window now); window capacity macros follow the new map; the fake backend
+  advertises `CAP_WIDE_MAP`.
+- The phase-1 / phase-2 board tops share the PCIe IP configuration, so their
+  BAR0 is 1 MB too; they decode the low 4 KB as before.
+- The library's reason for refusing to program a card (such as the missing
+  `WIDE_MAP` bit) is now printed by `packetwyrmd` at start-up and by
+  `pw_phase3_loopback` / `pw_soak`; on hardware they had shown only a generic
+  "programming failed" line.
+
 ### Changed (RX checker: two-cycle read-modify-write)
 
 The bitstream validated on hardware (build_id `0x6b154556`) was built from a

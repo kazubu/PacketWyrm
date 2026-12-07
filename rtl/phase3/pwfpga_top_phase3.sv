@@ -20,7 +20,7 @@ import pw_classifier_pkg::*;
 import pw_axis_pkg::*;
 
 module pwfpga_top_phase3 #(
-    parameter int          ADDR_W          = 16,
+    parameter int          ADDR_W          = 20,
     parameter logic [31:0] CAPABILITIES    = 32'h0,
     parameter int          NUM_PORTS       = 2,
     parameter int          NUM_FLOWS       = 8,
@@ -439,7 +439,7 @@ module pwfpga_top_phase3 #(
     // The multi-flow generators take the full decoded flow table from the
     // CSR; each egress port's generator emits the rows targeting it.
     logic              flow_wr_en_w;
-    logic [15:0]       flow_wr_addr_w;
+    logic [ADDR_W-1:0] flow_wr_addr_w;
     logic [31:0]       flow_wr_data_w;
     logic                          map_wr_en_w;
     logic [7:0]                    map_wr_addr_w;   // MAP_DEPTH=256

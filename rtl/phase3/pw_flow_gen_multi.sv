@@ -25,11 +25,13 @@
 // to the pre-template generator: sim/flow_gen_equiv_tb compares the two cycle
 // by cycle (reference kept in sim/ref/pw_flow_gen_multi_ref.sv).
 //
-// Scheduling (UNCHANGED from the pre-template generator): a slot is eligible
-// when its row is valid, targets this egress port, and its bucket holds at
-// least one frame's cost. A round-robin pointer picks the next eligible slot at
-// each frame boundary, so concurrent flows share the port fairly; each flow's
-// average rate is set by its bucket.
+// Scheduling: a slot is eligible when its row is valid, targets this egress
+// port, and its token bucket holds at least one frame's cost. A round-robin
+// pointer picks the next eligible slot at each frame boundary, so concurrent
+// flows share the port fairly; each flow's average rate is set by its bucket.
+// The per-slot state (sequence number, swept length, bucket) is in RAM; see
+// "Scheduler state" below for how buckets are evaluated without touching every
+// slot every cycle.
 
 `default_nettype none
 
@@ -37,17 +39,26 @@ import pw_axis_pkg::*;
 
 module pw_flow_gen_multi #(
     parameter int EGRESS_PORT       = 0,
-    parameter int NUM_SLOTS         = 8
+    parameter int NUM_SLOTS         = 8,
+    // Slots with a per-cycle token register (the most recently launched ones).
+    // With HOT > NUM_SLOTS / (shortest frame in cycles, 8) every flow that can
+    // launch more often than once per scan period always has one (see below).
+    parameter int HOT               = 16
 ) (
     input  wire           clk,
     input  wire           rst_n,
 
     input  wire [63:0]    timestamp_i,
 
-    // Compact per-slot scheduling descriptors (all slots, every cycle): used
-    // for eligibility / round-robin / token buckets. Slots whose egress !=
-    // EGRESS_PORT are ignored here.
-    input  pw_flow_sched_t flow_sched_i [NUM_SLOTS],
+    // Which slots are this generator's (row valid && egress == EGRESS_PORT),
+    // one bit per slot.
+    input  wire [NUM_SLOTS-1:0] mine_i,
+    // Compact scheduling descriptors, read (combinationally) at two indices:
+    // the scan position and the picked slot.
+    output logic [$clog2(NUM_SLOTS)-1:0] sched_scan_addr_o,
+    input  pw_flow_sched_t sched_scan_i,
+    output logic [$clog2(NUM_SLOTS)-1:0] sched_pick_addr_o,
+    input  pw_flow_sched_t sched_pick_i,
     // Picked slot's arithmetic descriptor (block RAM, 1-cycle latency).
     output logic [$clog2(NUM_SLOTS)-1:0] rd_addr_o,
     input  pw_flow_desc_t  rd_desc_i,
@@ -90,17 +101,90 @@ module pw_flow_gen_multi #(
     localparam int SELW = $clog2(NUM_SLOTS);
     localparam int BW   = PW_FLOW_BEAT_AW;
     localparam int TMPL_BYTES = PW_FLOW_TMPL_BEATS * 8;
+    localparam int HW   = (HOT > 1) ? $clog2(HOT) : 1;
+    // Width of the cycle stamps kept with the lazily evaluated token buckets.
+    // The scan visits a slot every NUM_SLOTS cycles (plus the odd stalled
+    // cycle) and re-bases a stamp once it is half the range old, so 8x the
+    // scan period leaves a wide margin.
+    localparam int TW   = SELW + 3;
+    localparam logic [TW-1:0] DT_REFRESH = TW'(1) << (TW - 1);
 
     // This slot belongs to this generator's egress port.
     function automatic logic mine(input pw_flow_sched_t s);
         return s.valid && (s.egress == 4'(EGRESS_PORT));
     endfunction
 
-    // Per-slot state.
-    logic [63:0] sequence_q [NUM_SLOTS];
-    logic [31:0] tokens_q   [NUM_SLOTS];   // Q16.16
-    logic [15:0] cur_len    [NUM_SLOTS];   // current swept total frame length (0 -> use min)
+    // =====================================================================
+    // Scheduler state
+    // =====================================================================
+    // Per-slot state lives in small RAMs indexed by slot, not in per-slot
+    // flip-flops, so the number of slots costs RAM depth instead of logic:
+    //
+    //   sl_mem  {swept length, sequence number}   read for the picked slot,
+    //                                             written at launch
+    //   tk_mem  {stamp, tokens}                   the token bucket, LAZY: the
+    //           bucket held `tokens` (Q16.16) in cycle `stamp`; its level in a
+    //           later cycle t is tokens + rate * (t - stamp), clamped. Nothing
+    //           touches a bucket between the cycles it is looked at.
+    //
+    // Two things look at buckets:
+    //
+    //   * The SCAN visits one of this port's slots per cycle, round and round
+    //     (slots that are not ours are skipped, so the scan period is the number
+    //     of flows on the port, not NUM_SLOTS). It evaluates the slot's bucket
+    //     (one multiply), and when the bucket has reached a frame's cost it sets
+    //     the slot's `ready` bit -- the slot is now a candidate for the
+    //     round-robin pick. It also re-bases old stamps and starts a new row's
+    //     bucket at 0.
+    //
+    //   * HOT units. The HOT most recently launched slots each have a token
+    //     register that accrues every cycle, exactly like the per-slot
+    //     registers this scheduler used to have for every slot. A slot that
+    //     keeps transmitting is therefore paced to the cycle, with no scan
+    //     latency: this is what holds a single flow at line rate and keeps a
+    //     burst_size:1 flow's frames evenly spaced. A slot that has not
+    //     launched for a while drops out of the HOT set (least recently
+    //     launched first) and is found again by the scan.
+    //
+    // Which slots need a HOT unit: a frame occupies the port for at least 8
+    // cycles, so no more than P/8 launches fit in one scan period P <= NUM_SLOTS.
+    // A slot that launches more often than once per scan period is therefore
+    // always among the last HOT launches when HOT > NUM_SLOTS/8, i.e. it never
+    // loses its unit. Every other slot launches less often than the scan comes
+    // round, so the scan finds it less than one of its own periods late.
+    //
+    // The scan finds a slot up to one scan period after its bucket filled. So
+    // that this delay does not cost rate, a lazily evaluated bucket may run past
+    // cap by what the flow accrues in one scan period (rate * NUM_SLOTS cycles),
+    // and never by a whole frame: the tokens that accrued while the slot was
+    // waiting to be noticed are kept. The allowance is deliberately no larger
+    // than that. A bucket that could hold cap plus most of a frame would send
+    // its burst_size frames and then one more almost at once; with the
+    // allowance tied to the scan period, the frame after a burst follows no
+    // sooner than one scan period short of the flow's own frame interval. No
+    // token is ever created, so a flow never exceeds its configured rate. A HOT
+    // unit clamps at cap, as the per-slot registers did.
+    logic [TW-1:0] now_q;                       // free-running cycle stamp
 
+    logic [16+64-1:0]      sl_mem [NUM_SLOTS];
+    logic                  sl_we_q;             // registered write (see the write below)
+    logic [$clog2(NUM_SLOTS)-1:0] sl_wa_q;
+    logic [16+64-1:0]      sl_wd_q;
+    logic [NUM_SLOTS-1:0]  sl_zero;             // slot reads as {0, 0} (reset)
+    logic [TW+33-1:0]      tk_mem [NUM_SLOTS];
+    logic [NUM_SLOTS-1:0]  fresh;               // no bucket yet: the scan starts it at 0
+    logic [NUM_SLOTS-1:0]  ready;               // scanned bucket holds a frame's cost
+
+    // HOT units.
+    logic [HOT-1:0]        u_valid;
+    logic [SELW-1:0]       u_slot [HOT];
+    logic [32:0]           u_tok  [HOT];        // Q16.16, one spare bit for kept credit
+    logic [31:0]           u_r    [HOT];
+    logic [31:0]           u_cost [HOT];
+    logic [31:0]           u_cap  [HOT];
+    logic [HOT-1:0]        u_fix;               // hand-over correction still in the multiplier
+    logic [HOT-1:0]        u_rdy_q;             // registered "holds a frame's cost"
+    logic [HOT-1:0]        u_newer [HOT];       // u_newer[i][j]: i launched after j
 
     // In-flight frame: the per-frame patch context latched at frame start.
     logic [63:0]       seq_f;          // sequence number this frame carries
@@ -117,68 +201,35 @@ module pw_flow_gen_multi #(
     logic [11:0]       byte_off;
     logic [BW-1:0]     nbeat;          // template beat to read next
 
-    // Per-slot eligibility. Registered before the round-robin pick so the
-    // long tokens_q -> compare -> priority-select -> tokens_q deduction path
-    // is broken (the pick sees last cycle's eligibility). Safe: between
-    // frames a slot's bucket only grows, so a 1-cycle-stale "eligible" is
-    // still eligible, and a just-emptied slot is `active` (not re-picked)
-    // until its frame finishes, by which point eligible_q has caught up.
-    // Per-slot quasi-static fields (registered). flow_sched_i is written once at
-    // config time and then held, so pulling `mine` / token `cost` / bucket
-    // `cap` into registers takes frame_bytes()/shifts OUT of both the
-    // eligibility compare and the pick->deduct path -- the dominant timing
-    // path once NUM_SLOTS grows (32 slots blew 156.25 MHz otherwise).
-    logic        mine_q [NUM_SLOTS];
-    logic [31:0] cost_q [NUM_SLOTS];
-    logic [31:0] cap_q  [NUM_SLOTS];
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            for (int s = 0; s < NUM_SLOTS; s++) begin
-                mine_q[s] <= 1'b0; cost_q[s] <= '0; cap_q[s] <= '0;
-            end
-        end else begin
-            for (int s = 0; s < NUM_SLOTS; s++) begin
-                mine_q[s] <= mine(flow_sched_i[s]);
-                cost_q[s] <= flow_sched_i[s].cost;
-                cap_q[s]  <= flow_sched_i[s].cap;
-            end
-        end
-    end
-
-    // Eligibility. A slot is eligible when its bucket holds a frame's cost, OR
-    // when it is the currently-emitting slot (`active && s==sel`): keeping the
-    // active slot "eligible" through its own emit keeps the round-robin pick and
-    // the pick->precompute pipeline PRIMED on it, so pick_valid_qq stays high
-    // for the whole frame and the next frame can start ~1 cycle after this one
-    // ends -- eliminating the per-frame ~5-cycle pipeline-drain bubble that
-    // otherwise caps a cap=1 (burst_size:1) small-frame flow below line rate.
-    // The speculative term does NOT bypass rate limiting: the real token check
-    // moves to the launch decision below (a rate-limited flow waits there). It
-    // also does not hurt fairness -- the active slot is the round-robin LAST
-    // choice (rr_ptr = sel+1), so any other eligible slot is picked first.
+    // Eligibility. A HOT slot is eligible when its bucket holds a frame's cost,
+    // OR when it is the currently-emitting slot (`active && slot == sel`):
+    // keeping the active slot "eligible" through its own emit keeps the
+    // round-robin pick and the pick->precompute pipeline PRIMED on it, so
+    // pick_valid_qq stays high for the whole frame and the next frame can start
+    // ~1 cycle after this one ends -- eliminating the per-frame ~5-cycle
+    // pipeline-drain bubble that otherwise caps a cap=1 (burst_size:1)
+    // small-frame flow below line rate. The speculative term does NOT bypass
+    // rate limiting: the real token check is the launch decision below. It also
+    // does not hurt fairness -- the active slot is the round-robin LAST choice
+    // (rr_ptr = sel+1), so any other eligible slot is picked first.
+    // Every other slot is eligible when the scan has marked it ready.
     logic [NUM_SLOTS-1:0] eligible;
     always_comb begin
-        for (int s = 0; s < NUM_SLOTS; s++)
-            eligible[s] = mine_q[s] && ((tokens_q[s] >= cost_q[s]) ||
-                                        (active && (SELW'(s) == sel)));
+        eligible = ready;
+        for (int k = 0; k < HOT; k++)
+            if (u_valid[k] && ((u_tok[k] >= {1'b0, u_cost[k]}) ||
+                               (active && (u_slot[k] == sel))))
+                eligible[u_slot[k]] = 1'b1;
     end
+    // Registered before the round-robin pick so the compare -> priority-select
+    // path is broken (the pick sees last cycle's eligibility). Safe: between
+    // frames a bucket only grows, so a 1-cycle-stale "eligible" is still
+    // eligible, and a just-emptied slot is `active` (not re-picked) until its
+    // frame finishes, by which point eligible_q has caught up.
     logic [NUM_SLOTS-1:0] eligible_q;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) eligible_q <= '0;
         else        eligible_q <= eligible;
-    end
-
-    // Registered per-slot "bucket holds a frame's cost" flag. The launch gate
-    // uses tok_ready_q[pick_qq] (a registered lookup) instead of recomputing the
-    // token accrue+clamp+compare combinationally -- that arithmetic on the
-    // `active`/`byte_off` set path was the dp_clk-critical path. Safe: between
-    // frames a slot's bucket only grows, so a 1-cycle-stale "ready" is still
-    // ready (and the deduct below re-derives the exact accrued value).
-    logic [NUM_SLOTS-1:0] tok_ready_q;
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) tok_ready_q <= '0;
-        else for (int s = 0; s < NUM_SLOTS; s++)
-            tok_ready_q[s] <= (tokens_q[s] >= cost_q[s]);
     end
 
     // Round-robin pick: earliest eligible slot at/after rr_ptr (wrapping).
@@ -198,11 +249,11 @@ module pw_flow_gen_multi #(
     end
 
     // Register the round-robin pick so the priority select (over NUM_SLOTS)
-    // and the pick-indexed wide row mux + token arithmetic land in separate
-    // pipeline stages. Safe for the same reason eligible_q is registered:
-    // rr_ptr is stable while a frame is active and a picked slot stays
-    // eligible (its bucket only grows) until its frame starts, so a
-    // 1-cycle-stale pick selects the same slot it would have anyway.
+    // and the pick-indexed reads + arithmetic land in separate pipeline
+    // stages. Safe for the same reason eligible_q is registered: rr_ptr is
+    // stable while a frame is active and a picked slot stays eligible (its
+    // bucket only grows) until its frame starts, so a 1-cycle-stale pick
+    // selects the same slot it would have anyway.
     logic [SELW-1:0] pick_q;
     logic            pick_valid_q;
     always_ff @(posedge clk or negedge rst_n) begin
@@ -219,6 +270,7 @@ module pw_flow_gen_multi #(
 
     wire [11:0] rem  = frame_len - byte_off;
     wire        last = active && (rem <= 12'd8);
+
 
     // Per-slot TX counters {bytes[63:0], frames[47:0]}: emitted frames (for
     // tx-rx loss) and emitted L2 bytes (for tx bps). Only one slot changes at a
@@ -372,6 +424,12 @@ module pw_flow_gen_multi #(
     logic [15:0]      eff_len_l;           // swept total frame length for this frame
     logic [11:0]      paylen_l;            // payload bytes after the headers
     logic [11:0]      ovh_l;               // header overhead of the picked slot
+    // Scheduling fields and bucket of the picked slot, carried to the launch.
+    logic             mine_l;
+    logic [31:0]      cost_l, cap_l;
+    logic [15:0]      lmin_l, lmax_l, lstep_l;
+    logic [32:0]      tok_l;
+    logic [TW-1:0]    tl_l;
 
     // Effective frame length + L4 payload for the slot being fetched (pick_q):
     // the slot's current sweep position, snapped to len_min on the first frame
@@ -382,17 +440,21 @@ module pw_flow_gen_multi #(
     // length input, not this subtract.
     logic [15:0] sl_min_pk, sl_max_pk, cur_pk, eff_len_a;
     logic [11:0] ovh_pk, paylen_a, floor_pk;
+    assign sched_pick_addr_o = pick_q;
+    wire pw_flow_sched_t pk_sched = sched_pick_i;
+    wire [16+64-1:0]     pk_sl    = sl_zero[pick_q] ? '0 : sl_mem[pick_q];
+    wire [TW+33-1:0]     pk_tk    = tk_mem[pick_q];
     always_comb begin
-        sl_min_pk = flow_sched_i[pick_q].len_min;
-        sl_max_pk = flow_sched_i[pick_q].len_max;
-        ovh_pk    = flow_sched_i[pick_q].ovh;
-        cur_pk    = cur_len[pick_q];
+        sl_min_pk = pk_sched.len_min;
+        sl_max_pk = pk_sched.len_max;
+        ovh_pk    = pk_sched.ovh;
+        cur_pk    = pk_sl[64 +: 16];
         eff_len_a = (cur_pk < sl_min_pk || cur_pk > sl_max_pk) ? sl_min_pk : cur_pk;
         // Payload = total - header overhead. TEST reserves a 32-byte test-header
         // region as the payload floor; raw templates (L4RAW/L3RAW/L2RAW) carry no
         // test header, so their floor is 0 (enabling a true 64-byte frame). ovh
         // is already template-aware (pw_frame_bytes in the sched descriptor).
-        floor_pk  = (flow_sched_i[pick_q].frame_template == 2'd0) ? 12'd32 : 12'd0;
+        floor_pk  = (pk_sched.frame_template == 2'd0) ? 12'd32 : 12'd0;
         paylen_a  = (eff_len_a > {4'b0, ovh_pk} + {4'b0, floor_pk})
                     ? 12'(eff_len_a - {4'b0, ovh_pk}) : floor_pk;
     end
@@ -401,10 +463,20 @@ module pw_flow_gen_multi #(
         if (!rst_n) begin
             pick_l <= '0; pvalid_l <= 1'b0; seq_l <= '0; eff_len_l <= '0; paylen_l <= 12'd32;
             ovh_l <= '0;
+            mine_l <= 1'b0; cost_l <= '0; cap_l <= '0; lmin_l <= '0; lmax_l <= '0; lstep_l <= '0;
+            tok_l <= '0; tl_l <= '0;
         end else begin
+            mine_l    <= mine(pk_sched);
+            cost_l    <= pk_sched.cost;
+            cap_l     <= pk_sched.cap;
+            lmin_l    <= pk_sched.len_min;
+            lmax_l    <= pk_sched.len_max;
+            lstep_l   <= pk_sched.len_step;
+            tok_l     <= pk_tk[32:0];
+            tl_l      <= pk_tk[33 +: TW];
             pick_l    <= pick_q;
             pvalid_l  <= pick_valid_q;
-            seq_l     <= sequence_q[pick_q];
+            seq_l     <= pk_sl[63:0];
             eff_len_l <= eff_len_a;
             paylen_l  <= paylen_a;
             ovh_l     <= ovh_pk;
@@ -473,8 +545,16 @@ module pw_flow_gen_multi #(
     logic [15:0]       eff_len_qq;         // total frame length used (drives sweep advance)
     logic [31:0]       tokens_fp_qq;
     logic [1:0]        tmpl_qq;
+    logic              mine_qq, tokok_qq;
+    logic [31:0]       cost_qq, cap_qq;
+    logic [15:0]       lmin_qq, lmax_qq, lstep_qq;
+    logic [32:0]       tok_qq;
+    logic [32:0]       nnew_qq;            // scanned bucket less one frame
+    logic [TW-1:0]     tl_qq;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            mine_qq <= 1'b0; tokok_qq <= 1'b0; cost_qq <= '0; cap_qq <= '0;
+            lmin_qq <= '0; lmax_qq <= '0; lstep_qq <= '0; tok_qq <= '0; tl_qq <= '0; nnew_qq <= '0;
             pick_qq <= '0; pick_valid_qq <= 1'b0; seq_qq <= '0;
             scrl_qq <= '0; scrh_qq <= '0; len_qq <= '0; csum_qq <= '0;
             psa_qq <= '0; psb_qq <= '0; flen_qq <= '0; eff_len_qq <= '0;
@@ -493,6 +573,218 @@ module pw_flow_gen_multi #(
             eff_len_qq    <= eff_len_l;
             tokens_fp_qq  <= rd_desc_i.tokens_fp;
             tmpl_qq       <= rd_desc_i.frame_template;
+            mine_qq       <= mine_l;
+            tokok_qq      <= (tok_l >= {1'b0, cost_l});
+            cost_qq       <= cost_l;
+            cap_qq        <= cap_l;
+            lmin_qq       <= lmin_l;
+            lmax_qq       <= lmax_l;
+            lstep_qq      <= lstep_l;
+            tok_qq        <= tok_l;
+            nnew_qq       <= tok_l - {1'b0, cost_l};
+            tl_qq         <= tl_l;
+        end
+    end
+
+    // =====================================================================
+    // Launch decision
+    // =====================================================================
+    // The staged slot (pick_qq) either has a HOT unit -- then the unit's token
+    // register and its registered ready flag decide, exactly as the per-slot
+    // registers used to -- or it was found by the scan: then its `ready` bit
+    // decides and the bucket value is the one read from tk_mem two stages ago.
+    logic          hit;
+    logic [HW-1:0] hk;
+    always_comb begin
+        hit = 1'b0; hk = '0;
+        for (int k = 0; k < HOT; k++)
+            if (u_valid[k] && (u_slot[k] == pick_qq)) begin hit = 1'b1; hk = HW'(k); end
+    end
+    // Unit to hand to a slot that has none: a free one, else the least
+    // recently launched.
+    logic          vfree;
+    logic [HW-1:0] vk;
+    always_comb begin
+        vfree = 1'b0; vk = '0;
+        for (int k = HOT - 1; k >= 0; k--) begin
+            automatic logic oldest = 1'b1;
+            for (int j = 0; j < HOT; j++)
+                if (j != k && !u_newer[j][k]) oldest = 1'b0;
+            if (oldest && !vfree) vk = HW'(k);
+        end
+        for (int k = HOT - 1; k >= 0; k--)
+            if (!u_valid[k]) begin vfree = 1'b1; vk = HW'(k); end
+    end
+
+    wire          launch = start && mine_qq &&
+                           (hit ? u_rdy_q[hk] : (ready[pick_qq] && tokok_qq));
+    // The staged slot stopped being ours (row invalidated / moved to another
+    // port): forget it at once so the pick moves on.
+    wire          drop   = start && !mine_qq;
+    wire [HW-1:0] l_unit = hit ? hk : vk;
+
+    // Token arithmetic is kept OFF the slot -> unit lookup:
+    //   * a HOT launch deducts inside the unit (every unit computes
+    //     "accrued - cost" each cycle; the launch only selects it), on the
+    //     unit's own copies of rate / cap / cost -- the ones its ready flag was
+    //     computed from;
+    //   * a scanned launch starts its unit from nnew_qq (the bucket as the scan
+    //     left it, less one frame, registered a stage earlier); what accrued
+    //     between that stamp and now is added a few cycles later (the
+    //     hand-over correction below).
+    function automatic logic [33:0] accrue(input logic [32:0] tok, input logic [31:0] r,
+                                           input logic [31:0] cap);
+        logic [33:0] sum;
+        sum = {1'b0, tok} + {2'b0, r};
+        return (tok >= {1'b0, cap}) ? {1'b0, tok} : (sum > {2'b0, cap}) ? {2'b0, cap} : sum;
+    endfunction
+
+    // =====================================================================
+    // Scan + the shared lazy-evaluation multiplier
+    // =====================================================================
+    // S0 reads a slot's bucket and scheduling entry, S1 multiplies rate by the
+    // stamp age, S2 decides. The same pipeline carries the one-off correction
+    // of a slot that just got a HOT unit (rate * age of the bucket it came
+    // from). A visit that is in the
+    // pipeline while its slot launches needs no special care: by the time it
+    // reaches (or is retried in) S2 the slot has a HOT unit, and a HOT slot's
+    // visit ignores what was read.
+    // The scan steps through the slots of this port only. mine_v_q is one bit
+    // per slot (valid && egress == this port), registered; sc_nxt is the next
+    // set bit after the slot visited last. A slot that still has a visit in the
+    // pipeline is not visited again until that one is through (with one or two
+    // flows on the port the scan simply idles in between).
+    logic [NUM_SLOTS-1:0] mine_v_q;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) mine_v_q <= '0;
+        else        mine_v_q <= mine_i;
+    end
+    logic [SELW-1:0] sc_idx;                    // slot to visit now (registered)
+    logic            sc_any;                    // ... and it was ours when chosen
+    logic [SELW-1:0] sc_nxt;                    // next of our slots after sc_idx
+    logic            sc_nxt_any;
+    always_comb begin
+        sc_nxt     = sc_idx;
+        sc_nxt_any = 1'b0;
+        for (int i = NUM_SLOTS; i >= 1; i--) begin
+            automatic int idx = (int'(sc_idx) + i) % NUM_SLOTS;
+            if (mine_v_q[idx]) begin
+                sc_nxt     = SELW'(idx);
+                sc_nxt_any = 1'b1;
+            end
+        end
+    end
+    assign sched_scan_addr_o = sc_idx;
+    wire pw_flow_sched_t sc_sched = sched_scan_i;
+    wire [TW+33-1:0]     sc_rd    = tk_mem[sc_idx];
+
+    logic            fx_v;                      // pending correction request
+    logic [SELW-1:0] fx_slot;
+    logic [HW-1:0]   fx_unit;
+    logic [TW-1:0]   fx_dt;
+    logic [31:0]     fx_r, fx_cap, fx_cost;
+
+    logic            s1_v, s1_fix, s1_mine;
+    logic [SELW-1:0] s1_slot;
+    logic [HW-1:0]   s1_unit;
+    logic [32:0]     s1_tok;
+    logic [TW-1:0]   s1_dt, s1_tb;
+    logic [31:0]     s1_r, s1_cap, s1_cost;
+
+    logic            s2_v, s2_fix, s2_mine;
+    logic [SELW-1:0] s2_slot;
+    logic [HW-1:0]   s2_unit;
+    logic [32:0]     s2_tok;
+    logic [TW-1:0]   s2_dt, s2_tb;
+    logic [31:0]     s2_cap, s2_cost, s2_r;
+    (* use_dsp = "yes" *) logic [32+TW-1:0] s2_p;   // rate * age
+
+    // S2 decision.
+    logic            s2_hit;
+    logic [HW-1:0]   s2_hk;
+    always_comb begin
+        s2_hit = 1'b0; s2_hk = '0;
+        for (int k = 0; k < HOT; k++)
+            if (u_valid[k] && (u_slot[k] == s2_slot)) begin s2_hit = 1'b1; s2_hk = HW'(k); end
+    end
+    wire [32+TW:0] s2_vu   = {{TW{1'b0}}, s2_tok} + {1'b0, s2_p};
+    // Allowance above cap: one scan period of accrual, under one frame.
+    wire [32+SELW:0] s2_rd   = {1'b0, s2_r, {SELW{1'b0}}};
+    wire [31:0]      s2_slk  = (s2_rd >= {{(SELW+1){1'b0}}, s2_cost}) ? s2_cost - 32'd1 : s2_rd[31:0];
+    wire [33:0]    s2_capS = {2'b0, s2_cap} + {2'b0, s2_slk};
+    wire [32:0]    s2_val  = (s2_vu > {{(TW-1){1'b0}}, s2_capS}) ? s2_capS[32:0] : s2_vu[32:0];
+    wire           s2_rdy  = (s2_val >= {1'b0, s2_cost});
+    wire           s2_old  = (s2_dt >= DT_REFRESH);
+    wire           s2_vis  = s2_v && !s2_fix;
+    logic            s2_we;
+    logic [TW-1:0]   s2_wtl;
+    logic [32:0]     s2_wtok;
+    always_comb begin
+        s2_we = 1'b0; s2_wtl = s2_tb; s2_wtok = s2_val;
+        if (s2_vis && s2_mine) begin
+            if (s2_hit) begin
+                // HOT: the unit is the authority; only keep the stamp young.
+                s2_we   = s2_old && !u_fix[s2_hk];
+                s2_wtl  = now_q;
+                s2_wtok = u_tok[s2_hk];
+            end else if (fresh[s2_slot]) begin
+                s2_we   = 1'b1;                       // start the bucket at 0
+                s2_wtok = '0;
+            end else begin
+                s2_we   = (s2_rdy && !ready[s2_slot]) || s2_old;
+            end
+        end
+    end
+    // tk_mem has one write port. A unit's exact level is written a cycle after
+    // it changes other than by accruing (HOT launch, hand-over correction):
+    // dw_* names the slot / unit, and that write has priority -- an S2 write in
+    // the same cycle holds the scan for that cycle.
+    logic            dw_v;
+    logic [SELW-1:0] dw_slot;
+    logic [HW-1:0]   dw_unit;
+    wire             dw_ok = dw_v && u_valid[dw_unit] && (u_slot[dw_unit] == dw_slot);
+    // Hand-over correction, one stage after the multiplier.
+    logic            fa_v;
+    logic [SELW-1:0] fa_slot;
+    logic [HW-1:0]   fa_unit;
+    logic [33:0]     fa_m;
+    logic [33:0]     fa_lim;                    // most the unit can hold after the launch
+    wire             fa_ok  = fa_v && u_valid[fa_unit] && u_fix[fa_unit] && (u_slot[fa_unit] == fa_slot);
+    // Before the launch the bucket was at most cap + allowance; the launch took
+    // one frame, so the unit holds at most cap + allowance - cost afterwards
+    // (fa_lim, worked out in S2 from the slot's rate / cap / cost).
+    wire [34:0]      fa_sum = {2'b0, u_tok[fa_unit]} + {1'b0, fa_m};
+    wire [32:0]      fa_val = (fa_sum > {1'b0, fa_lim}) ? fa_lim[32:0] : fa_sum[32:0];
+    wire sc_stall = s2_we && dw_v;
+    // Visit sc_idx now? Not while an earlier visit of it is still in flight.
+    wire sc_go    = sc_any && !(s1_v && !s1_fix && (s1_slot == sc_idx))
+                           && !(s2_v && !s2_fix && (s2_slot == sc_idx));
+    wire s2_fire  = s2_vis && !sc_stall;
+    // Correction arriving for a unit that is still the one it was meant for.
+    wire s2_fixok = s2_v && s2_fix && u_valid[s2_unit] && u_fix[s2_unit] &&
+                    (u_slot[s2_unit] == s2_slot);
+    wire [33:0] s2_m = (|s2_p[32+TW-1:33]) ? {34{1'b1}} >> 1 : {1'b0, s2_p[32:0]};
+    // NEXT sweep length (length just consumed + step, wrapping max -> min).
+    wire [16:0] nl      = {1'b0, eff_len_qq} + {1'b0, lstep_qq};
+    wire [15:0] cur_nxt = (nl > {1'b0, lmax_qq}) ? lmin_qq : nl[15:0];
+
+    always_ff @(posedge clk) begin
+        if (dw_v) begin
+            if (dw_ok) tk_mem[dw_slot] <= {now_q, u_tok[dw_unit]};
+        end else if (s2_we) tk_mem[s2_slot] <= {s2_wtl, s2_wtok};
+    end
+    always_ff @(posedge clk)
+        if (sl_we_q) sl_mem[sl_wa_q] <= sl_wd_q;
+    // The write is registered: one cycle after the launch, so the launch
+    // decision is not on the RAM's write-enable path. The pick pipeline samples
+    // this state 3 cycles before a launch and a frame lasts at least 8, so the
+    // next launch of the slot still reads the committed value.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin sl_we_q <= 1'b0; sl_wa_q <= '0; sl_wd_q <= '0; end
+        else begin
+            sl_we_q <= launch;
+            sl_wa_q <= pick_qq;
+            sl_wd_q <= {cur_nxt, seq_qq + 64'd1};
         end
     end
 
@@ -506,43 +798,134 @@ module pw_flow_gen_multi #(
             len_f <= '0; csum_f <= '0; l4_f <= '0; frame_len <= '0;
             rr_ptr   <= '0;
             sel      <= '0;
-            for (int s = 0; s < NUM_SLOTS; s++) begin
-                sequence_q[s] <= '0;
-                tokens_q[s]   <= '0;
-                cur_len[s]    <= '0;
+            now_q    <= '0;
+            sl_zero  <= '1;
+            fresh    <= '1;
+            ready    <= '0;
+            u_valid  <= '0;
+            u_fix    <= '0;
+            u_rdy_q  <= '0;
+            for (int k = 0; k < HOT; k++) begin
+                u_slot[k] <= '0; u_tok[k] <= '0; u_r[k] <= '0; u_cost[k] <= '0; u_cap[k] <= '0;
+                for (int j = 0; j < HOT; j++) u_newer[k][j] <= (k > j);
             end
+            sc_idx <= '0; sc_any <= 1'b0;
+            dw_v <= 1'b0; dw_slot <= '0; dw_unit <= '0;
+            fa_v <= 1'b0; fa_slot <= '0; fa_unit <= '0; fa_m <= '0; fa_lim <= '0;
+            fx_v <= 1'b0; fx_slot <= '0; fx_unit <= '0; fx_dt <= '0; fx_r <= '0; fx_cap <= '0; fx_cost <= '0;
+            s1_v <= 1'b0; s1_fix <= 1'b0; s1_mine <= 1'b0; s1_slot <= '0; s1_unit <= '0;
+            s1_tok <= '0; s1_dt <= '0; s1_tb <= '0; s1_r <= '0; s1_cap <= '0; s1_cost <= '0;
+            s2_v <= 1'b0; s2_fix <= 1'b0; s2_mine <= 1'b0; s2_slot <= '0; s2_unit <= '0;
+            s2_tok <= '0; s2_dt <= '0; s2_tb <= '0; s2_cap <= '0; s2_cost <= '0; s2_r <= '0; s2_p <= '0;
         end else begin
+            now_q <= now_q + 1'b1;
+            if (sl_we_q) sl_zero[sl_wa_q] <= 1'b0;   // with the sl_mem write
+
+            // ---- HOT units: accrue every cycle, clamp at cap ----------------
             // (A stats clear re-baselines the TX counters -- stat_zero above --
-            // but NOT the on-wire sequence_q: that would break RX sequence
-            // tracking.)
-            // Token buckets: accumulate per active slot, clamp to cap.
-            for (int s = 0; s < NUM_SLOTS; s++) begin
-                automatic logic [32:0] sum;
-                if (!mine_q[s]) begin
-                    tokens_q[s] <= '0;
+            // but NOT the on-wire sequence numbers: that would break RX
+            // sequence tracking.)
+            for (int k = 0; k < HOT; k++) begin
+                automatic logic [33:0] acc = accrue(u_tok[k], u_r[k], u_cap[k]);
+                automatic logic [32:0] ded = acc[32:0] - {1'b0, u_cost[k]};
+                if (launch && u_valid[k] && (u_slot[k] == pick_qq)) begin
+                    u_tok[k] <= ded;                  // HOT launch: accrue, deduct
+                end else if (fa_ok && (fa_unit == HW'(k))) begin
+                    // Hand-over correction: what the bucket accrued between its
+                    // stamp and the launch that gave it this unit. (This cycle's
+                    // own accrual is skipped.)
+                    u_tok[k] <= fa_val;
+                    u_fix[k] <= 1'b0;
                 end else begin
-                    sum = {1'b0, tokens_q[s]} + {1'b0, flow_sched_i[s].tokens_fp};
-                    if (sum > {1'b0, cap_q[s]}) sum = {1'b0, cap_q[s]};
-                    tokens_q[s] <= sum[31:0];
+                    u_tok[k] <= acc[32:0];
+                end
+                u_rdy_q[k] <= (u_tok[k] >= {1'b0, u_cost[k]});
+            end
+            // Keep a staged HOT slot's rate / cap / cost copies current.
+            if (pick_valid_qq && hit && mine_qq) begin
+                u_r[hk]    <= tokens_fp_qq;
+                u_cost[hk] <= cost_qq;
+                u_cap[hk]  <= cap_qq;
+            end
+
+            // Exact-level write-back requests (see dw_* above).
+            fa_v    <= s2_fixok;
+            fa_slot <= s2_slot;
+            fa_unit <= s2_unit;
+            fa_m    <= s2_m;
+            fa_lim  <= s2_capS - {2'b0, s2_cost};
+            dw_v    <= (launch && hit) || fa_ok;
+            dw_slot <= fa_ok ? fa_slot : pick_qq;
+            dw_unit <= fa_ok ? fa_unit : hk;
+
+            // ---- rows that are not (or no longer) ours ----------------------
+            // No bucket, no candidate, no unit. (Later assignments in this
+            // block override these per bit.)
+            fresh <= fresh | ~mine_v_q;
+            ready <= ready &  mine_v_q;
+            for (int k = 0; k < HOT; k++)
+                if (!mine_v_q[u_slot[k]]) u_valid[k] <= 1'b0;
+
+            // ---- scan pipeline ---------------------------------------------
+            if (s2_fire) begin
+                if (!s2_mine) begin
+                    // Not (or no longer) ours: no bucket, no candidate, no unit.
+                    ready[s2_slot] <= 1'b0;
+                    fresh[s2_slot] <= 1'b1;
+                    if (s2_hit) u_valid[s2_hk] <= 1'b0;
+                end else if (s2_hit) begin
+                    ready[s2_slot] <= 1'b0;
+                end else if (fresh[s2_slot]) begin
+                    fresh[s2_slot] <= 1'b0;
+                    ready[s2_slot] <= 1'b0;
+                end else begin
+                    ready[s2_slot] <= s2_rdy;
+                end
+            end
+            if (!sc_stall) begin
+                s2_v    <= s1_v;
+                s2_fix  <= s1_fix;  s2_mine <= s1_mine; s2_slot <= s1_slot; s2_unit <= s1_unit;
+                s2_tok  <= s1_tok;  s2_dt   <= s1_dt;   s2_tb   <= s1_tb;
+                s2_cap  <= s1_cap;  s2_cost <= s1_cost; s2_r <= s1_r;
+                s2_p    <= s1_r * s1_dt;
+                if (fx_v) begin
+                    s1_v <= 1'b1; s1_fix <= 1'b1; s1_slot <= fx_slot; s1_unit <= fx_unit;
+                    s1_tok <= '0; s1_dt <= fx_dt; s1_r <= fx_r; s1_mine <= 1'b1;
+                    s1_cap <= fx_cap; s1_cost <= fx_cost;
+                    fx_v <= 1'b0;
+                end else begin
+                    s1_v    <= sc_go;
+                    s1_fix  <= 1'b0;
+                    s1_slot <= sc_idx;
+                    s1_tok  <= sc_rd[32:0];
+                    s1_dt   <= now_q - sc_rd[33 +: TW];
+                    s1_tb   <= now_q;
+                    s1_r    <= sc_sched.tokens_fp;
+                    s1_cap  <= sc_sched.cap;
+                    s1_cost <= sc_sched.cost;
+                    s1_mine <= mine(sc_sched);
+                    // Move on once this slot's visit is under way (or there
+                    // was nothing to visit); otherwise wait for it.
+                    if (sc_go || !sc_any) begin
+                        sc_idx <= sc_nxt;
+                        sc_any <= sc_nxt_any;
+                    end
                 end
             end
 
+            // ---- frame launch / emit ---------------------------------------
+            if (drop) begin
+                if (hit) u_valid[hk] <= 1'b0;
+                ready[pick_qq] <= 1'b0;
+                fresh[pick_qq] <= 1'b1;
+            end
             if (!active) begin
                 if (start) begin
-                    // Accrue + clamp for the (twice-registered) picked slot.
-                    // cost/cap are pre-registered per slot; the descriptor + seq +
-                    // checksums come from the precompute stage (pick_qq).
-                    automatic logic [31:0] cost = cost_q[pick_qq];
-                    automatic logic [31:0] cap  = cap_q[pick_qq];
-                    automatic logic [32:0] acc  = {1'b0, tokens_q[pick_qq]} + {1'b0, tokens_fp_qq};
-                    automatic logic [31:0] accv = (acc > {1'b0, cap}) ? cap : acc[31:0];
-                    automatic logic [16:0] nl = {1'b0, eff_len_qq}
-                                              + {1'b0, flow_sched_i[pick_qq].len_step};
                     // Stage the per-frame patch context every start cycle --
                     // UNCONDITIONALLY, so these registers are NOT gated by the
-                    // token compare (same structure the header buffer write had).
-                    // If we don't launch this cycle, the same slot re-stages next
-                    // cycle (harmless). ts is the launch-cycle timestamp.
+                    // token compare. If we don't launch this cycle, the same
+                    // slot re-stages next cycle (harmless). ts is the
+                    // launch-cycle timestamp.
                     seq_f     <= seq_qq;
                     scrl_f    <= scrl_qq;
                     scrh_f    <= scrh_qq;
@@ -551,34 +934,23 @@ module pw_flow_gen_multi #(
                     csum_f    <= csum_qq;
                     l4_f      <= l4_fold(psa_qq, psb_qq);
                     frame_len <= flen_qq;
-                    // Launch (emit) ONLY when the slot's tokens have really accrued
-                    // to a frame's cost. pick_valid_qq no longer implies this (the
+                    // Launch (emit) ONLY when the slot's bucket really holds a
+                    // frame's cost. pick_valid_qq does not imply this (the
                     // active slot is kept speculatively eligible to prime the
-                    // pipeline), so the token gate lives here -- this preserves rate
-                    // limiting + cap=1 pacing. A slot whose pipeline is primed but
-                    // whose bucket is not yet refilled simply waits (the accrual
-                    // loop above keeps filling it). Only these NARROW control
-                    // registers are gated -- not the patch context -- so timing holds.
-                    // Gate on the REGISTERED ready flag (tok_ready_q), not a fresh
-                    // accrue+compare, to keep the arithmetic off the active path.
-                    if (tok_ready_q[pick_qq]) begin
-                        // Commit the per-slot sequence/length state AT LAUNCH, not
-                        // at the frame's last beat: the precompute pipeline samples
-                        // sequence_q/cur_len 3 cycles before a launch, and a primed
-                        // back-to-back launch lands only 2-3 cycles after the
-                        // previous frame's last beat -- an end-of-frame commit is
-                        // still invisible to that sample, so the next frame would
-                        // reuse the previous seq (dup on the wire) and skip one at
-                        // the next fresh sample. Committing here keeps the writer
-                        // >= 8 beats (min frame) ahead of the 3-cycle sample window,
-                        // so the pipeline always reads post-commit state. seq_qq is
-                        // the value THIS frame emits (modifiers/L4 csum in psb_q were
-                        // derived from it), so counter := seq_qq + 1 keeps the wire
-                        // and the counter self-consistent by construction.
-                        sequence_q[pick_qq] <= seq_qq + 64'd1;
-                        // NEXT sweep length (length just consumed + step/max/min).
-                        cur_len[pick_qq] <= (nl > {1'b0, flow_sched_i[pick_qq].len_max})
-                                            ? flow_sched_i[pick_qq].len_min : nl[15:0];
+                    // pipeline), so the token gate lives here. Only NARROW
+                    // control state is gated -- not the patch context -- and
+                    // the gate is a REGISTERED flag, to keep the arithmetic off
+                    // the active path.
+                    if (launch) begin
+                        // The per-slot sequence / length state is committed AT
+                        // LAUNCH (sl_mem above), not at the frame's last beat:
+                        // the precompute pipeline samples it 3 cycles before a
+                        // launch, and a primed back-to-back launch lands only
+                        // 2-3 cycles after the previous frame's last beat -- an
+                        // end-of-frame commit would still be invisible to that
+                        // sample. seq_qq is the value THIS frame emits, so
+                        // counter := seq_qq + 1 keeps the wire and the counter
+                        // self-consistent by construction.
                         sel      <= pick_qq;
                         active   <= 1'b1;
                         // TEST template (0) carries a stampable test header; raw
@@ -587,7 +959,34 @@ module pw_flow_gen_multi #(
                         byte_off <= '0;
                         nbeat    <= BW'(1);   // beat 0 is being read this cycle
                         rr_ptr   <= (pick_qq == SELW'(NUM_SLOTS-1)) ? '0 : pick_qq + 1'b1;
-                        tokens_q[pick_qq] <= accv - cost;
+                        // The launched slot owns unit l_unit from here on (it
+                        // keeps its own, or takes a free / the oldest one), and
+                        // that unit is now the most recently launched.
+                        ready[pick_qq]  <= 1'b0;
+                        u_valid[l_unit] <= 1'b1;
+                        u_slot[l_unit]  <= pick_qq;
+                        if (!hit) u_tok[l_unit] <= nnew_qq;
+                        u_r[l_unit]     <= tokens_fp_qq;
+                        u_cost[l_unit]  <= cost_qq;
+                        u_cap[l_unit]   <= cap_qq;
+                        u_rdy_q[l_unit] <= 1'b0;
+                        u_fix[l_unit]   <= !hit;
+                        for (int j = 0; j < HOT; j++)
+                            if (j != int'(l_unit)) begin
+                                u_newer[l_unit][j] <= 1'b1;
+                                u_newer[j][l_unit] <= 1'b0;
+                            end
+                        if (!hit) begin
+                            // The unit starts from the scanned bucket's value;
+                            // ask the multiplier for what accrued since its stamp.
+                            fx_v    <= 1'b1;
+                            fx_slot <= pick_qq;
+                            fx_unit <= vk;
+                            fx_dt   <= now_q + 1'b1 - tl_qq;
+                            fx_r    <= tokens_fp_qq;
+                            fx_cap  <= cap_qq;
+                            fx_cost <= cost_qq;
+                        end
                     end
                 end
             end else if (m_tready) begin
@@ -604,6 +1003,7 @@ module pw_flow_gen_multi #(
             end
         end
     end
+
 
 endmodule
 

@@ -17,8 +17,8 @@ import pw_axis_pkg::*;
 import pw_flow_sim_pkg::*;
 
 module tb_flow_recommit;
-    localparam int DEPTH = 8, IW = $clog2(DEPTH), ADDR_W = 16;
-    localparam logic [15:0] WIN_BASE = 16'h5000, COMMIT_AD = 16'h9FFC;
+    localparam int DEPTH = 8, IW = $clog2(DEPTH), ADDR_W = 20;
+    localparam logic [ADDR_W-1:0] WIN_BASE = 20'h2_0000, COMMIT_AD = 20'h0_9FFC;
     localparam int USED = PW_FLOW_DESC_WORDS + PW_FLOW_TMPL_BEATS * PW_FLOW_BEAT_WORDS;
     localparam logic [63:0] TS = 64'h0123_4567_89AB_CDEF;
     localparam int FLEN = 200;
@@ -27,7 +27,9 @@ module tb_flow_recommit;
     logic rst_n = 0;
 
     logic wr_en; logic [ADDR_W-1:0] wr_addr; logic [31:0] wr_data;
-    pw_flow_sched_t sched [DEPTH];
+    logic [IW-1:0]    s_addr [2];
+    pw_flow_sched_t   s_out  [2];
+    logic [DEPTH-1:0] s_mine [1];
     logic [IW-1:0]  rd_addr [1];
     pw_flow_desc_t  rd_desc [1];
     logic [IW+PW_FLOW_BEAT_AW-1:0] taddr [1];
@@ -36,15 +38,18 @@ module tb_flow_recommit;
     logic [DEPTH-1:0] row_bank;
 
     pw_flow_table_bram #(.ADDR_W(ADDR_W), .DEPTH(DEPTH), .PORTS(1),
-                         .WIN_BASE(WIN_BASE), .COMMIT_OFFSET(16'h4FFC)) u_tbl (
+                         .WIN_BASE(WIN_BASE), .COMMIT_ADDR(COMMIT_AD)) u_tbl (
         .clk(clk), .rst_n(rst_n), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
-        .flow_sched_o(sched), .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
+        .sched_addr_i(s_addr), .sched_o(s_out), .mine_o(s_mine),
+        .rd_addr_i(rd_addr), .rd_desc_o(rd_desc),
         .tmpl_addr_i(taddr), .tmpl_en_i(ten), .tmpl_o(tmpl),
         .tmpl_bank_i(tbank), .row_bank_o(row_bank), .commit_pulse_o());
 
     logic [63:0] td; logic [7:0] tk; logic tv, tl, tr;
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(DEPTH)) u_gen (
-        .clk(clk), .rst_n(rst_n), .timestamp_i(TS), .flow_sched_i(sched),
+        .clk(clk), .rst_n(rst_n), .timestamp_i(TS),
+        .mine_i(s_mine[0]), .sched_scan_addr_o(s_addr[0]), .sched_scan_i(s_out[0]),
+        .sched_pick_addr_o(s_addr[1]), .sched_pick_i(s_out[1]),
         .rd_addr_o(rd_addr[0]), .rd_desc_i(rd_desc[0]),
         .tmpl_addr_o(taddr[0]), .tmpl_en_o(ten[0]), .tmpl_i(tmpl[0]),
         .row_bank_i(row_bank), .tmpl_bank_o(tbank[0]),
@@ -113,7 +118,7 @@ module tb_flow_recommit;
         repeat (rnd() % 3) @(negedge clk);
     endtask
     task automatic program_row(input wrow_t w);
-        for (int i = 0; i < USED; i++) csr_write(WIN_BASE + 16'(i*4), w[i*32 +: 32]);
+        for (int i = 0; i < USED; i++) csr_write(WIN_BASE + ADDR_W'(i*4), w[i*32 +: 32]);
         csr_write(COMMIT_AD, 32'h1);
     endtask
 
