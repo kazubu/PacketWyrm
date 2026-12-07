@@ -40,25 +40,22 @@ flow that had lost its first frames reads from the first frame, and rates,
 bursts, line rate and the 128-flow tests match `84b77cc` (no flow more than
 100 ppm slower).
 
-**Open:** in the test that re-commits two configurations 2,000 times under
-traffic, `8da17a8` sometimes ends with one flow at tx = rx + 1 (4 of 11 runs
-with 4 flows, 1 of 2 with 32, 0 of 1 with 128; never without re-commits). The
-MAC transmit count equals the tx counters, loss / duplicate / reorder and
-unmatched are 0. Earlier images showed a one-frame difference in this test in
-the other direction (rx = tx + 1). Which of the two changes in `8da17a8` (the
-registered `sl_mem` write, the shorter commit wait) is involved, and which
-frame is not counted, has not been established.
-
-On hardware with 128 flows: `classify: map` 64 + 64 flows in both directions,
-`classify: header` 128 flows, and a 96-flow mix all end with tx = rx and no
-loss / duplicate / reorder; histogram totals match for all 128; a saturated
-port is shared evenly (34,877.48–34,877.53 pps per flow, total 4,464,322 pps);
-2,000 re-commits, 5 soft resets, clears under traffic, latency correction on
-slots up to 127 and a 6-minute soak pass; a 129th flow is refused with the
-counts. Reading all statistics takes 3.4 ms directly, 9.7 ms through the CLI.
-With 32 flows the comparison with `46c52d2` shows no flow more than 100 ppm
-slower, runs of 1 / 4 / 16 frames for `burst_size` 1 / 4 / 16, and line rate
-14.204–14.205 Mpps at 64 B.
+**Clearing statistics under traffic leaves one flow at tx = rx + 1** in some
+runs. Seen in the 2,000 re-commit test, it turned out to be independent of
+re-commits and of `8da17a8`: all four combinations of the `84b77cc` / `8da17a8`
+bitstream and library show it (5–13 of 24 runs each, always one flow, always by
+one, always in this direction), it appears with zero re-commits (7 of 24), and
+never when the clear is issued while the flows are stopped (0 of 24 with 2,000
+re-commits). Once present the difference does not grow. In the RTL the
+transmit counters clear in the cycle of the clear, while the RX checker walks
+its record RAM (`NUM_FLOWS` + 1 cycles) and drops events during the walk, and
+the latency histogram does the same over `NUM_FLOWS` × 16 cycles: at 128 flows
+that is 129 and 2,048 cycles (0.83 and 13 µs), four times the 32-flow windows.
+That matches the direction (a frame counted by the generator, its arrival
+dropped), the histogram total falling further short than the frame count, and
+the direction having been the opposite (rx = tx + 1, a frame sent before the
+clear and received after it) on 32-flow images; it has not been confirmed by
+an experiment that changes the walk. **Not changed here.**
 
 Observed and not changed:
 
