@@ -8,6 +8,22 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (statistics clear takes one cycle on the receive side too)
+
+**Not synthesized and not on hardware yet** — no resource, timing or hardware
+numbers exist for this change. No register, capability or host change.
+
+- The RX checker and the latency histogram no longer blank their RAMs with a
+  walk that drops arriving events (129 and 2,048 cycles at 128 flows). A clear
+  marks every flow blank in one cycle; a blank flow reads as cleared until its
+  next event. Only what is mid-update or pending in the cycle of the clear is
+  void. This is the cause found for "clear under traffic leaves a flow at
+  tx = rx + 1" and for histogram totals below the frame count after
+  `test start` (below, "128 flows").
+- Still expected after a clear under traffic: a frame sent before the clear
+  and received after it counts on the receive side only (rx = tx + 1).
+- `tb_lat_histogram` now fails the build on a failed check.
+
 ### Flow scaling: commit ids used below
 
 The four sections that follow (128 flows, scheduling descriptors in RAM,

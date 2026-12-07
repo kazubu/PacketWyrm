@@ -16,7 +16,7 @@
 //
 // BRAM port usage (true dual-port, 1 write + extra reads):
 //   * Port A : the accumulate engine -- a two-phase read-then-write
-//              RMW, and the clear walk. One physical address port,
+//              RMW. One physical address port,
 //              read on one cycle, write on the next, so the engine
 //              retires one event every two cycles. That is far above
 //              the worst-case event rate: each port emits at most one
@@ -33,10 +33,10 @@
 //     a single port cannot emit two events for the same flow within
 //     the two-cycle RMW window (frame spacing). Different addresses
 //     have no hazard.
-//   * The clear walk (NUM_FLOWS*NUM_BUCKETS cycles) pauses accumulate
-//     and drops any events that arrive during it. Clear is driven by
-//     the `test arm` CSR write, which coincides with reprogramming /
-//     no traffic, so no live samples are lost.
+//   * A clear takes effect in one cycle (per-flow blank flags + a
+//     touched bit per bucket, see below) and drops only what was pending
+//     or arriving in that cycle, so clearing under traffic loses no
+//     sample that arrives after it.
 //   * The host read is live (not an atomic snapshot across buckets);
 //     acceptable for a distribution. The loss / min / max counters
 //     that must be atomic stay in the checker's flip-flops.
@@ -52,8 +52,9 @@ module pw_lat_histogram #(
     input  wire                   clk,
     input  wire                   rst_n,
 
-    // Synchronous clear: walk the whole array back to zero. Also
-    // performed once automatically after reset (BRAM has no reset).
+    // Synchronous clear: every count reads 0 from the next cycle on (also
+    // after reset). Events pending or arriving in the cycle of the clear
+    // belong to before it and are dropped; none is dropped afterwards.
     input  wire                   clear_i,
 
     // Registered histogram events, one bus per ingress port.
@@ -108,11 +109,31 @@ module pw_lat_histogram #(
         sel_addr = ha[sel_idx];
     end
 
-    // ---- accumulate / clear engine ------------------------------------
-    typedef enum logic [1:0] { ST_CLEAR, ST_READ, ST_WRITE } state_e;
+    // ---- clear without a walk -----------------------------------------
+    // The block RAM cannot be zeroed in one cycle. Instead each flow has a
+    // "blank" flag (set for all flows by reset and by clear_i) and a small RAM
+    // word with one bit per bucket: the bucket has been written since the
+    // flow was last blank. A count is real only if its flow is not blank and
+    // its bit is set; otherwise it reads 0 (to the engine and to the host)
+    // and the first increment writes 1.
+    localparam int FW = (NUM_FLOWS   <= 1) ? 1 : $clog2(NUM_FLOWS);
+    localparam int BW = (NUM_BUCKETS <= 1) ? 1 : $clog2(NUM_BUCKETS);
+    logic [NUM_FLOWS-1:0]   blank;
+    logic [NUM_BUCKETS-1:0] touched [NUM_FLOWS];
+    function automatic logic [FW-1:0] flow_of(input logic [AW-1:0] a);
+        return FW'(int'(a) / NUM_BUCKETS);
+    endfunction
+    function automatic logic [BW-1:0] bkt_of(input logic [AW-1:0] a);
+        return BW'(int'(a) % NUM_BUCKETS);
+    endfunction
+
+    // ---- accumulate engine ---------------------------------------------
+    typedef enum logic [0:0] { ST_READ, ST_WRITE } state_e;
     state_e        state;
-    logic [AW:0]   clr_addr;
     logic [AW-1:0] eng_addr;
+    logic          eng_real;      // the word being read holds a real count
+    wire [FW-1:0]  eng_f = flow_of(eng_addr);
+    wire [BW-1:0]  eng_b = bkt_of(eng_addr);
 
     // Port A address / write controls (combinational).
     logic [AW-1:0] addrA;
@@ -123,9 +144,9 @@ module pw_lat_histogram #(
         weA   = 1'b0;
         dinA  = '0;
         unique case (state)
-            ST_CLEAR: begin addrA = clr_addr[AW-1:0]; weA = 1'b1; dinA = '0;        end
             ST_READ:  begin addrA = sel_addr;          weA = 1'b0;                    end
-            ST_WRITE: begin addrA = eng_addr;          weA = 1'b1; dinA = doutA + 64'd1; end
+            ST_WRITE: begin addrA = eng_addr;          weA = 1'b1;
+                            dinA = (eng_real ? doutA : 64'd0) + 64'd1;                end
             default:  ;
         endcase
     end
@@ -136,7 +157,19 @@ module pw_lat_histogram #(
         doutA <= mem[addrA];
         doutB <= mem[rd_addr_i[AW-1:0]];
     end
-    assign rd_data_o = doutB;
+    // Host read: the count, or 0 if the word is not real (flags sampled with
+    // the address, like the RAM).
+    logic rd_real_q;
+    wire [FW-1:0] rd_f = flow_of(rd_addr_i[AW-1:0]);
+    wire [BW-1:0] rd_b = bkt_of(rd_addr_i[AW-1:0]);
+    always_ff @(posedge clk)
+        rd_real_q <= !clear_i && !blank[rd_f] && touched[rd_f][rd_b];
+    assign rd_data_o = rd_real_q ? doutB : 64'd0;
+
+    // touched bits (reset-less RAM; `blank` gives them meaning)
+    always_ff @(posedge clk)
+        if (state == ST_WRITE)
+            touched[eng_f] <= (blank[eng_f] ? '0 : touched[eng_f]) | (NUM_BUCKETS'(1) << eng_b);
 
     // Engine FSM + pending-event bookkeeping.
     logic consume [N_EV];
@@ -147,48 +180,36 @@ module pw_lat_histogram #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state    <= ST_CLEAR;
-            clr_addr <= '0;
+            state    <= ST_READ;
             eng_addr <= '0;
+            eng_real <= 1'b0;
             rr       <= '0;
+            blank    <= '1;
             for (int s = 0; s < N_EV; s++) begin
                 hv[s] <= 1'b0;
                 ha[s] <= '0;
             end
         end else begin
-            // Restart a clear walk on the soft-clear pulse.
-            if (clear_i && state != ST_CLEAR) begin
-                state    <= ST_CLEAR;
-                clr_addr <= '0;
-            end else begin
-                unique case (state)
-                    ST_CLEAR: begin
-                        if (clr_addr == (DEPTH - 1)) begin
-                            state    <= ST_READ;
-                            clr_addr <= '0;
-                        end else begin
-                            clr_addr <= clr_addr + 1'b1;
-                        end
+            unique case (state)
+                ST_READ: begin
+                    if (sel_v) begin
+                        eng_addr <= sel_addr;
+                        eng_real <= !blank[flow_of(sel_addr)] &&
+                                    touched[flow_of(sel_addr)][bkt_of(sel_addr)];
+                        rr       <= RRW'((int'(sel_idx) + 1) % N_EV);
+                        state    <= ST_WRITE;
                     end
-                    ST_READ: begin
-                        if (sel_v) begin
-                            eng_addr <= sel_addr;
-                            rr       <= RRW'((int'(sel_idx) + 1) % N_EV);
-                            state    <= ST_WRITE;
-                        end
-                    end
-                    ST_WRITE: begin
-                        state <= ST_READ;
-                    end
-                    default: state <= ST_READ;
-                endcase
-            end
+                end
+                ST_WRITE: begin
+                    blank[eng_f] <= 1'b0;
+                    state        <= ST_READ;
+                end
+                default: state <= ST_READ;
+            endcase
 
-            // Pending-event holders. Drop incoming events while clearing.
+            // Pending-event holders.
             for (int s = 0; s < N_EV; s++) begin
-                if (state == ST_CLEAR) begin
-                    hv[s] <= 1'b0;
-                end else if (consume[s]) begin
+                if (consume[s]) begin
                     // Consumed this cycle; re-arm only if a new event arrives.
                     hv[s] <= ev_valid_i[s];
                     if (ev_valid_i[s]) ha[s] <= ev_flat[s];
@@ -196,6 +217,14 @@ module pw_lat_histogram #(
                     hv[s] <= 1'b1;
                     ha[s] <= ev_flat[s];
                 end
+            end
+
+            // Clear: every flow blank; whatever is pending, arriving or being
+            // written this cycle is from before the clear and is void.
+            if (clear_i) begin
+                blank <= '1;
+                state <= ST_READ;
+                for (int s = 0; s < N_EV; s++) hv[s] <= 1'b0;
             end
         end
     end
