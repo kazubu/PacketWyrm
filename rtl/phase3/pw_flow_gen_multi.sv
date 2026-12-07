@@ -167,6 +167,9 @@ module pw_flow_gen_multi #(
     logic [TW-1:0] now_q;                       // free-running cycle stamp
 
     logic [16+64-1:0]      sl_mem [NUM_SLOTS];
+    logic                  sl_we_q;             // registered write (see the write below)
+    logic [$clog2(NUM_SLOTS)-1:0] sl_wa_q;
+    logic [16+64-1:0]      sl_wd_q;
     logic [NUM_SLOTS-1:0]  sl_zero;             // slot reads as {0, 0} (reset)
     logic [TW+33-1:0]      tk_mem [NUM_SLOTS];
     logic [NUM_SLOTS-1:0]  fresh;               // no bucket yet: the scan starts it at 0
@@ -771,7 +774,19 @@ module pw_flow_gen_multi #(
         end else if (s2_we) tk_mem[s2_slot] <= {s2_wtl, s2_wtok};
     end
     always_ff @(posedge clk)
-        if (launch) sl_mem[pick_qq] <= {cur_nxt, seq_qq + 64'd1};
+        if (sl_we_q) sl_mem[sl_wa_q] <= sl_wd_q;
+    // The write is registered: one cycle after the launch, so the launch
+    // decision is not on the RAM's write-enable path. The pick pipeline samples
+    // this state 3 cycles before a launch and a frame lasts at least 8, so the
+    // next launch of the slot still reads the committed value.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin sl_we_q <= 1'b0; sl_wa_q <= '0; sl_wd_q <= '0; end
+        else begin
+            sl_we_q <= launch;
+            sl_wa_q <= pick_qq;
+            sl_wd_q <= {cur_nxt, seq_qq + 64'd1};
+        end
+    end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -804,6 +819,7 @@ module pw_flow_gen_multi #(
             s2_tok <= '0; s2_dt <= '0; s2_tb <= '0; s2_cap <= '0; s2_cost <= '0; s2_r <= '0; s2_p <= '0;
         end else begin
             now_q <= now_q + 1'b1;
+            if (sl_we_q) sl_zero[sl_wa_q] <= 1'b0;   // with the sl_mem write
 
             // ---- HOT units: accrue every cycle, clamp at cap ----------------
             // (A stats clear re-baselines the TX counters -- stat_zero above --
@@ -935,7 +951,6 @@ module pw_flow_gen_multi #(
                         // sample. seq_qq is the value THIS frame emits, so
                         // counter := seq_qq + 1 keeps the wire and the counter
                         // self-consistent by construction.
-                        sl_zero[pick_qq] <= 1'b0;
                         sel      <= pick_qq;
                         active   <= 1'b1;
                         // TEST template (0) carries a stampable test header; raw

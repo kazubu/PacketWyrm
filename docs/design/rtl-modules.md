@@ -565,8 +565,14 @@ registers) are gone; a slot now costs RAM depth:
   therefore keeps the descriptors in a distributed RAM with two read ports per
   generator and only a valid bit + egress port per slot in flip-flops; the
   per-flow latency-correction table is a RAM as well, with a per-slot flag
-  that makes it read 0 from reset until written. (*This last step is not
-  synthesized or on hardware yet.*)
+  that makes it read 0 from reset until written. Measured (`c0747d2`, 32
+  flows, build only): flow table LUT / FF 4,777 / 5,452 → 1,792 / 1,423, the
+  2,048 latency-correction flip-flops gone, total LUT 93,818 → 89,854, WNS
+  +0.134 ns. With 128 flows (`84b77cc`, on hardware): generators 13,251 /
+  13,363 LUT and 4,288 / 4,319 FF, total LUT 105,494 (64.83%), 281 block RAM
+  tiles, WNS +0.013 ns (`pick_qq` → `sl_mem` write enable; that write is
+  registered since, not synthesized). Full table and hardware results:
+  `CHANGELOG.md` ("128 flows").
 
 The first build of this (`8f074d4`, build_id `0x6b158441`, same tool and flow,
 post-route, one run) **missed timing and was not put on hardware**: WNS

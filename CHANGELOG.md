@@ -11,9 +11,54 @@ For where work is going next, see `NEXT-STEPS.md`.
 ### Changed (128 flows)
 
 Last step of scaling the flow count: **the phase-3 bitstream now has 128 flow
-slots** (generator and checker; `num_local_flows` = 128). **Not synthesized and
-not on hardware yet** — whether it fits and meets timing, and its resource
-numbers, are not known.
+slots** (generator and checker; `num_local_flows` = 128). **Measured and
+validated on hardware** as `84b77cc` (build_id `0x6b161c3f`), with the 32-flow
+step before it (`c0747d2`, build only) for comparison; same tool and flow,
+post-route, one run each:
+
+| | `46c52d2` (32) | `c0747d2` (32) | `84b77cc` (128) |
+|---|---:|---:|---:|
+| total CLB LUT | 93,818 (57.66%) | 89,854 (55.22%) | 105,494 (64.83%) |
+| total FF | 89,376 | 83,249 | 85,866 |
+| block RAM tiles | 199.5 | 199.5 | 281 (78.06%) |
+| WNS | +0.060 ns | +0.134 ns | +0.013 ns |
+| flow table LUT / FF | 4,777 / 5,452 | 1,792 / 1,423 | 3,422 / 2,188 |
+| flow table RAMB36 | 42 | 42 | 113 |
+| generator LUT, port 0 / 1 | 7,718 / 7,553 | 7,535 / 7,523 | 13,251 / 13,363 |
+| generator FF, port 0 / 1 | 3,586 / 3,566 | 3,538 / 3,539 | 4,288 / 4,319 |
+| hash classifier RAMB36 (each of 2) | 5 | 5 | 10 |
+
+(LUT counts include LUTs used as RAM.) Going from 32 to 128 flows costs about
+15,600 LUT and 81.5 block RAM tiles; the block RAM is mostly the two template
+banks per flow in the flow table. Timing is met with +0.013 ns, on generator 0
+`pick_qq` → the `sl_mem` write enable; that write is registered in the commit
+after `84b77cc` (**not synthesized**).
+
+On hardware with 128 flows: `classify: map` 64 + 64 flows in both directions,
+`classify: header` 128 flows, and a 96-flow mix all end with tx = rx and no
+loss / duplicate / reorder; histogram totals match for all 128; a saturated
+port is shared evenly (34,877.48–34,877.53 pps per flow, total 4,464,322 pps);
+2,000 re-commits, 5 soft resets, clears under traffic, latency correction on
+slots up to 127 and a 6-minute soak pass; a 129th flow is refused with the
+counts. Reading all statistics takes 3.4 ms directly, 9.7 ms through the CLI.
+With 32 flows the comparison with `46c52d2` shows no flow more than 100 ppm
+slower, runs of 1 / 4 / 16 frames for `burst_size` 1 / 4 / 16, and line rate
+14.204–14.205 Mpps at 64 B.
+
+Observed and not changed:
+
+- The shortest interval of a `burst_size: 1` flow after waiting for the port is
+  335 ticks (352 with 32 slots): the kept-token allowance is one scan period,
+  which is now up to 128 cycles.
+- With `test start`, 60 of 128 flows had a histogram total one below the
+  received count; with `flow start` all match. `test start` clears statistics
+  after generation has begun. Not checked on a 32-flow image.
+
+One regression test failed and is addressed below: a byte-for-byte matrix flow
+(`ip-sweep-60-1518-131`) lost its first 8–9 frames to the reading tool, which
+starts reading when `flow_commit()` returns. That call took 469–893 µs instead
+of 269–280 µs because the wait after a commit had been raised to a fixed
+400 µs. Frame contents matched; at 1/25 of the rate nothing was lost.
 
 **Needs a new bitstream and the matching host software together** for
 `classify: header` flows: the hash exact table is now 512 buckets × 2 entries
@@ -23,8 +68,9 @@ reports another geometry (register `0x0028`). Capabilities are unchanged
 (`0x3AD`); `classify: map` flows and everything else work across the two.
 
 - Board top: `NUM_FLOWS` 32 → 128, `HASH_DEPTH` / `HASH_WAYS` 128 / 1 → 512 / 2.
-- Host: hash geometry constants follow; the wait after a flow commit is 400 µs
-  (the commit walk is 128 × 160 cycles ≈ 131 µs).
+- Host: hash geometry constants follow. The wait after a flow commit is now
+  the commit walk of the card's row count plus half (128 rows: about 205 µs;
+  32 rows: about 51 µs) instead of a fixed time. **Not run on hardware.**
 - Unit test: 128 header-classified flows of three numbering shapes are placed,
   each in its own table slot.
 

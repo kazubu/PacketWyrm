@@ -225,11 +225,15 @@ static pw_status bar_flow_commit(void *vctx) {
      * is BOTH the write target and the walk source, so a flow_write() that lands
      * DURING the walk would tear the in-flight commit (unwalked rows pick up the
      * new data). Block here until the walk has certainly finished so the contract
-     * "flow_commit() returns => safe to write the next config" holds. A read-back
-     * posts the commit write first. 400 us covers the walk three times over and
-     * is negligible vs config time. */
-    (void)*reg_at(c, PWFPGA_REG_FLOW_COMMIT);   /* barrier: post the commit write */
-    usleep(400);
+     * "flow_commit() returns => safe to write the next config" holds. Reading
+     * the row count back posts the commit write first; the wait is the walk of
+     * that many rows (1.024 us each) plus half again. It is kept no longer than
+     * that because generation starts when the walk reaches a row, not when this
+     * returns: a caller that starts reading frames afterwards misses what was
+     * sent meanwhile. */
+    uint32_t rows = *reg_at(c, PWFPGA_REG_NUM_LOCAL_FLOWS);   /* also the barrier */
+    if (rows == 0 || rows > PWFPGA_FLOW_TABLE_ROWS) rows = PWFPGA_FLOW_TABLE_ROWS;
+    usleep((useconds_t)(rows * 1600u / 1000u) + 10u);
     return PW_OK;
 }
 
