@@ -206,7 +206,7 @@ numeric global ports and `tx_port`/`rx_port` are the resolved
 Cross-card flows are supported via the J5 GPIO time-sync, **corrected in
 hardware per sample, per flow**: the daemon servo writes each cross-card flow's
 inter-card counter offset to its slot in the per-flow correction window
-(`0x0180 + slot*8`, slot = the RX `local_flow_id`) every `-S` ms (default 10 ms;
+(`0x1_0000 + slot*8`, slot = the RX `local_flow_id`) every `-S` ms (default 10 ms;
 1 ms in precision runs), and the RX checker computes `lat = (rx_wire_ts +
 corr[slot]) - tx_ts`. So `min_latency`/`max_latency`/`avg_latency` here already
 hold the true one-way latency -- no read-time correction, and `avg_latency` is

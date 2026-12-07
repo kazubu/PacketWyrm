@@ -195,9 +195,9 @@ CSR. **No control-BAR enable key is needed** — see the BAR-layout note below.
 > single 128 KB split BAR0 with the CSR moved to `+0x10000`. On real silicon
 > (2026-07-04) the IP instead exposes **two 64 KB BARs — BAR0 = AXI-Lite CSR at
 > offset 0 (UNCHANGED), BAR1 = XDMA control registers** (see §5c point 1). The
-> `csr_off = 0` and the `+0x10000` offset is NOT applied; `PWFPGA_CSR_DMA_OFFSET`
-> survives only as a probe fallback for a hypothetical future single-big-BAR
-> build. The text below is kept for historical context only.
+> `csr_off = 0` and the `+0x10000` offset is NOT applied (the
+> `PWFPGA_CSR_DMA_OFFSET` probe fallback has since been removed). The text below
+> is kept for historical context only.
 
 Enumerated the generated IP for the production AXI-Stream config:
 - **`pf0_bar0` = 128 KB, Memory, enabled** (the only enabled BAR). Decoding the
@@ -305,8 +305,8 @@ Implemented in `sw/libpacketwyrm/` — **as-built after HW bring-up** (the desig
 below reflects the silicon findings in the next section, not the pre-flash draft):
 - **`csr.h`**: XDMA register map (H2C/C2H channel + SGDMA blocks, config/irq
   targets), `struct pwfpga_xdma_desc` (32-B SG descriptor + control magic/flags).
-  `PWFPGA_CSR_DMA_OFFSET` (0x10000) is retained only as a probe fallback for a
-  hypothetical future single-big-BAR; on this build the CSR is BAR0:0 (csr_off=0).
+  The CSR is BAR0:0 (csr_off=0). (The `PWFPGA_CSR_DMA_OFFSET` probe fallback was
+  removed when BAR0 grew to 1 MB: 0x10000 is now a CSR window.)
 - **`vfio.[ch]`**: `pw_vfio_map_dma`/`unmap_dma` (VFIO_IOMMU_MAP_DMA, identity
   IOVA) for host ring/frame buffers, and `pw_vfio_map_region` to map BAR1 (the
   XDMA control registers) on the already-open device.
