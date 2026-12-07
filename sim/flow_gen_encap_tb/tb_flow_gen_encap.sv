@@ -229,8 +229,8 @@ module tb_flow_gen_encap;
         chk("decap recovered etherip inner flow_id 13", seen13);
 
         $display("flow_gen_encap: (%0d pass, %0d fail)", g_pass, g_fail);
-        if (g_fail == 0) $display("ALL FLOW_GEN_ENCAP SCENARIOS PASS");
-        else $display("FAILED with %0d error(s)", g_fail);
+        if (g_fail != 0) $fatal(1, "tb_flow_gen_encap: FAILED with %0d error(s)", g_fail);
+        $display("ALL FLOW_GEN_ENCAP SCENARIOS PASS");
         $finish;
     end
 endmodule
