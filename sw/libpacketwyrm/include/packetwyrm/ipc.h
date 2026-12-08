@@ -27,7 +27,10 @@
 #include "packetwyrm/types.h"
 
 #define PW_IPC_DEFAULT_PATH "/run/packetwyrm/packetwyrmd.sock"
-#define PW_IPC_FRAME_MAX    65536
+/* Largest request or reply. A flow.stats reply is about 600 bytes per flow, so
+ * 64 KB stopped being enough at 128 flows; 1 MB covers the 409 rows the
+ * register map has room for with a wide margin. */
+#define PW_IPC_FRAME_MAX    (1u << 20)
 
 /* Read a length-prefixed frame from `fd` into `buf`. On success,
  * `*out_len` is set and PW_OK is returned. Closes nothing. */
