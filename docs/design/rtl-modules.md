@@ -214,15 +214,38 @@ read-first, so two earlier events can be missing from what it returns: the one
 before (not written yet) and the one before that (written on the same edge as
 the read). Both are forwarded when `rec2` is loaded -- the previous event's
 result straight from the update logic, the earlier one from `w_rec` -- using
-selects registered a cycle ahead (`byp1_q`, `byp2_q`). The clear walk's writes
-go through the same one-cycle delay, so an event accepted just before a clear
-and the walk never compete for the write port, and which events are accepted
-around a clear is unchanged. Externally the checker is the previous one delayed
-by one cycle: record contents, histogram events and the lost-event pulse all
-trail by exactly one cycle (`sim_cequiv` compares it with the frozen reference
-on that basis). The one difference beyond the delay: an event still in flight
-when the asynchronous reset asserts is dropped one stage earlier -- in a record
-the reset's clear walk blanks anyway.
+selects registered a cycle ahead (`byp1_q`, `byp2_q`). Externally the checker
+is the previous one delayed by one cycle: record contents, histogram events and
+the lost-event pulse all trail by exactly one cycle (`sim_cequiv` compares it
+with the frozen reference on that basis, away from clears and resets).
+
+**Clearing takes one cycle and drops nothing after it.** (Measured and on
+hardware as `16f1e58`: timing met, about +2,000 LUT per checker; results in
+`CHANGELOG.md`.) The checker used to blank its record RAM with a walk
+(`NUM_FLOWS` + 1 cycles) and the latency histogram likewise (`NUM_FLOWS` × 16
+cycles), dropping every event that arrived meanwhile, while the generators' TX
+counters cleared in the cycle of the clear. At 128 flows those windows were 129
+and 2,048 cycles, and a clear under traffic left flows at tx = rx + 1 with
+histogram totals further short (seen on hardware; see `CHANGELOG.md`). Now:
+
+- the checker has one `blank` flag per flow, set for all by reset and by the
+  clear; a blank flow's record reads as the blank record (event path and
+  snapshot port) until its next event writes the RAM word. The event being
+  updated in the cycle of the clear is void, with its histogram event; the one
+  a stage behind it and all later ones are counted from blank. Forwarding
+  across the clear is cut (`rec2`, `w_rec` load blank).
+- the histogram has a `blank` flag per flow plus a small RAM of "touched" bits
+  per bucket; a count is real only if the flow is not blank and the bucket's
+  bit is set, otherwise it reads 0 and the first increment writes 1. Events
+  pending or arriving in the cycle of the clear are void.
+
+What remains after a clear under traffic is inherent to clearing while frames
+are in flight: a frame sent before the clear and received after it is counted
+by the receiver only (rx = tx + 1). `sim_cequiv` keeps events away from clears
+for the reference's sake and checks the new behaviour directly (events in the
+cycles around a clear, forwarding across it, back-to-back clears);
+`tb_lat_histogram` does the same for the histogram. Seven mutations of the new
+logic are all caught.
 
 Measured (`3b1be72`, full build, one run): timing met, WNS +0.286 ns (was
 +0.100); total LUT 89,966, FF 92,195 (+930 per checker: `rec2`, `w_rec`,

@@ -67,11 +67,11 @@ module tb_chk_equiv;
     always_ff @(posedge clk) if (rst_n) begin
         if (cmp_en && r_d1 !== d) begin
             if (mism < 10)
-                $display("[MISMATCH] @%0t hist %0d/%0d flow %0d/%0d bkt %0d/%0d lost_ev %0d/%0d rdv %0d/%0d rxf %0d/%0d lost %0d/%0d dup %0d/%0d ooo %0d/%0d lseq %0d/%0d minl %0d/%0d samp %0d/%0d (ref/dut) addr_d=%0d clearing ref=%0d dut=%0d",
+                $display("[MISMATCH] @%0t hist %0d/%0d flow %0d/%0d bkt %0d/%0d lost_ev %0d/%0d rdv %0d/%0d rxf %0d/%0d lost %0d/%0d dup %0d/%0d ooo %0d/%0d lseq %0d/%0d minl %0d/%0d samp %0d/%0d (ref/dut) addr_d=%0d clearing ref=%0d",
                          $time, r_d1.hist_ev, d.hist_ev, r_d1.hist_flow, d.hist_flow, r_d1.hist_bucket, d.hist_bucket,
                          r_d1.lost_event, d.lost_event, r_d1.rd_valid, d.rd_valid, r_d1.rxf, d.rxf, r_d1.lost, d.lost,
                          r_d1.dup, d.dup, r_d1.ooo, d.ooo, r_d1.lseq, d.lseq, r_d1.minl, d.minl, r_d1.samp, d.samp,
-                         rd_addr_d, u_ref.clearing, u_dut.clearing);
+                         rd_addr_d, u_ref.clearing);
             mism <= mism + 1;
         end
         if (cmp_en) n_cmp <= n_cmp + 1;
@@ -94,6 +94,24 @@ module tb_chk_equiv;
     int n_cycles;
     int rst_ctr = 0;
     localparam int RST_MASK = 12 + NUM_FLOWS + 8;
+    // Clears. The reference blanks its records with a walk (NUM_FLOWS + 1
+    // cycles) and drops the events that arrive during it; the production
+    // checker blanks every record in the cycle of the clear and drops nothing.
+    // So around a clear the two are not meant to agree: events stop a few
+    // cycles before it (so none is in flight) and until the reference's walk
+    // is over, and the comparison is masked for that window (the snapshot port
+    // of the reference still shows un-walked records). What the production
+    // checker does with events right at a clear is checked on its own below.
+    localparam int CLR_MASK = NUM_FLOWS + 10;
+    int clr_ctr = 0;
+    int d_errors = 0;
+    task automatic dchk(input string what, input longint got, input longint exp);
+        if (got !== exp) begin $display("[FAIL] %s: got %0d expected %0d", what, got, exp); d_errors++; end
+        else $display("[ ok ] %s: %0d", what, got);
+    endtask
+    int unsigned d_hist;          // hist_ev pulses of the production checker (directed part)
+    logic        d_hist_en = 0;
+    always_ff @(posedge clk) if (d_hist_en && d.hist_ev) d_hist <= d_hist + 1;
     initial begin
         cmp_en = 0;
         if (!$value$plusargs("cycles=%d", n_cycles)) n_cycles = 400000;
@@ -120,15 +138,19 @@ module tb_chk_equiv;
             if (c < 4) rst_ctr = RST_MASK - 6;
             else if (rst_ctr == 0 && (q >> 4) % 40000 == 0) rst_ctr = RST_MASK;
             rst_n  = !(c < 4 || (rst_ctr >= RST_MASK - 7 && rst_ctr <= RST_MASK - 5));
-            cmp_en = (rst_ctr == 0) && (c > RST_MASK);
+            if (clr_ctr == 0 && rst_ctr == 0 && (q >> 8) % 5000 == 0) clr_ctr = CLR_MASK + 5;
+            cmp_en = (rst_ctr == 0) && (c > RST_MASK) && (clr_ctr == 0);
             if (rst_ctr != 0) rst_ctr--;
-            clear = ((q >> 8) % 5000 == 0);
+            clear = (clr_ctr == CLR_MASK);
+            if (clr_ctr != 0) clr_ctr--;
             ts    = ts + 64'(1 + (q & 3));
             corr  = ((q >> 12) % 64 == 0) ? 64'(longint'(int'(rnd()) % 2000)) : corr;
             q = rnd();
             f = (q >> 2) % nfl;
             ev = ((c / 500) % 4 == 3) ? (q[0] & q[1]) : 1'b1;      // mostly back to back
-            if (rst_ctr >= RST_MASK - 7) ev = 1'b0;                // quiet before / during a reset
+            if (rst_ctr != 0) ev = 1'b0;                           // quiet before / during a reset and
+                                                                   // the reference's clear walk after it
+            if (clr_ctr != 0) ev = 1'b0;                           // quiet around a clear (see above)
             key = '0;
             key.is_test = ((q >> 8) % 16 != 0);
             // sequence: usually next; sometimes repeat / skip / go back
@@ -154,6 +176,78 @@ module tb_chk_equiv;
         if (mism != 0) begin $display("FAIL tb_chk_equiv: %0d mismatching cycles", mism); $fatal(1); end
         if (n_cmp < n_cycles - n_cycles / 50) begin $display("FAIL tb_chk_equiv: too many cycles masked"); $fatal(1); end
         if (n_same < 10000 || n_lost < 1000) begin $display("FAIL tb_chk_equiv: stimulus too weak"); $fatal(1); end
+        // ---- clears under traffic (production checker only) -----------------------
+        // Ten events, one per cycle, on flow 3 (sequence 0..9); the clear is in
+        // the cycle event #5 is presented. The event being updated in that cycle
+        // is #3 (two stages in), so #0..#3 are from before the clear and #4..#9
+        // must all be counted, starting from a blank record: nothing is dropped.
+        // Flow 5 has counts from before and no event after: it must read blank
+        // in the very next cycle.
+        cmp_en = 0; ev = 0; clear = 0;
+        repeat (8) @(negedge clk);
+        clear = 1; @(negedge clk); clear = 0;
+        repeat (4) @(negedge clk);
+        key = '0; key.is_test = 1'b1; res = '0; res.hit = 1'b1; res.action = PW_ACT_TEST_RX;
+        corr = 0; blen = 16'd100;
+        for (int i = 0; i < 6; i++) begin                         // flow 5: 6 frames before the clear
+            res.local_flow_id = 32'd5; key.test_sequence = 64'(i);
+            key.test_tx_timestamp = ts - 64'd40; ev = 1'b1;
+            @(negedge clk); ts = ts + 1;
+        end
+        ev = 0; repeat (6) @(negedge clk);
+        d_hist = 0; d_hist_en = 1;
+        for (int i = 0; i < 10; i++) begin
+            res.local_flow_id = 32'd3; key.test_sequence = 64'(i);
+            key.test_tx_timestamp = ts - 64'(20 + i); ev = 1'b1;   // latency 20 + i
+            clear = (i == 5);
+            rd_addr = AW'(5); rd_en = 1'b1;
+            @(negedge clk); ts = ts + 1;
+            if (i == 5) d_hist = 0;                                // count events after the clear cycle
+            if (i == 7) dchk("flow 5 reads blank right after the clear (rx_frames)", longint'(d.rxf), 0);
+            if (i == 7) dchk("flow 5 reads blank right after the clear (min latency)", longint'(d.minl), 64'hFFFF_FFFF);
+        end
+        ev = 0; clear = 0;
+        repeat (6) @(negedge clk);
+        rd_addr = AW'(3); repeat (3) @(negedge clk);
+        dchk("flow 3 rx_frames = events from the one before the clear cycle on", longint'(d.rxf), 6);
+        dchk("flow 3 sample_count", longint'(d.samp), 6);
+        dchk("flow 3 last_seq", longint'(d.lseq), 9);
+        dchk("flow 3 lost (first counted frame sets the baseline)", longint'(d.lost), 0);
+        dchk("flow 3 min latency (frame #4)", longint'(d.minl), 24);
+        dchk("flow 3 max latency (frame #9)", longint'(d.maxl), 29);
+        dchk("flow 3 rx_bytes", longint'(d.rxb), 600);
+        dchk("histogram events after the clear = counted frames", longint'(d_hist), 6);
+        // Two clears in a row, and events right after: still nothing dropped.
+        clear = 1; @(negedge clk); @(negedge clk); clear = 0;
+        for (int i = 0; i < 3; i++) begin
+            res.local_flow_id = 32'd3; key.test_sequence = 64'(100 + i);
+            key.test_tx_timestamp = ts - 64'd7; ev = 1'b1;
+            @(negedge clk); ts = ts + 1;
+        end
+        ev = 0; repeat (6) @(negedge clk);
+        dchk("flow 3 after back-to-back clears", longint'(d.rxf), 3);
+        // An event two cycles before the clear cycle (being updated in it: void)
+        // and one in the clear cycle, same flow, none in between: the later one
+        // would be forwarded the earlier one's result, which the clear voided.
+        for (int i = 0; i < 4; i++) begin                         // give flow 7 some history
+            res.local_flow_id = 32'd7; key.test_sequence = 64'(i);
+            key.test_tx_timestamp = ts - 64'd9; ev = 1'b1;
+            @(negedge clk); ts = ts + 1;
+        end
+        ev = 0; repeat (6) @(negedge clk);
+        for (int i = 0; i < 3; i++) begin
+            res.local_flow_id = 32'd7; key.test_sequence = 64'(10 + i);
+            key.test_tx_timestamp = ts - 64'd9;
+            ev = (i != 1); clear = (i == 2);
+            @(negedge clk); ts = ts + 1;
+        end
+        ev = 0; clear = 0;
+        repeat (6) @(negedge clk);
+        rd_addr = AW'(7); repeat (3) @(negedge clk);
+        dchk("flow 7: only the event in the clear cycle is counted", longint'(d.rxf), 1);
+        dchk("flow 7 last_seq", longint'(d.lseq), 12);
+        dchk("flow 7 lost", longint'(d.lost), 0);
+        if (d_errors != 0) begin $display("FAIL tb_chk_equiv: %0d clear check(s) failed", d_errors); $fatal(1); end
         $display("PASS tb_chk_equiv: production checker = reference, one cycle later");
         $finish;
     end

@@ -138,7 +138,6 @@ module tb_lat_histogram;
         // ---- scenario 4: clear ----
         scenario = "clear";
         clear = 1'b1; @(posedge clk); clear = 1'b0;
-        repeat (DEPTH + 16) @(posedge clk);
         read_flat(3, 2, v); check_eq("flow3 bucket2 cleared", v, 0);
         read_flat(1, 4, v); check_eq("flow1 bucket4 cleared", v, 0);
         read_flat(5, 7, v); check_eq("flow5 bucket7 cleared", v, 0);
@@ -147,8 +146,35 @@ module tb_lat_histogram;
         for (int i = 0; i < 2; i++) ev1(0, 6, 1);
         read_flat(6, 1, v); check_eq("flow6 bucket1 == 2 post-clear", v, 2);
 
-        if (errors == 0) $display("ALL LAT_HISTOGRAM SCENARIOS PASS");
-        else             $display("LAT_HISTOGRAM FAILURES: %0d", errors);
+        // ---- scenario 5: clear under traffic ----
+        // The clear takes effect at once and drops nothing that arrives after
+        // it. Flow 3 gets counts in buckets 2 and 5, then a clear with an event
+        // in the SAME cycle (void: it is from before the clear) and events in
+        // the cycles right after it (counted, starting from 0). A bucket of the
+        // same flow that is not hit again must read 0 although its RAM word
+        // still holds the old count.
+        scenario = "clear_live";
+        for (int i = 0; i < 5; i++) ev1(0, 3, 2);
+        for (int i = 0; i < 7; i++) ev1(0, 3, 5);
+        read_flat(3, 5, v); check_eq("flow3 bucket5 == 7 before", v, 7);
+        ev_valid[0] = 1'b1; ev_flow[0] = 16'd3; ev_bucket[0] = 16'd2;
+        clear = 1'b1;
+        @(posedge clk);                                   // event + clear in one cycle
+        clear = 1'b0;
+        ev_valid[0] = 1'b0; ev_valid[1] = 1'b1; ev_flow[1] = 16'd3; ev_bucket[1] = 16'd2;
+        @(posedge clk);                                   // first cycle after the clear
+        ev_valid[1] = 1'b0;
+        repeat (3) @(posedge clk);
+        for (int i = 0; i < 2; i++) ev1(0, 3, 2);
+        read_flat(3, 2, v); check_eq("flow3 bucket2 counts only the events after the clear", v, 3);
+        read_flat(3, 5, v); check_eq("flow3 bucket5 reads 0 (not hit since the clear)", v, 0);
+        read_flat(6, 1, v); check_eq("flow6 bucket1 reads 0 (flow not hit since the clear)", v, 0);
+        ev1(1, 3, 5);
+        read_flat(3, 5, v); check_eq("flow3 bucket5 restarts at 1", v, 1);
+        read_flat(3, 2, v); check_eq("flow3 bucket2 unchanged", v, 3);
+
+        if (errors != 0) $fatal(1, "LAT_HISTOGRAM FAILURES: %0d", errors);
+        $display("ALL LAT_HISTOGRAM SCENARIOS PASS");
         $finish;
     end
 
