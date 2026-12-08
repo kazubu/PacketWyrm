@@ -219,8 +219,9 @@ is the previous one delayed by one cycle: record contents, histogram events and
 the lost-event pulse all trail by exactly one cycle (`sim_cequiv` compares it
 with the frozen reference on that basis, away from clears and resets).
 
-**Clearing takes one cycle and drops nothing after it.** *Not synthesized and
-not on hardware yet.* The checker used to blank its record RAM with a walk
+**Clearing takes one cycle and drops nothing after it.** (Measured and on
+hardware as `16f1e58`: timing met, about +2,000 LUT per checker; results in
+`CHANGELOG.md`.) The checker used to blank its record RAM with a walk
 (`NUM_FLOWS` + 1 cycles) and the latency histogram likewise (`NUM_FLOWS` × 16
 cycles), dropping every event that arrived meanwhile, while the generators' TX
 counters cleared in the cycle of the clear. At 128 flows those windows were 129

@@ -10,8 +10,47 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Changed (statistics clear takes one cycle on the receive side too)
 
-**Not synthesized and not on hardware yet** — no resource, timing or hardware
-numbers exist for this change. No register, capability or host change.
+No register, capability or host change. **Measured and validated on hardware**
+as `16f1e58` (build_id `0x6b182168`), same tool and flow, post-route, one run:
+
+| | `8da17a8` | `16f1e58` |
+|---|---:|---:|
+| total CLB LUT | 106,313 (65.33%) | 110,189 (67.72%) |
+| total FF | 86,008 | 86,512 |
+| block RAM tiles / DSP | 281 / 10 | 281 / 10 |
+| WNS / WHS | +0.139 / +0.011 ns | +0.147 / +0.010 ns |
+| checker 0 / 1 LUT | 2,712 / 2,209 | 4,394 / 4,501 |
+| checker 0 / 1 FF | 1,900 / 1,912 | 2,047 / 2,046 |
+| histogram LUT (logic + RAM) / FF | 109 / 50 | 523 / 168 |
+
+Timing is met; WNS is set by the PCIe IP. The checker's worst path has +0.871
+ns (was +1.179), `blank` → `rec2` +1.75 ns, the snapshot port's blank flag
++0.937 ns. The cost is about 1,700–2,300 LUT per checker (the 801-bit record
+now passes a blank select on both read paths).
+
+On hardware, 128-flow image:
+
+| Clear under traffic | `8da17a8` | `16f1e58` |
+|---|---|---|
+| 4 flows, clear while running, 24 runs: flows at tx = rx + 1 | in 5–7 runs of 24 | none |
+| same: flows at rx = tx + 1 | none | 66 of 96 (expected: sent before, received after) |
+| same: histogram total − rx | −11 where the difference showed | 0 for all 96 |
+| `test start`, 128 flows: histogram total below rx | 62 flows by 1 | none |
+| `test start`, 32 flows (two configurations) | all 32 by 1–2; 24 by 1 | none |
+| `test start`, one 74 B flow at line rate | 157 below; rx = tx + 67 | 0; rx = tx + 77 |
+| clear while stopped, 8 runs | tx = rx | tx = rx, histogram total = rx |
+
+After a reset, a soft reset, ten clears in a row or a clear while stopped,
+all 128 records and all 2,048 buckets read empty (min latency / jitter min raw
+`0xffffffff`, as before). After a clear, running 4 of 128 flows counts those 4
+only, and a bucket that held counts before the clear and was not hit since
+reads 0. Injected duplicate / reorder / loss counts, latency correction, stop /
+restart, 200 re-commits, soft resets and 20-second runs at 128 flows (map and
+header), 32 flows saturated and 64 B line rate are unchanged. Latency minimum
+read 31 ticks where the same night's `8da17a8` run read 30; both images show
+30 and 31 from one reload to the next. Not run on this image: the pattern
+matrix (through the daemon and byte for byte) and a soak -- transmission was
+kept to 60 seconds at a time because of the FPGA temperature.
 
 - The RX checker and the latency histogram no longer blank their RAMs with a
   walk that drops arriving events (129 and 2,048 cycles at 128 flows). A clear
