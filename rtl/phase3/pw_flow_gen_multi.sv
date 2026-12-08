@@ -119,6 +119,14 @@ module pw_flow_gen_multi #(
     function automatic tok_t tk(input logic [15:0] bytes);
         return {1'b0, bytes, {FR{1'b0}}};
     endfunction
+    // A frame's cost is a whole number of bytes, so "holds a frame" and "less
+    // one frame" only involve a level's integer bits (17 of the 41).
+    function automatic logic holds(input tok_t t, input logic [15:0] bytes);
+        return t[KW-1:FR] >= {1'b0, bytes};
+    endfunction
+    function automatic tok_t less(input tok_t t, input logic [15:0] bytes);
+        return {17'(t[KW-1:FR] - {1'b0, bytes}), t[FR-1:0]};
+    endfunction
     // Bucket depth: cap plus an allowance of what the flow accrues in one scan
     // period (rate * NUM_SLOTS cycles), at most half a frame.
     //  * It makes up for latency: a bucket exactly one frame deep throws away
@@ -239,7 +247,7 @@ module pw_flow_gen_multi #(
     always_comb begin
         eligible = ready;
         for (int k = 0; k < HOT; k++)
-            if (u_valid[k] && ((u_tok[k] >= tk(u_cost[k])) || (u_slot[k] == sel)))
+            if (u_valid[k] && (holds(u_tok[k], u_cost[k]) || (u_slot[k] == sel)))
                 eligible[u_slot[k]] = 1'b1;
     end
     // Registered before the round-robin pick so the compare -> priority-select
@@ -599,7 +607,7 @@ module pw_flow_gen_multi #(
             tokens_fp_qq  <= rd_desc_i.tokens_fp;
             tmpl_qq       <= rd_desc_i.frame_template;
             mine_qq       <= mine_l;
-            tokok_qq      <= (tok_l >= tk(cost_l));
+            tokok_qq      <= holds(tok_l, cost_l);
             cost_qq       <= cost_l;
             capS_qq       <= depth(r_l, cap_l, cost_l);
             cap_qqb       <= cap_l;
@@ -607,7 +615,7 @@ module pw_flow_gen_multi #(
             lmax_qq       <= lmax_l;
             lstep_qq      <= lstep_l;
             tok_qq        <= tok_l;
-            nnew_qq       <= tok_l - tk(cost_l);
+            nnew_qq       <= less(tok_l, cost_l);
             tl_qq         <= tl_l;
         end
     end
@@ -658,10 +666,12 @@ module pw_flow_gen_multi #(
     //     left it, less one frame, registered a stage earlier); what accrued
     //     between that stamp and now is added a few cycles later (the
     //     hand-over correction below).
+    // One cycle of accrual, clamped to the bucket depth. (A unit's level never
+    // starts above its depth, so the clamp is on the sum only.)
     function automatic tok_t accrue(input tok_t tok, input logic [31:0] r, input tok_t capS);
         logic [KW:0] sum;
         sum = {1'b0, tok} + {{(KW+1-32){1'b0}}, r};
-        return (tok >= capS) ? tok : (sum > {1'b0, capS}) ? capS : sum[KW-1:0];
+        return (sum > {1'b0, capS}) ? capS : sum[KW-1:0];
     endfunction
 
     // =====================================================================
@@ -740,7 +750,7 @@ module pw_flow_gen_multi #(
     wire [47:0]    s2_vu   = 48'(s2_tok) + 48'(s2_p);
     wire tok_t     s2_capS = depth(s2_r, s2_cap, s2_cost);
     wire tok_t     s2_val  = (s2_vu > 48'(s2_capS)) ? s2_capS : s2_vu[KW-1:0];
-    wire           s2_rdy  = (s2_val >= tk(s2_cost));
+    wire           s2_rdy  = holds(s2_val, s2_cost);
     wire           s2_old  = (s2_dt >= DT_REFRESH);
     wire           s2_vis  = s2_v && !s2_fix;
     logic            s2_we;
@@ -855,7 +865,7 @@ module pw_flow_gen_multi #(
             // sequence tracking.)
             for (int k = 0; k < HOT; k++) begin
                 automatic tok_t acc = accrue(u_tok[k], u_r[k], u_capS[k]);
-                automatic tok_t ded = acc - tk(u_cost[k]);
+                automatic tok_t ded = less(acc, u_cost[k]);
                 if (launch && u_valid[k] && (u_slot[k] == pick_qq)) begin
                     u_tok[k] <= ded;                  // HOT launch: accrue, deduct
                 end else if (fa_ok && (fa_unit == HW'(k))) begin
@@ -867,7 +877,7 @@ module pw_flow_gen_multi #(
                 end else begin
                     u_tok[k] <= acc;
                 end
-                u_rdy_q[k] <= (u_tok[k] >= tk(u_cost[k]));
+                u_rdy_q[k] <= holds(u_tok[k], u_cost[k]);
             end
             // Keep a staged HOT slot's rate / cap / cost copies current.
             if (pick_valid_qq && hit && mine_qq) begin
@@ -881,18 +891,19 @@ module pw_flow_gen_multi #(
             fa_slot <= s2_slot;
             fa_unit <= s2_unit;
             fa_m    <= s2_m;
-            fa_lim  <= (s2_capS > tk(s2_cost)) ? s2_capS - tk(s2_cost) : '0;
+            fa_lim  <= holds(s2_capS, s2_cost) ? less(s2_capS, s2_cost) : '0;
             dw_v    <= (launch && hit) || fa_ok;
             dw_slot <= fa_ok ? fa_slot : pick_qq;
             dw_unit <= fa_ok ? fa_unit : hk;
 
             // ---- rows that are not (or no longer) ours ----------------------
-            // No bucket, no candidate, no unit. (Later assignments in this
+            // No bucket and no candidate. (Later assignments in this
             // block override these per bit.)
+            // A HOT unit whose row went away is not looked up here (that would
+            // be a NUM_SLOTS:1 select per unit): it stays eligible, is picked,
+            // and is dropped at the launch decision, which checks the row.
             fresh <= fresh | ~mine_v_q;
             ready <= ready &  mine_v_q;
-            for (int k = 0; k < HOT; k++)
-                if (!mine_v_q[u_slot[k]]) u_valid[k] <= 1'b0;
 
             // ---- scan pipeline ---------------------------------------------
             if (s2_fire) begin

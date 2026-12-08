@@ -40,6 +40,13 @@ low and is not caught.
 - The slot that launched last now stays primed in the pick pipeline between
   its frames, not only during them: a flow whose period is a few cycles longer
   than its frame used to alternate early and late launches.
+- Generator logic trimmed where behaviour is unaffected: a unit's "holds a
+  frame" test and its launch deduction use only the 17 integer bits of the
+  41-bit level (a frame's cost is whole bytes), the accrual has one clamp
+  comparison instead of two, and units no longer look their row up among all
+  slots every cycle (a unit whose row went away is dropped at its next launch
+  decision). What this saves is not known until it is synthesized; the token
+  values themselves grew from 33 to 41 bits with this change.
 - `sim_sched`: the single-flow check is now "every interval is the nominal
   period rounded down or up, frame count nominal" instead of "identical to the
   previous scheduler". `sim_equiv` no longer compares per-flow frame counts
