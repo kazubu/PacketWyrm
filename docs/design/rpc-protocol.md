@@ -387,8 +387,12 @@ combined config (with `cards`) is also accepted for back-compat.
 ```
 &rarr; on success:
 ```json
-{ "ok": true, "n_flows": 1, "n_classifier_rows": 4 }
+{ "ok": true, "n_flows": 1, "n_classifier_rows": 4, "warnings": [] }
 ```
+`warnings` is a list of strings (empty when there is nothing to report): things
+the load accepted but the user should know, such as a flow whose rate the
+generator can only approximate ("flow 7: the generator's rate step is about
+19074 bit/s; this flow will send 96.68 frames/s instead of 100.00 (-3.3%)").
 
 Constraints:
 

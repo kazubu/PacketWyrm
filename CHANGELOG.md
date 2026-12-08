@@ -8,6 +8,47 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator rates: swept `rate_bps`, rounding, low rates)
+
+Host software only; no bitstream change. **Validated on hardware** as
+`1a51dee` on the `8da17a8` bitstream: swept `rate_bps` flows within ±0.07% of
+the configured bit rate (were +34%..+679%), a 35-flow mix within
+−0.54%..+0.06% (was up to +1,200%), swept `rate_pps` unchanged, low rates
+refused or warned as below with the warned frames per second matching the
+measured ones to 0.03, and the regression set (line rate, 32 / 128 flows,
+pattern matrix byte for byte) unchanged.
+
+- **A length sweep with `rate_bps` now sends `rate_bps`.** The token bucket
+  charges every frame the minimum length, so such a flow sent `rate_bps / (8 ×
+  minimum length)` frames per second -- on hardware a 130–1518 B sweep
+  configured for 45 Mbit/s sent 285.1 Mbit/s. The compiler now scales the
+  refill by the sweep's mean length. **Existing configurations that combine
+  `rate_bps` with `frame_len_min/max/step` will send fewer frames than
+  before.** `rate_pps` flows and fixed-length flows are unchanged in meaning.
+- **Rates are rounded to the nearest generator step instead of truncated.** The
+  step is 19,074 bit/s (one Q16.16 byte-per-cycle unit). A flow's rate is now
+  within half a step of the configured one; compared with before it is either
+  unchanged or one whole step higher, e.g. 50 frames/s of 74 B was 32.19 and
+  is now 64.4 frames/s on the wire (2 units instead of 1).
+- **A rate that rounds to zero is refused** with "rate too low" and the
+  smallest rate; such a flow used to load silently and send nothing (on
+  hardware: 1–30 frames/s of 74 B).
+- **A rate more than 1 % off is reported**: `pktwyrm load` prints a warning
+  with the frames per second the flow will really send, `config.load` returns
+  it in a new `warnings` list, and the daemon logs it.
+- The step itself is unchanged; a finer one needs a wider rate in the
+  generator (a bitstream change).
+- **`flow stats` for all flows works with 128 flows again.** The reply is about
+  600 bytes per flow and grows with the counters; on a 128-flow card it passed
+  the 64 KB IPC frame limit during a soak and the CLI failed with "the daemon
+  closed the connection or sent a malformed reply" (single-flow reads and
+  `/metrics` kept working). The limit (`PW_IPC_FRAME_MAX`, also what the
+  gateway relays) is now 1 MB. Covered by an e2e check with 200 flows (a 92 KB
+  reply) that fails with the old limit. On hardware (`bf2cf9d`) the 128-flow
+  reply reads through the CLI, the gateway and the GUI's HTTP path with
+  counters at zero (59,951 bytes); a reply above 64 KB was not produced there
+  because no traffic was run (FPGA temperature).
+
 ### Flow scaling: commit ids used below
 
 The four sections that follow (128 flows, scheduling descriptors in RAM,

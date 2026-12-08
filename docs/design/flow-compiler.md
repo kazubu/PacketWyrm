@@ -116,6 +116,29 @@ The structured fields:
   forbid measurements/encap (validator-enforced); the compiler sets the flow
   row's `frame_template`/`l2_ethertype` and zeroes the absent-layer hash-key
   words so RX header classification matches the zero-payload frame.
+- **What a rate means.** The generator's token bucket is refilled in Q16.16
+  bytes per 156.25 MHz cycle and charges every frame one fixed cost: the
+  flow's minimum frame length (pre-FCS, clamped up to the template's minimum).
+  - `rate_pps` is frames per second, whatever the lengths.
+  - `rate_bps` is bits per second of frame bytes (pre-FCS; no preamble / IFG).
+    For a fixed length that is `rate_bps / (8 × length)` frames per second. For
+    a length sweep the compiler scales the refill by (cost × frames per sweep
+    cycle) / (bytes per sweep cycle), so the flow sends `rate_bps` averaged over
+    a sweep cycle -- the frames are evenly spaced, so the instantaneous bit rate
+    follows the frame length. (Before this, a swept `rate_bps` flow sent
+    `rate_bps / (8 × minimum length)` frames per second: several times the
+    configured bit rate.)
+  - **Resolution.** One refill unit is 156.25 MHz / 65536 = 2,384 bytes/s
+    (19,074 bit/s). The compiler rounds to the nearest unit (it used to
+    truncate). A rate that rounds to zero is **refused** ("rate too low"); a
+    rate that ends up more than 1 % off is accepted with a **warning** that
+    names the frames per second the flow will really send. Warnings are on
+    `struct pw_program` (`warnings`, `n_warnings`); `pktwyrm load` prints them
+    and `config.load` returns them.
+  - Independently of all this, a `burst_size: 1` flow runs a little under its
+    rate when its full bucket has to wait (for the port, or the few cycles of
+    the launch pipeline): the bucket is one frame deep, so what accrues while
+    it waits is dropped.
 - Rate (`rate_bps` / `rate_pps`) + burst (`burst_size`,
   `burst_gap_ticks`). The token-bucket cap (`burst_bytes`) is `burst_size x
   frame` bytes, floored at one frame's cost (so the bucket can always reach it).

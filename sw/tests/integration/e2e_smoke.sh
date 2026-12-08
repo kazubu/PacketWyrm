@@ -132,6 +132,37 @@ check "flow stats tbl" '^id[[:space:]]+path.*tx_frames'   "$CLI" flow stats --so
 check "config.load same"   'Deployed to .* flows' "$CLI" load "$CFG" --socket "$SOCK"
 check "rpc flows after"    '"flows"'              "$CLI" rpc flows --socket "$SOCK"
 
+# Many flows: the all-flows statistics reply grows with the flow count (and with
+# the digits of the counters) and passed 64 KB, the old IPC frame limit, on a
+# 128-flow card -- the CLI then failed with "the daemon closed the connection or
+# sent a malformed reply". 200 flows on the fake backend put the reply over
+# 64 KB from the first snapshot.
+CFG128=$WORK/pw200.yaml
+{
+    echo "flows:"
+    for i in $(seq 1 200); do
+        cat <<EOT
+  - id: $i
+    tx_global_port: $(( (i - 1) % 2 ))
+    rx_global_port: $(( i % 2 ))
+    l2: { src_mac: "02:a5:02:00:00:01", dst_mac: "02:a5:02:00:00:02" }
+    ipv4: { src: "192.0.2.1", dst: "198.51.100.$i" }
+    udp:  { src_port: 49152, dst_port: $(( 50000 + i )) }
+    traffic: { frame_len: 256, rate_bps: 10000000 }
+EOT
+    done
+} > "$CFG128"
+check "config.load 200 flows" 'Deployed to .*: 200 flows' "$CLI" load "$CFG128" --socket "$SOCK"
+"$CLI" test start --socket "$SOCK" >/dev/null 2>&1
+check "flow stats, 200 flows" '^200[[:space:]]' "$CLI" flow stats --socket "$SOCK"
+sz=$("$CLI" rpc flow.stats --socket "$SOCK" 2>/dev/null | wc -c)
+if [ "$sz" -le 65536 ]; then
+    echo "[FAIL flow.stats size] reply is $sz bytes; this check is meant to exceed 64 KB"; exit 1
+fi
+echo "[ ok ] rpc flow.stats reply of $sz bytes (> 64 KB)"
+"$CLI" test stop --socket "$SOCK" >/dev/null 2>&1
+check "config.load back"   'Deployed to .* flows' "$CLI" load "$CFG" --socket "$SOCK"
+
 # A topology-different config (different card count) must be refused.
 CFG2=$WORK/pw2.yaml
 sed -e '/^system:/a\  control_socket: "'"$SOCK"'"' \

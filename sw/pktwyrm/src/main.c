@@ -258,6 +258,8 @@ static int cmd_load(int argc, char **argv) {
             fprintf(stderr, "compile error at %s: %s\n", d.path, d.message);
             pw_program_free(prog); pw_config_free(cfg); return 1;
         }
+        for (size_t i = 0; i < prog->n_warnings; i++)
+            fprintf(stderr, "warning: %s\n", prog->warnings[i]);
         printf("Configuration OK: %zu cards, %zu logical interfaces, %zu flows.\n",
                cfg->n_cards, cfg->n_logical_if, cfg->n_flows);
         for (size_t i = 0; i < prog->n_cards; i++)
@@ -330,6 +332,12 @@ static int cmd_load(int argc, char **argv) {
     int nflows = 0, ncls = 0;
     if (json_object_object_get_ex(resp, "n_flows",          &jflows)) nflows = json_object_get_int(jflows);
     if (json_object_object_get_ex(resp, "n_classifier_rows",&jcls))   ncls   = json_object_get_int(jcls);
+    struct json_object *jwarn;
+    if (json_object_object_get_ex(resp, "warnings", &jwarn) &&
+        json_object_is_type(jwarn, json_type_array))
+        for (size_t i = 0; i < json_object_array_length(jwarn); i++)
+            fprintf(stderr, "warning: %s\n",
+                    json_object_get_string(json_object_array_get_idx(jwarn, i)));
     printf("Deployed to %s: %d flows, %d classifier rows.\n",
            dest, nflows, ncls);
     json_object_put(resp);

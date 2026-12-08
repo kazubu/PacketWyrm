@@ -2939,6 +2939,101 @@ static void test_program_capacity_reject(void) {
     pw_card_backend_close(&b);
 }
 
+/* Generator rates. The bucket charges the minimum frame length per frame, so
+ * (1) a length sweep given as rate_bps is scaled to send rate_bps over a sweep
+ * cycle, not rate_bps / (8 x min length) frames; (2) rate_pps is one cost per
+ * frame, sweep or not; (3) the rate is rounded to the nearest generator step,
+ * a rate that rounds to nothing is refused, and one that is off by more than
+ * 1 % is reported as a warning. */
+static void rate_yaml(char *buf, size_t n, const char *traffic) {
+    snprintf(buf, n,
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n"
+        "  - id: 1\n"
+        "    template: l4\n"
+        "    tx_global_port: 0\n    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50001 }\n"
+        "    traffic: %s\n", traffic);
+}
+static pw_status rate_compile(const char *traffic, uint32_t *tok, size_t *n_warn,
+                              char *msg, size_t msg_n) {
+    char yaml[2048];
+    rate_yaml(yaml, sizeof yaml, traffic);
+    struct pw_config *cfg = pw_config_new();
+    struct pw_diag d = {0};
+    pw_status r = pw_config_parse_string(yaml, strlen(yaml), cfg, &d);
+    struct pw_program *prog = pw_program_new();
+    if (r == PW_OK) r = pw_flow_compile(cfg, prog, &d);
+    if (r == PW_OK) {
+        *tok = prog->per_card[0].flow_rows[0].tokens_per_tick_fp;
+        *n_warn = prog->n_warnings;
+        if (msg && prog->n_warnings) snprintf(msg, msg_n, "%s", prog->warnings[0]);
+    } else if (msg) snprintf(msg, msg_n, "%s", d.message);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+    return r;
+}
+static void test_generator_rates(void) {
+    uint32_t tok = 0; size_t nw = 0; char msg[300] = "";
+    const double unit = 156250000.0 / 65536.0;          /* bytes/s per token unit */
+
+    /* fixed length, rate_bps: tokens = bytes/s per unit, to nearest */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 256, rate_bps: 100000000 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(tok, (uint32_t)(12500000.0 / unit + 0.5));
+    PW_ASSERT_EQ(nw, 0u);
+
+    /* sweep 130..1518 step 347 = 130, 477, 824, 1171, 1518 (mean 824), 45 Mbit/s:
+     * frames/s = 45e6 / (8 * 824); the bucket charges 130 a frame. */
+    PW_ASSERT_EQ(rate_compile("{ frame_len_min: 130, frame_len_max: 1518, frame_len_step: 347, "
+                              "rate_bps: 45000000 }", &tok, &nw, NULL, 0), PW_OK);
+    {
+        double fps  = 45e6 / (8.0 * 824.0);
+        double want = fps * 130.0 / unit;
+        PW_ASSERT(tok == (uint32_t)(want + 0.5));
+        /* what it used to be: 45e6 / 8 bytes/s regardless of the lengths */
+        PW_ASSERT(tok < (uint32_t)(45e6 / 8.0 / unit) / 6u);
+    }
+    PW_ASSERT_EQ(nw, 0u);
+
+    /* the same sweep as rate_pps: one cost (130 B) per frame, unscaled */
+    PW_ASSERT_EQ(rate_compile("{ frame_len_min: 130, frame_len_max: 1518, frame_len_step: 347, "
+                              "rate_pps: 10000 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(tok, (uint32_t)(10000.0 * 130.0 / unit + 0.5));
+
+    /* 100 frames/s of 74 B is 3.1 units -> 3: more than 1 % off, warned */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 100 }", &tok, &nw, msg, sizeof msg), PW_OK);
+    PW_ASSERT_EQ(tok, 3u);
+    PW_ASSERT_EQ(nw, 1u);
+    PW_ASSERT(strstr(msg, "flow 1") != NULL);
+    PW_ASSERT(strstr(msg, "96.6") != NULL);              /* 3 units = 96.68 frames/s */
+    PW_ASSERT(strstr(msg, "100.00") != NULL);
+
+    /* 50 frames/s of 74 B is 1.55 units -> 2 (was truncated to 1 = 32.19) */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 50 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(tok, 2u);
+    PW_ASSERT_EQ(nw, 1u);
+
+    /* 10 frames/s of 74 B is 0.31 units -> 0: refused, with the reason */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 10 }", &tok, &nw, msg, sizeof msg), PW_E_INVAL);
+    PW_ASSERT(strstr(msg, "rate too low") != NULL);
+    PW_ASSERT(strstr(msg, "19074 bit/s") != NULL);
+
+    /* 1 frame/s of 1518 B is 0.64 units -> 1: accepted, warned */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 1518, rate_pps: 1 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(tok, 1u);
+    PW_ASSERT_EQ(nw, 1u);
+
+    /* 1 Mpps of 128 B: exact to well under 1 %, no warning */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 128, rate_pps: 1000000 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(nw, 0u);
+}
+
 typedef void (*test_fn)(void);
 struct test_case { const char *name; test_fn fn; };
 
@@ -3032,6 +3127,7 @@ int main(void) {
         { "header_classify_fold_collision", test_header_classify_fold_collision },
         { "header_classify_fold_is_crc32", test_header_classify_fold_is_crc32 },
         { "header_classify_sequential_flows", test_header_classify_sequential_flows },
+        { "generator_rates", test_generator_rates },
         { "program_hash_geometry", test_program_hash_geometry },
         { "encap_flow_compiles", test_encap_flow_compiles },
         { "frame_templates", test_frame_templates },
