@@ -8,6 +8,19 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (`test start` clears before it starts; oversize request message)
+
+Host software only. **Not run on hardware.**
+
+- `test start` now primes the latency correction and clears the statistics
+  **before** enabling the generators, instead of after. With the old order the
+  frames sent before the clear and received after it were counted on the
+  receive side only (rx = tx + 1 per such frame; rx = tx + 77 for one flow at
+  line rate). If flows are already running when `test start` is issued it is
+  still a clear under traffic.
+- `pktwyrm` no longer sends a request larger than the daemon accepts (1 MB) and
+  says so, instead of reporting a dropped connection.
+
 ### Changed (statistics clear takes one cycle on the receive side too)
 
 No register, capability or host change. **Measured and validated on hardware**
@@ -101,7 +114,7 @@ pattern matrix byte for byte) unchanged.
   reply) that fails with the old limit. On hardware (`bf2cf9d`) the 128-flow
   reply reads through the CLI, the gateway and the GUI's HTTP path with
   counters at zero (59,951 bytes); a reply above 64 KB was not produced there
-  because no traffic was run (FPGA temperature).
+  (no traffic was run in that check).
 
 ### Flow scaling: commit ids used below
 
