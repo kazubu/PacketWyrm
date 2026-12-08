@@ -393,7 +393,7 @@ module tb_wire_vectors;
             check_eq($sformatf("flow%0d egress", f), ft_sched[f].egress, f);
         end
         check_eq("unprogrammed row inert", ft_sched[VEC_FLOWS].valid ? 1 : 0, 0);
-        check_eq("tokens_per_tick", ft_sched[0].tokens_fp, 32'h00040000);
+        check_eq("tokens_per_tick", ft_sched[0].tokens_fp, 32'h0400_0000);
         check_eq("cap (burst<<16)", ft_sched[0].cap, {16'd256, 16'h0});
         check_eq("flow0 len_min",   ft_sched[0].len_min, 90);
         check_eq("flow0 len_max",   ft_sched[0].len_max, 150);

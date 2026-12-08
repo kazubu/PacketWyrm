@@ -8,6 +8,43 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
+
+**Not synthesized and not on hardware yet** — no resource, timing or hardware
+numbers exist for this change.
+
+**Needs a new bitstream and the matching host software together.** Phase 3
+capabilities are now `0x7AD` (new bit 10, `CAP_RATE_Q24`): the flow row's token
+rate is Q8.24 bytes per cycle instead of Q16.16. The library refuses to program
+flows into a bitstream without the bit (it would read the rates 256 times too
+high); an older library on this bitstream would program rates 256 times too
+low and is not caught.
+
+- **Rate step 74.5 bit/s** (was 19,074 bit/s). 1 frame/s of 74 B is now 8
+  units (0.7 % off, no warning) where it could not be sent at all; the "rate
+  too low" refusal and the 1 % warning remain, at the new step.
+- **A `burst_size: 1` flow now runs at its configured rate.** Its bucket was
+  exactly one frame deep, so whatever accrued between "bucket full" and the
+  launch (the few cycles of the launch pipeline, the wait for the port) was
+  dropped: on hardware 964,500 frames/s for 1,000,000 configured, and −0.1 % to
+  −0.8 % per flow with many flows. Every bucket is now cap plus an allowance of
+  one scan period of accrual (rate × number of flow slots), at most half a
+  frame. In simulation a single flow's launch intervals are the nominal period
+  rounded down or up for every rate tried (24,471 intervals), where the
+  previous scheduler sent 5,073 of 24,545 nominal frames fewer; 8 flows at 50 %
+  load send 7,320 of 7,320 nominal frames (previously 7,288).
+- **What this changes on the wire:** rate-limited flows send slightly more
+  frames than before (the configured number). After a flow has waited for the
+  port its next frame can follow up to the allowance early; the number of
+  frames sent back to back stays within `burst_size` (checked: 1 / 4 / 16).
+- The slot that launched last now stays primed in the pick pipeline between
+  its frames, not only during them: a flow whose period is a few cycles longer
+  than its frame used to alternate early and late launches.
+- `sim_sched`: the single-flow check is now "every interval is the nominal
+  period rounded down or up, frame count nominal" instead of "identical to the
+  previous scheduler". `sim_equiv` no longer compares per-flow frame counts
+  (contents only).
+
 ### Changed (`test start` clears before it starts; oversize request message)
 
 Host software only. **Not run on hardware.**

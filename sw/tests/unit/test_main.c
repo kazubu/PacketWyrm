@@ -1617,7 +1617,7 @@ static pw_status nogeom_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
-    out->capabilities    = 0x2AD; /* template bitstream with the XOR-fold hash table */
+    out->capabilities    = 0x6AD; /* template bitstream with the XOR-fold hash table */
     return PW_OK;
 }
 static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
@@ -1626,7 +1626,7 @@ static pw_status geom_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
-    out->capabilities    = 0x3AD;
+    out->capabilities    = 0x7AD;
     return PW_OK;
 }
 static pw_status (*orig_fake_read32)(void *, uint32_t, uint32_t *);
@@ -2831,7 +2831,7 @@ static pw_status tiny_card_info(void *ctx, struct pw_card_info *out) {
     memset(out, 0, sizeof(*out));
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 2;     /* only 2 real slots */
-    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_WIDE_MAP;
+    out->capabilities    = PWFPGA_CAP_FLOW_TEMPLATE | PWFPGA_CAP_WIDE_MAP | PWFPGA_CAP_RATE_Q24;
     return PW_OK;
 }
 static pw_status old_format_card_info(void *ctx, struct pw_card_info *out) {
@@ -2850,6 +2850,15 @@ static pw_status narrow_map_card_info(void *ctx, struct pw_card_info *out) {
     out->num_local_ports = PW_PORTS_PER_CARD;
     out->num_local_flows = 32;
     out->capabilities    = 0x1AD; /* template + CRC hash, but the 64 KB map */
+    return PW_OK;
+}
+static pw_status q16_rate_card_info(void *ctx, struct pw_card_info *out) {
+    (void)ctx;
+    if (!out) return PW_E_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->num_local_ports = PW_PORTS_PER_CARD;
+    out->num_local_flows = 128;
+    out->capabilities    = 0x3AD; /* 1 MB map, but the Q16.16 token rate */
     return PW_OK;
 }
 static pw_status zero_flows_card_info(void *ctx, struct pw_card_info *out) {
@@ -2936,6 +2945,19 @@ static void test_program_capacity_reject(void) {
     PW_ASSERT_EQ(pw_program_card_tables_diag(&narrow, b.ctx, &cp, &d4), PW_E_BACKEND);
     PW_ASSERT(strstr(d4.message, "WIDE_MAP") != NULL);
 
+
+    /* A bitstream that reads the token rate as Q16.16 would run every flow at
+     * 256 times its rate: flow rows are refused; an empty program is not. */
+    struct pw_card_backend_ops q16 = *b.ops;
+    q16.card_info = q16_rate_card_info;
+    struct pw_diag d5 = {0};
+    cp.n_flow_rows = 3;
+    PW_ASSERT_EQ(pw_program_card_tables_diag(&q16, b.ctx, &cp, &d5), PW_E_BACKEND);
+    PW_ASSERT(strstr(d5.message, "RATE_Q24") != NULL);
+    PW_ASSERT(strstr(d5.message, "256 times") != NULL);
+    cp.n_flow_rows = 0;
+    PW_ASSERT_EQ(pw_program_card_tables(&q16, b.ctx, &cp), PW_OK);
+
     pw_card_backend_close(&b);
 }
 
@@ -2981,7 +3003,7 @@ static pw_status rate_compile(const char *traffic, uint32_t *tok, size_t *n_warn
 }
 static void test_generator_rates(void) {
     uint32_t tok = 0; size_t nw = 0; char msg[300] = "";
-    const double unit = 156250000.0 / 65536.0;          /* bytes/s per token unit */
+    const double unit = 156250000.0 / (double)PWFPGA_TOKENS_ONE;   /* bytes/s per token unit */
 
     /* fixed length, rate_bps: tokens = bytes/s per unit, to nearest */
     PW_ASSERT_EQ(rate_compile("{ frame_len: 256, rate_bps: 100000000 }", &tok, &nw, NULL, 0), PW_OK);
@@ -3006,28 +3028,27 @@ static void test_generator_rates(void) {
                               "rate_pps: 10000 }", &tok, &nw, NULL, 0), PW_OK);
     PW_ASSERT_EQ(tok, (uint32_t)(10000.0 * 130.0 / unit + 0.5));
 
-    /* 100 frames/s of 74 B is 3.1 units -> 3: more than 1 % off, warned */
-    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 100 }", &tok, &nw, msg, sizeof msg), PW_OK);
+    /* One unit is 74.5 bit/s. 1 frame/s of 74 B is 7.9 units -> 8: within
+     * 1 %, no warning (with 16 fractional bits it could not be sent at all). */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 1 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(tok, 8u);
+    PW_ASSERT_EQ(nw, 0u);
+    /* 100 frames/s of 74 B: 794.6 units -> 795, 0.05 % off */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 100 }", &tok, &nw, NULL, 0), PW_OK);
+    PW_ASSERT_EQ(tok, 795u);
+    PW_ASSERT_EQ(nw, 0u);
+
+    /* 200 bit/s is 2.68 units -> 3: more than 1 % off, warned with the result */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_bps: 200 }", &tok, &nw, msg, sizeof msg), PW_OK);
     PW_ASSERT_EQ(tok, 3u);
     PW_ASSERT_EQ(nw, 1u);
     PW_ASSERT(strstr(msg, "flow 1") != NULL);
-    PW_ASSERT(strstr(msg, "96.6") != NULL);              /* 3 units = 96.68 frames/s */
-    PW_ASSERT(strstr(msg, "100.00") != NULL);
+    PW_ASSERT(strstr(msg, "75 bit/s") != NULL);
 
-    /* 50 frames/s of 74 B is 1.55 units -> 2 (was truncated to 1 = 32.19) */
-    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 50 }", &tok, &nw, NULL, 0), PW_OK);
-    PW_ASSERT_EQ(tok, 2u);
-    PW_ASSERT_EQ(nw, 1u);
-
-    /* 10 frames/s of 74 B is 0.31 units -> 0: refused, with the reason */
-    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_pps: 10 }", &tok, &nw, msg, sizeof msg), PW_E_INVAL);
+    /* 30 bit/s is 0.4 units -> 0: refused, with the reason */
+    PW_ASSERT_EQ(rate_compile("{ frame_len: 74, rate_bps: 30 }", &tok, &nw, msg, sizeof msg), PW_E_INVAL);
     PW_ASSERT(strstr(msg, "rate too low") != NULL);
-    PW_ASSERT(strstr(msg, "19074 bit/s") != NULL);
-
-    /* 1 frame/s of 1518 B is 0.64 units -> 1: accepted, warned */
-    PW_ASSERT_EQ(rate_compile("{ frame_len: 1518, rate_pps: 1 }", &tok, &nw, NULL, 0), PW_OK);
-    PW_ASSERT_EQ(tok, 1u);
-    PW_ASSERT_EQ(nw, 1u);
+    PW_ASSERT(strstr(msg, "75 bit/s") != NULL);
 
     /* 1 Mpps of 128 B: exact to well under 1 %, no warning */
     PW_ASSERT_EQ(rate_compile("{ frame_len: 128, rate_pps: 1000000 }", &tok, &nw, NULL, 0), PW_OK);

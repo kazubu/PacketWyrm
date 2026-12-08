@@ -116,7 +116,7 @@ The structured fields:
   forbid measurements/encap (validator-enforced); the compiler sets the flow
   row's `frame_template`/`l2_ethertype` and zeroes the absent-layer hash-key
   words so RX header classification matches the zero-payload frame.
-- **What a rate means.** The generator's token bucket is refilled in Q16.16
+- **What a rate means.** The generator's token bucket is refilled in Q8.24
   bytes per 156.25 MHz cycle and charges every frame one fixed cost: the
   flow's minimum frame length (pre-FCS, clamped up to the template's minimum).
   - `rate_pps` is frames per second, whatever the lengths.
@@ -128,17 +128,19 @@ The structured fields:
     follows the frame length. (Before this, a swept `rate_bps` flow sent
     `rate_bps / (8 × minimum length)` frames per second: several times the
     configured bit rate.)
-  - **Resolution.** One refill unit is 156.25 MHz / 65536 = 2,384 bytes/s
-    (19,074 bit/s). The compiler rounds to the nearest unit (it used to
-    truncate). A rate that rounds to zero is **refused** ("rate too low"); a
+  - **Resolution.** One refill unit is 156.25 MHz / 2^24 = 9.31 bytes/s
+    (74.5 bit/s; it was 19,074 bit/s with 16 fractional bits, before
+    `CAP_RATE_Q24`). The compiler rounds to the nearest unit. A rate that rounds to zero is **refused** ("rate too low"); a
     rate that ends up more than 1 % off is accepted with a **warning** that
     names the frames per second the flow will really send. Warnings are on
     `struct pw_program` (`warnings`, `n_warnings`); `pktwyrm load` prints them
     and `config.load` returns them.
-  - Independently of all this, a `burst_size: 1` flow runs a little under its
-    rate when its full bucket has to wait (for the port, or the few cycles of
-    the launch pipeline): the bucket is one frame deep, so what accrues while
-    it waits is dropped.
+  - **Bucket depth.** cap (`burst_size` frames) plus an allowance of what the
+    flow accrues in one scan period (rate × number of flow slots), at most
+    half a frame. The allowance keeps what accrues while a full bucket waits
+    for the launch pipeline or the port, so a `burst_size: 1` flow runs at its
+    configured rate; it is small enough that the flow still sends no more than
+    `burst_size` frames back to back.
 - Rate (`rate_bps` / `rate_pps`) + burst (`burst_size`,
   `burst_gap_ticks`). The token-bucket cap (`burst_bytes`) is `burst_size x
   frame` bytes, floored at one frame's cost (so the bucket can always reach it).

@@ -46,12 +46,21 @@ module tb_flow_sched;
 
     // Table: the wire rows the host builder makes of f_rows, rebuilt only when a
     // row changes (sync_rows), and read like the real table (registered).
-    logic [PW_FLOW_WROW_WORDS*32-1:0] wrow [SLOTS];
+    // f_rows carries the token rate in Q16.16 bytes/cycle, which is what the
+    // reference reads; the device under test reads Q8.24, i.e. 256 times the
+    // number for the same rate (wrow / f_sched are its view).
+    logic [PW_FLOW_WROW_WORDS*32-1:0] wrow     [SLOTS];
+    logic [PW_FLOW_WROW_WORDS*32-1:0] wrow_ref [SLOTS];
+    pw_flow_sched_t                   f_sched_ref [SLOTS];
     task automatic sync_rows();
         for (int s = 0; s < SLOTS; s++) begin
             automatic logic ok;
-            wrow[s]    = pw_sim_flow_wire_row(f_rows[s], ok);
-            f_sched[s] = pw_flow_sched_unpack(pw_sim_desc_words(wrow[s]), ok);
+            automatic pw_flow_row_t d = f_rows[s];
+            d.tokens_fp    = (|f_rows[s].tokens_fp[31:24]) ? 32'hFFFF_FFFF : {f_rows[s].tokens_fp[23:0], 8'h00};
+            wrow[s]        = pw_sim_flow_wire_row(d, ok);
+            f_sched[s]     = pw_flow_sched_unpack(pw_sim_desc_words(wrow[s]), ok);
+            wrow_ref[s]    = pw_sim_flow_wire_row(f_rows[s], ok);
+            f_sched_ref[s] = pw_flow_sched_unpack(pw_sim_desc_words(wrow_ref[s]), ok);
         end
     endtask
 
@@ -61,9 +70,9 @@ module tb_flow_sched;
     logic [SW-1:0] dut_rd_addr;  pw_flow_desc_t dut_desc;
     logic [SW+PW_FLOW_BEAT_AW-1:0] dut_taddr;  logic dut_ten;  pw_flow_tmpl_t dut_tmpl;
     always_ff @(posedge clk) begin
-        ref_desc <= pw_flow_desc_unpack(pw_sim_desc_words(wrow[ref_rd_addr]));
+        ref_desc <= pw_flow_desc_unpack(pw_sim_desc_words(wrow_ref[ref_rd_addr]));
         dut_desc <= pw_flow_desc_unpack(pw_sim_desc_words(wrow[dut_rd_addr]));
-        if (ref_ten) ref_tmpl <= pw_sim_tmpl_beat(wrow[ref_taddr[PW_FLOW_BEAT_AW +: SW]],
+        if (ref_ten) ref_tmpl <= pw_sim_tmpl_beat(wrow_ref[ref_taddr[PW_FLOW_BEAT_AW +: SW]],
                                                   int'(ref_taddr[PW_FLOW_BEAT_AW-1:0]));
         if (dut_ten) dut_tmpl <= pw_sim_tmpl_beat(wrow[dut_taddr[PW_FLOW_BEAT_AW +: SW]],
                                                   int'(dut_taddr[PW_FLOW_BEAT_AW-1:0]));
@@ -71,7 +80,7 @@ module tb_flow_sched;
     logic ref_tv, ref_tl;
     pw_flow_gen_multi_sref #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) u_ref (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts),
-        .flow_sched_i(f_sched), .rd_addr_o(ref_rd_addr), .rd_desc_i(ref_desc),
+        .flow_sched_i(f_sched_ref), .rd_addr_o(ref_rd_addr), .rd_desc_i(ref_desc),
         .tmpl_addr_o(ref_taddr), .tmpl_en_o(ref_ten), .tmpl_i(ref_tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
         .stats_clear_i(1'b0), .stats_rd_addr_i('0), .tx_count_o(), .tx_bytes_o(),
@@ -141,11 +150,12 @@ module tb_flow_sched;
         end
         if (u_dut.active && !dut_act_q) begin
             automatic int s = int'(u_dut.sel);
+            // Q.24 bytes: rate per cycle, one frame, bucket depth (cap plus an
+            // allowance of one scan period of accrual, at most half a frame)
             automatic longint unsigned r    = longint'(f_sched[s].tokens_fp);
-            automatic longint unsigned cost = longint'(f_sched[s].cost);
-            // allowance above cap: one scan period of accrual, under one frame
-            automatic longint unsigned slk  = (r * SLOTS >= cost) ? cost - 1 : r * SLOTS;
-            automatic longint unsigned capS = longint'(f_sched[s].cap) + slk;
+            automatic longint unsigned cost = longint'(f_sched[s].cost[31:16]) << 24;
+            automatic longint unsigned slk  = (r * SLOTS > cost / 2) ? cost / 2 : r * SLOTS;
+            automatic longint unsigned capS = (longint'(f_sched[s].cap[31:16]) << 24) + slk;
             automatic longint unsigned lvl  = bk_lvl[s] + r * (cyc - bk_t[s]);
             if (lvl > capS) lvl = capS;
             dut_n[s] <= dut_n[s] + 1;
@@ -221,7 +231,7 @@ module tb_flow_sched;
 
     // Nominal frames of slot s in `cycles` cycles.
     function automatic longint nominal(input int s, input longint cycles);
-        return (longint'(f_sched[s].tokens_fp) * cycles) / longint'(f_sched[s].cost);
+        return (longint'(f_sched[s].tokens_fp) * cycles) / (longint'(f_sched[s].cost[31:16]) << 24);
     endfunction
 
     // ---- scenarios --------------------------------------------------------------------
@@ -229,51 +239,67 @@ module tb_flow_sched;
         clear_rows();
         sync_rows();
 
-        // ---- 1. one flow, burst 1: paced to the cycle as before ---------------------
+        // ---- 1. one flow, burst 1: paced at its configured rate ----------------------
         // Rates from far above line rate down to a frame every ~4000 cycles, 64-byte
-        // and larger frames. After the first frames (the new scheduler finds a
-        // fresh flow up to one scan period later) the launch intervals must be the
-        // same sequence in both.
+        // and larger frames. Above line rate the flow launches as fast as the
+        // pipeline allows, as before (same count as the old scheduler). Below
+        // it, every interval between launches is the nominal period (cost / rate
+        // cycles) rounded down or up and the frame count is the nominal one, so
+        // the rate is the configured one --
+        // the old scheduler, whose bucket was exactly one frame deep, dropped
+        // what accrued between "full" and the launch and ran a few cycles per
+        // frame slow.
         begin
             automatic logic [31:0] toks [8] = '{32'h0100_0000, 32'h0006_1A80, 32'h0005_B6DB, 32'h0003_0000,
                                                 32'h0001_2345, 32'h0000_4000, 32'h0000_0D00, 32'h0000_0400};
             automatic int lens [3] = '{60, 128, 1514};
-            automatic int n_cmp = 0, n_bad = 0, n_runs = 0;
+            automatic int n_cmp = 0, n_bad = 0, n_runs = 0, n_fast = 0;
+            automatic longint old_short = 0, old_frames = 0;
             automatic string first = "";
             for (int ti = 0; ti < 8; ti++)
                 for (int li = 0; li < 3; li++) begin
                     automatic int s = 5 + ((ti * 3 + li) * 11) % (SLOTS - 5);
-                    automatic int nr, nd, n;
+                    automatic int nr, nd;
+                    automatic real per;
                     restart();
                     f_rows[s] = mk((li == 0) ? 1 : 0, lens[li], toks[ti], 1);
                     run(60000);
                     nr = ref_t[s].size(); nd = dut_t[s].size();
-                    n  = (nr < nd) ? nr : nd;
+                    per = real'(longint'(f_sched[s].cost[31:16]) << 24) / real'(f_sched[s].tokens_fp);
                     n_runs++;
-                    if (n < 6 && nr >= 6) begin
-                        n_bad++;
-                        if (first == "") first = $sformatf("tok=%h len=%0d: only %0d/%0d frames", toks[ti], lens[li], nr, nd);
-                    end
-                    for (int i = 3; i < n; i++) begin
-                        automatic longint ir = ref_t[s][i] - ref_t[s][i-1];
-                        automatic longint id = dut_t[s][i] - dut_t[s][i-1];
-                        n_cmp++;
-                        if (ir != id) begin
+                    // a frame takes ceil(len / 8) cycles and the next can start one cycle later
+                    if (per < real'((lens[li] + 7) / 8 + 1)) begin
+                        // faster than the port: launch-limited, as before
+                        n_fast++;
+                        if ((nr > nd ? nr - nd : nd - nr) > 2) begin
                             n_bad++;
-                            if (first == "")
-                                first = $sformatf("tok=%h len=%0d frame %0d: interval ref %0d, dut %0d",
-                                                  toks[ti], lens[li], i, ir, id);
+                            if (first == "") first = $sformatf("tok=%h len=%0d: %0d vs %0d frames", toks[ti], lens[li], nr, nd);
                         end
-                    end
-                    // (the new scheduler starts a fresh flow a few cycles later)
-                    if ((nr > nd ? nr - nd : nd - nr) > 2) begin
-                        n_bad++;
-                        if (first == "") first = $sformatf("tok=%h len=%0d: %0d vs %0d frames", toks[ti], lens[li], nr, nd);
+                    end else begin
+                        automatic longint lo = longint'($floor(per)), hi = longint'($ceil(per));
+                        automatic longint nom = longint'(60000.0 / per);
+                        for (int i = 3; i < nd; i++) begin
+                            automatic longint id = dut_t[s][i] - dut_t[s][i-1];
+                            n_cmp++;
+                            if (id < lo || id > hi) begin
+                                n_bad++;
+                                if (first == "")
+                                    first = $sformatf("tok=%h len=%0d frame %0d: interval %0d, nominal period %0.2f",
+                                                      toks[ti], lens[li], i, id, per);
+                            end
+                        end
+                        if (nd < nom - 2 || nd > nom + 1) begin
+                            n_bad++;
+                            if (first == "") first = $sformatf("tok=%h len=%0d: %0d frames, nominal %0d", toks[ti], lens[li], nd, nom);
+                        end
+                        old_short  += nom - nr;
+                        old_frames += nom;
                     end
                 end
-            check("single flow, burst 1: launch intervals identical to the old scheduler",
+            check("single flow, burst 1: nominal frame count, every interval the nominal period rounded down or up",
                   n_bad == 0 && n_cmp > 5000,
-                  $sformatf("(%0d runs, %0d intervals compared, %0d differ) %s", n_runs, n_cmp, n_bad, first));
+                  $sformatf("(%0d runs, %0d above line rate; %0d intervals checked, %0d outside; the old scheduler sent %0d of %0d nominal frames fewer) %s",
+                            n_runs, n_fast, n_cmp, n_bad, old_short, old_frames, first));
             check("single flow: bucket conformance", n_conf_bad == 0, first_conf);
         end
 

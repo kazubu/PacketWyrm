@@ -50,7 +50,7 @@ static void build_flow(struct pwfpga_flow_config *f, uint64_t rate_bps, int fram
     f->frame_len_step = 1;
     f->rate_bps = rate_bps;
     {
-        unsigned __int128 num = (unsigned __int128)rate_bps * 65536u;
+        unsigned __int128 num = (unsigned __int128)rate_bps * PWFPGA_TOKENS_ONE;
         unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u;
         unsigned __int128 q = den ? (num / den) : 0;
         f->tokens_per_tick_fp = (q > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)q;

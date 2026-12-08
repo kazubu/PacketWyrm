@@ -32,6 +32,9 @@ package pw_pkg;
     // BAR0 is 1 MB; the per-flow windows (latency correction, flow table,
     // histogram, stats snapshot, hash table) sit above 64 KB.
     localparam logic [31:0] PW_CAP_WIDE_MAP           = 32'h0000_0200;
+    // The flow row's token rate is Q8.24 bytes per cycle (it was Q16.16): one
+    // unit is clock / 2^24 bytes per second.
+    localparam logic [31:0] PW_CAP_RATE_Q24           = 32'h0000_0400;
 
     // Phase 1 advertises no optional features. Each phase OR's its
     // contribution into PW_CAPABILITIES via a build-time override.
@@ -46,7 +49,7 @@ package pw_pkg;
         PW_CAP_HAS_DMA       | PW_CAP_HAS_HISTOGRAM |
         PW_CAP_HAS_QINQ_PARSER | PW_CAP_HAS_MIRROR |
         PW_CAP_FLOW_TEMPLATE | PW_CAP_HASH_GEOM |
-        PW_CAP_WIDE_MAP;                              // = 0x0000_03AD
+        PW_CAP_WIDE_MAP | PW_CAP_RATE_Q24;            // = 0x0000_07AD
 
     // BAR0 register offsets (see docs/design/csr-map.md).
     localparam logic [11:0] PW_REG_DEVICE_ID      = 12'h000;

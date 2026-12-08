@@ -58,7 +58,7 @@ static void common(struct pwfpga_flow_config *fc, unsigned idx) {
     fc->ttl = 64; fc->dscp = 46;
     fc->udp_src_port = 49152; fc->udp_dst_port = (uint16_t)(50001 + idx);
     fc->l4_proto = 17;
-    fc->tokens_per_tick_fp = 0x00040000u;       /* checked by the TB (flow 0) */
+    fc->tokens_per_tick_fp = 4u * PWFPGA_TOKENS_ONE;   /* 4 bytes/cycle; checked by the TB (flow 0) */
     fc->burst_bytes = 256;
     fc->frame_len_min = fc->frame_len_max = 128; fc->frame_len_step = 1;
 }

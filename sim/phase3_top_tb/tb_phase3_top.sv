@@ -392,7 +392,7 @@ module tb_phase3_top;
             fr = put_u32(fr, F_DST_IPV4,           32'hC000_0202);
             fr = put_u16(fr, F_UDP_SRC_PORT,       16'd49152);
             fr = put_u16(fr, F_UDP_DST_PORT,       16'd50001);
-            fr = put_u32(fr, F_TOKENS_PER_TICK_FP, 32'h00040000);
+            fr = put_u32(fr, F_TOKENS_PER_TICK_FP, 32'h0400_0000);
             fr = put_u16(fr, F_BURST_BYTES,        16'd256);
             fr = put_u8 (fr, F_TX_ENABLE,          8'd1);
             write_flow_row(0, fr);

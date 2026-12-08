@@ -137,7 +137,7 @@ module tb_flow_recommit;
         a.dst_mac = 48'h02a5_0200_0002; a.src_mac = 48'h02a5_0200_0001;
         a.src_ipv4 = 32'hC000_0201; a.dst_ipv4 = 32'hC000_0202;
         a.udp_sp = 16'd49152; a.udp_dp = 16'd50001;
-        a.tokens_fp = 32'h0100_0000; a.burst = 16'd2000;
+        a.tokens_fp = 32'hFF00_0000; a.burst = 16'd2000;
         a.sip_mod = 2'd2; a.sip_mask = 32'h0000_FFFF;
         a.dp_mod  = 2'd1; a.dp_mask  = 16'h0FFF;
         a.frame_len_min = 16'(FLEN); a.frame_len_max = 16'(FLEN); a.frame_len_step = 16'd1;

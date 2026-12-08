@@ -143,6 +143,21 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
         return PW_E_BACKEND;
     }
 
+    /* Flow rows carry the token rate with 24 fractional bits. A bitstream that
+     * reads it as Q16.16 would send every flow at 256 times its rate. */
+    if (have_info && info.num_local_flows != 0 && cp->n_flow_rows > 0 &&
+        !(info.capabilities & PWFPGA_CAP_RATE_Q24)) {
+        char path[32];
+        snprintf(path, sizeof(path), "card%u", (unsigned)cp->card_id);
+        prog_diag(diag, PW_E_BACKEND, path,
+                  "bitstream predates the Q8.24 flow rate (capabilities 0x%08x "
+                  "lacks RATE_Q24 0x%08x): it would read this host software's "
+                  "rates 256 times too high -- update the bitstream (or use the "
+                  "matching older host software)",
+                  (unsigned)info.capabilities, (unsigned)PWFPGA_CAP_RATE_Q24);
+        return PW_E_BACKEND;
+    }
+
     /* Header-classified flows are placed with THIS library's hash (CRC-32 fold,
      * PWFPGA_HASH_DEPTH buckets x PWFPGA_HASH_WAYS). A bitstream that folds or
      * sizes the table differently would look in other buckets and silently

@@ -433,7 +433,7 @@ module tb_flow_gen_multi;
         end
         // slot 0: flow_id 1, slot 2: flow_id 3 -- both valid, egress 0, same rate.
         f_rows[0].valid=1; f_rows[0].egress=0; f_rows[0].flow_id=32'd1;
-        f_rows[0].tokens_fp=32'h00200000; f_rows[0].src_ipv4=32'h0A000001;
+        f_rows[0].tokens_fp=32'h2000_0000; f_rows[0].src_ipv4=32'h0A000001;
         // dst-IP field modifier on flow_id 1: rotate the low 10 bits.
         f_rows[0].dst_ipv4=32'h0A000200; f_rows[0].dip_mod=2'd1; f_rows[0].dip_mask=32'h000003FF;
         f_rows[0].dscp=8'd10;   // IPv4 TOS = 0x28; validated via the header checksum
@@ -441,12 +441,12 @@ module tb_flow_gen_multi;
         f_rows[0].smac_mod=2'd1; f_rows[0].smac_mask=48'h0000_0000_00FF;
         // slot 1: VLAN-tagged IPv4 flow (flow_id 5) with a VLAN-ID modifier.
         f_rows[1].valid=1; f_rows[1].egress=0; f_rows[1].flow_id=32'd5;
-        f_rows[1].tokens_fp=32'h00200000;
+        f_rows[1].tokens_fp=32'h2000_0000;
         f_rows[1].vlan_en=1'b1; f_rows[1].vlan_id=12'h064;
         f_rows[1].vlan_mod=2'd1; f_rows[1].vlan_mask=16'h00FF;
         // slot 2: IPv6 flow (flow_id 3) -- exercises the IPv6 frame path + UDP csum.
         f_rows[2].valid=1; f_rows[2].egress=0; f_rows[2].flow_id=32'd3;
-        f_rows[2].tokens_fp=32'h00200000;
+        f_rows[2].tokens_fp=32'h2000_0000;
         f_rows[2].is_v6=1'b1;
         f_rows[2].ipv6_src=128'h2001_0db8_0000_0000_0000_0000_0000_0001;
         f_rows[2].ipv6_dst=128'h2001_0db8_0000_0000_0000_0000_0000_0002;
@@ -462,7 +462,7 @@ module tb_flow_gen_multi;
         // i.e. lengths {128,192,256} repeating. Exercises the frame-length
         // generator (payload pad + length-field/checksum tracking).
         f_rows[3].valid=1; f_rows[3].egress=0; f_rows[3].flow_id=32'd7;
-        f_rows[3].tokens_fp=32'h00200000;
+        f_rows[3].tokens_fp=32'h2000_0000;
         f_rows[3].src_ipv4=32'h0A000007; f_rows[3].dst_ipv4=32'h0A000008;
         f_rows[3].frame_len_min=16'd128; f_rows[3].frame_len_max=16'd256;
         f_rows[3].frame_len_step=16'd64;
@@ -470,7 +470,7 @@ module tb_flow_gen_multi;
         // Low rate so it doesn't starve the metered flows above; just enough to
         // capture one frame + verify the TCP header layout + L4 checksum.
         f_rows[4].valid=1; f_rows[4].egress=0; f_rows[4].flow_id=32'd9;
-        f_rows[4].tokens_fp=32'h00080000;
+        f_rows[4].tokens_fp=32'h0800_0000;
         f_rows[4].src_ipv4=32'h0A000009; f_rows[4].dst_ipv4=32'h0A00000A;
         f_rows[4].udp_sp=16'd40000; f_rows[4].udp_dp=16'd80;
         f_rows[4].l4_proto=8'd6; f_rows[4].tcp_flags=8'h02;   // TCP, SYN
@@ -542,7 +542,7 @@ module tb_flow_gen_multi;
         chk("var-len IPv4 header checksum valid", len7_csum_ok);
 
         // ---- exact low-rate interval: pins the token-bucket pipeline equivalence ----
-        // One flow, accrual = exactly 1.0 byte/cycle (tokens_fp = 1<<16). The
+        // One flow, accrual = exactly 1.0 byte/cycle (tokens_fp = 1<<24). The
         // token bucket conserves: over one period accrual*interval == cost (one
         // deduct), so the steady-state SOF-to-SOF interval = cost/tokens_fp =
         // pw_frame_bytes(row,32) cycles, CONSTANT (refill-limited, emit << period).
@@ -556,7 +556,7 @@ module tb_flow_gen_multi;
             f_rows[0].src_ipv4=32'h0A000001; f_rows[0].dst_ipv4=32'h0A000002;
             f_rows[0].udp_sp=16'd4000; f_rows[0].udp_dp=16'd4001; f_rows[0].ttl=8'd64;
             f_rows[0].burst=16'd256;                 // cap = 256<<16 > cost
-            f_rows[0].tokens_fp=32'h0001_0000;       // 1.0 byte/cycle
+            f_rows[0].tokens_fp=32'h0100_0000;       // 1.0 byte/cycle
             f_rows[0].frame_len_min=16'd64; f_rows[0].frame_len_max=16'd64; f_rows[0].frame_len_step=16'd1;
             expw = pw_frame_bytes(f_rows[0], 32);    // cost in bytes = 74 (v4: 14+20+8+32)
             // clean reset so buckets/pipeline start empty for a deterministic measurement
@@ -593,7 +593,7 @@ module tb_flow_gen_multi;
             f_rows[0].src_ipv4=32'h0A000001; f_rows[0].dst_ipv4=32'h0A000002;
             f_rows[0].udp_sp=16'd4000; f_rows[0].udp_dp=16'd4001; f_rows[0].ttl=8'd64;
             f_rows[0].burst=16'd74;                   // cap = exactly 1 frame (74 B)
-            f_rows[0].tokens_fp=32'h0040_0000;        // 64 B/cyc -- far above line
+            f_rows[0].tokens_fp=32'h4000_0000;        // 64 B/cyc -- far above line
             f_rows[0].frame_len_min=16'd74; f_rows[0].frame_len_max=16'd74; f_rows[0].frame_len_step=16'd1;
             rst_n=0; repeat (4) @(posedge clk); rst_n=1;
             sq_phase = 1'b1;                          // seq check incl. FIRST frames
@@ -633,7 +633,7 @@ module tb_flow_gen_multi;
             f_rows[0].src_ipv4=32'h0A000001; f_rows[0].dst_ipv4=32'h0A000002;
             f_rows[0].udp_sp=16'd4000; f_rows[0].udp_dp=16'd4001; f_rows[0].ttl=8'd64;
             f_rows[0].burst=16'd4096;                 // deep bucket: stay primed
-            f_rows[0].tokens_fp=32'h0040_0000;        // 64 B/cyc -- far above line
+            f_rows[0].tokens_fp=32'h4000_0000;        // 64 B/cyc -- far above line
             f_rows[0].frame_len_min=16'd80; f_rows[0].frame_len_max=16'd112;
             f_rows[0].frame_len_step=16'd16;
             rst_n=0; repeat (4) @(posedge clk); rst_n=1;
@@ -656,7 +656,7 @@ module tb_flow_gen_multi;
                 f_rows[s] = '0;
                 f_rows[s].src_mac=48'h02_00_00_00_00_01; f_rows[s].dst_mac=48'hFF_FF_FF_FF_FF_FF;
                 f_rows[s].udp_sp=16'd4000; f_rows[s].udp_dp=16'd4001; f_rows[s].ttl=8'd64;
-                f_rows[s].burst=16'd256; f_rows[s].tokens_fp=32'h0004_0000;  // 4 B/cyc
+                f_rows[s].burst=16'd256; f_rows[s].tokens_fp=32'h0400_0000;  // 4 B/cyc
                 f_rows[s].frame_len_min=16'd64; f_rows[s].frame_len_max=16'd64;
                 f_rows[s].frame_len_step=16'd1; f_rows[s].egress=0;
             end

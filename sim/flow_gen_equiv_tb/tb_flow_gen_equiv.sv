@@ -17,8 +17,8 @@
 // function of (slot about to launch, how many frames that slot has launched):
 // it still changes every frame and must be sampled in the launch cycle for
 // the right slot, but no longer depends on when the launch happens.
-// Per-slot frame counts over the scenario must agree within a small bound, and
-// the new generator's TX counters must match a count of what it emitted.
+// The new generator's TX counters must match a count of what it emitted. How
+// many frames each flow sends is not compared (rates: sim/flow_sched_tb).
 //
 // Coverage = a directed matrix (every template x L3 family x L4 x VLAN x encap
 // type x outer family, each with static / increment / random modifiers) plus
@@ -78,6 +78,20 @@ module tb_flow_gen_equiv;
         return d;
     endfunction
     always_comb for (int s = 0; s < SLOTS; s++) f_sched[s] = legacy_sched(f_rows[s]);
+    // The old generator reads the token rate as Q16.16, the new one as Q8.24:
+    // the same rate is 256 times the number (saturating; frame contents do not
+    // depend on the rate).
+    function automatic logic [31:0] q24(input logic [31:0] q16);
+        return (|q16[31:24]) ? 32'hFFFF_FFFF : {q16[23:0], 8'h00};
+    endfunction
+    pw_flow_row_t   f_rows_dut  [SLOTS];
+    pw_flow_sched_t f_sched_dut [SLOTS];
+    always_comb for (int s = 0; s < SLOTS; s++) begin
+        f_rows_dut[s]            = f_rows[s];
+        f_rows_dut[s].tokens_fp  = q24(f_rows[s].tokens_fp);
+        f_sched_dut[s]           = f_sched[s];
+        f_sched_dut[s].tokens_fp = q24(f_sched[s].tokens_fp);
+    end
     logic [SW-1:0] tbsa_0, tbpa_0;
     logic [SLOTS-1:0] tbm_0;
     always_comb for (int s = 0; s < SLOTS; s++) tbm_0[s] = f_sched[s].valid && (f_sched[s].egress == 4'd0);
@@ -110,7 +124,7 @@ module tb_flow_gen_equiv;
     logic          dut_ten;
     pw_flow_tmpl_t dut_tmpl;
     pw_flow_table_model #(.SLOTS(SLOTS)) u_tbl (
-        .clk(clk), .f_rows_i(f_rows), .flow_sched_o(),
+        .clk(clk), .f_rows_i(f_rows_dut), .flow_sched_o(),
         .rd_addr_i(dut_rd_addr), .rd_desc_o(dut_desc),
         .tmpl_addr_i(dut_taddr), .tmpl_en_i(dut_ten), .tmpl_o(dut_tmpl)
     );
@@ -126,8 +140,8 @@ module tb_flow_gen_equiv;
     logic [63:0] dut_td; logic [7:0] dut_tk; logic dut_tv, dut_tl, dut_tu;
     pw_flow_gen_multi #(.EGRESS_PORT(0), .NUM_SLOTS(SLOTS)) u_dut (
         .clk(clk), .rst_n(rst_n), .timestamp_i(ts_dut),
-        .mine_i(tbm_0), .sched_scan_addr_o(tbsa_0), .sched_scan_i(f_sched[tbsa_0]),
-        .sched_pick_addr_o(tbpa_0), .sched_pick_i(f_sched[tbpa_0]),
+        .mine_i(tbm_0), .sched_scan_addr_o(tbsa_0), .sched_scan_i(f_sched_dut[tbsa_0]),
+        .sched_pick_addr_o(tbpa_0), .sched_pick_i(f_sched_dut[tbpa_0]),
         .rd_addr_o(dut_rd_addr), .rd_desc_i(dut_desc),
         .tmpl_addr_o(dut_taddr), .tmpl_en_o(dut_ten), .tmpl_i(dut_tmpl),
         .row_bank_i('0), .tmpl_bank_o(),
@@ -473,10 +487,9 @@ module tb_flow_gen_equiv;
     int unsigned cov_tmpl [4], cov_encap [4], cov_v6, cov_tcp, cov_vlan, cov_outer6;
     int unsigned cov_mode [3];
 
-    // Allowed difference between the two generators' per-slot frame counts over
-    // a scenario (see the report at the end for what was actually seen).
-    localparam int CNT_TOL     = 8;
-    localparam int CNT_TOL_DIV = 10;
+    // Per-slot frame counts are reported, not checked: the two generators pace
+    // differently on purpose (the new one keeps the tokens a full bucket used
+    // to drop while waiting), which sim/flow_sched_tb checks.
     int          max_cnt_diff;
     longint      cnt_short, cnt_extra, n_cmp_frames;
     int unsigned n_tiny_slots;
@@ -557,8 +570,6 @@ module tb_flow_gen_equiv;
                 if (scen_mism == 0) first_mism = slot_first[s];
                 scen_mism = scen_mism + slot_mism[s];
             end
-            if (ad > CNT_TOL + int'(ref_n[s]) / CNT_TOL_DIV)
-                note($sformatf("slot %0d frame count: ref %0d, dut %0d", s, ref_n[s], dut_n[s]));
         end
         if (scen_mism != 0 || sched_bad) begin
             n_bad++;

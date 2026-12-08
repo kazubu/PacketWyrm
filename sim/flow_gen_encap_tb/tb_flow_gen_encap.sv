@@ -135,7 +135,7 @@ module tb_flow_gen_encap;
         f_rows[s].valid    = 1'b1;
         f_rows[s].egress   = 4'd0;
         f_rows[s].flow_id  = fid;
-        f_rows[s].tokens_fp = 32'h0010_0000;     // 16 B/cycle -> emits steadily
+        f_rows[s].tokens_fp = 32'h1000_0000;     // 16 B/cycle -> emits steadily
         f_rows[s].burst    = 16'd4096;
         f_rows[s].src_mac  = 48'h02a5_0200_0001;
         f_rows[s].dst_mac  = 48'h02a5_0200_0002;
