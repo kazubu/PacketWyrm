@@ -8,13 +8,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 struct pw_program *pw_program_new(void) {
     return (struct pw_program *)calloc(1, sizeof(struct pw_program));
 }
 
+/* Record a warning on the program (best effort: dropped if out of memory). */
+static void program_warn(struct pw_program *p, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void program_warn(struct pw_program *p, const char *fmt, ...) {
+    char (*nw)[PW_PROGRAM_WARNING_LEN] =
+        realloc(p->warnings, (p->n_warnings + 1) * sizeof(*p->warnings));
+    if (!nw) return;
+    p->warnings = nw;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(p->warnings[p->n_warnings], PW_PROGRAM_WARNING_LEN, fmt, ap);
+    va_end(ap);
+    p->n_warnings++;
+}
+
 void pw_program_free(struct pw_program *p) {
     if (!p) return;
+    free(p->warnings);
     for (size_t i = 0; i < p->n_cards; i++) {
         free(p->per_card[i].flow_rows);
         free(p->per_card[i].map_entries);
@@ -397,6 +415,7 @@ void pw_flow_fill_frame_spec(const struct pw_flow *f, struct pwfpga_flow_config 
 static pw_status compile_one_flow(struct pw_program *out,
                                   const struct pw_config *cfg,
                                   const struct pw_flow *f,
+                                  struct pw_diag *diag,
                                   size_t flow_index) {
     struct pwfpga_port_ref tx, rx;
     pw_status r = pw_config_resolve_port(cfg, f->tx_global_port, &tx);
@@ -470,10 +489,72 @@ static pw_status compile_one_flow(struct pw_program *out,
             eff_rate_bps = (pr > (unsigned __int128)UINT64_MAX)
                          ? UINT64_MAX : (uint64_t)pr;
         }
-        unsigned __int128 num = (unsigned __int128)eff_rate_bps * 65536u;
-        unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u;
-        unsigned __int128 q   = den ? (num / den) : 0;
+        /* The bucket charges every frame the same cost: the minimum (clamped)
+         * frame length. For a fixed-length flow that is the frame length. For
+         * a length SWEEP given as rate_bps it would undercharge the longer
+         * frames -- the flow would send rate_bps / (8 x min length) frames per
+         * second, several times the configured bit rate. The sweep is a fixed
+         * cycle of lengths (min, min+step, ... <= max, then min again), so
+         * scale the refill by (cost x frames per cycle) / (bytes per cycle):
+         * over a cycle the flow then sends exactly rate_bps. (A rate_pps flow
+         * needs no scaling: one cost per frame is what it wants.) */
+        uint64_t cyc_frames = 1, cyc_bytes = 1, cost_bytes = 1;
+        {
+            uint32_t minf = pw_flow_min_legal_frame(f);
+            uint32_t lmin = f->traffic.frame_len_fixed_set ? f->traffic.frame_len_fixed
+                                                           : f->traffic.frame_len_min;
+            uint32_t lmax = f->traffic.frame_len_fixed_set ? f->traffic.frame_len_fixed
+                                                           : f->traffic.frame_len_max;
+            uint32_t step = (f->traffic.frame_len_fixed_set || !f->traffic.frame_len_step)
+                          ? 1u : f->traffic.frame_len_step;
+            cost_bytes = (lmin > minf) ? lmin : minf;
+            if (f->traffic.rate_bps && lmax > lmin) {
+                cyc_frames = 0; cyc_bytes = 0;
+                for (uint32_t l = lmin; l <= lmax; l += step) {
+                    cyc_bytes += (l > minf) ? l : minf;
+                    cyc_frames++;
+                }
+            } else {
+                cyc_bytes = cost_bytes;
+            }
+        }
+        /* tokens/cycle (Q16.16 bytes), rounded to nearest. One unit is
+         * clock / 65536 bytes per second (about 19 kbit/s at 156.25 MHz): a
+         * slower flow cannot be represented, and a slow one only coarsely. */
+        unsigned __int128 num = (unsigned __int128)eff_rate_bps * 65536u
+                              * (unsigned __int128)(cost_bytes * cyc_frames);
+        unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u
+                              * (unsigned __int128)cyc_bytes;
+        unsigned __int128 q   = den ? ((num + den / 2) / den) : 0;
         tx_row.tokens_per_tick_fp = (q > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)q;
+        if (eff_rate_bps != 0 && q == 0) {
+            if (diag) {
+                diag->code = PW_E_INVAL;
+                snprintf(diag->path, sizeof diag->path, "flows[%zu].traffic", flow_index);
+                snprintf(diag->message, sizeof diag->message,
+                         "flow %u: rate too low for the generator -- it would send "
+                         "nothing. The smallest rate is %u bit/s (%.2f frames/s at "
+                         "this frame length)", f->id,
+                         (unsigned)(((uint64_t)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u + 65535u) / 65536u),
+                         (double)PWFPGA_DATA_PLANE_CLOCK_HZ / 65536.0 / (double)cost_bytes);
+            }
+            return PW_E_INVAL;
+        }
+        if (q != 0 && q <= 0xFFFFFFFFu) {
+            /* relative error of the rounded value, in 1/100 % */
+            unsigned __int128 got  = q * den;
+            unsigned __int128 diff = (got > num) ? got - num : num - got;
+            if (diff * 100u > num) {                      /* more than 1 % */
+                double fps_req = (double)eff_rate_bps * (double)cyc_frames
+                               / (8.0 * (double)cyc_bytes);
+                double fps_got = fps_req * (double)got / (double)num;
+                program_warn(out, "flow %u: the generator's rate step is about %u bit/s; "
+                             "this flow will send %.2f frames/s instead of %.2f (%+.1f%%)",
+                             f->id,
+                             (unsigned)(((uint64_t)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u + 65535u) / 65536u),
+                             fps_got, fps_req, (fps_got - fps_req) * 100.0 / fps_req);
+            }
+        }
     }
     /* burst_bytes is the token-bucket CAP in BYTES (integer part of the
      * Q16.16 bucket in pw_flow_gen_axis: cap = burst_bytes << 16). The
@@ -752,7 +833,7 @@ pw_status pw_flow_compile(const struct pw_config *cfg, struct pw_program *out,
     out->n_flow_meta = cfg->n_flows;
 
     for (size_t i = 0; i < cfg->n_flows; i++) {
-        r = compile_one_flow(out, cfg, &cfg->flows[i], i);
+        r = compile_one_flow(out, cfg, &cfg->flows[i], diag, i);
         if (r != PW_OK) {
             if (r == PW_E_NO_RESOURCES && diag) {
                 diag->code = r;

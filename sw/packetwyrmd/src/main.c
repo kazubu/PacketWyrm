@@ -875,6 +875,16 @@ static struct json_object *do_config_load(struct pw_config  **cfg_pp,
         json_object_object_add(resp, "n_classifier_rows",
                                json_object_new_int((int)total_rules));
     }
+    /* Accepted, but the user should know (e.g. a rate the generator can only
+     * approximate). Always present, empty when there is nothing to say. */
+    {
+        struct json_object *jw = json_object_new_array();
+        for (size_t i = 0; i < new_prog->n_warnings; i++) {
+            json_object_array_add(jw, json_object_new_string(new_prog->warnings[i]));
+            fprintf(stderr, "load: warning: %s\n", new_prog->warnings[i]);
+        }
+        json_object_object_add(resp, "warnings", jw);
+    }
     return resp;
 
 fail:
@@ -2843,6 +2853,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "compile: %s at %s: %s\n", pw_strerror(r), diag.path, diag.message);
         return 1;
     }
+    for (size_t i = 0; i < prog->n_warnings; i++)
+        fprintf(stderr, "warning: %s\n", prog->warnings[i]);
     if (verbose || dry_run) print_summary(cfg, prog);
     if (dry_run) { pw_program_free(prog); pw_config_free(cfg); return 0; }
 

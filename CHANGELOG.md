@@ -8,6 +8,30 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator rates: swept `rate_bps`, rounding, low rates)
+
+Host software only; no bitstream change. **Not run on hardware.**
+
+- **A length sweep with `rate_bps` now sends `rate_bps`.** The token bucket
+  charges every frame the minimum length, so such a flow sent `rate_bps / (8 ×
+  minimum length)` frames per second -- on hardware a 130–1518 B sweep
+  configured for 45 Mbit/s sent 285.1 Mbit/s. The compiler now scales the
+  refill by the sweep's mean length. **Existing configurations that combine
+  `rate_bps` with `frame_len_min/max/step` will send fewer frames than
+  before.** `rate_pps` flows and fixed-length flows are unchanged in meaning.
+- **Rates are rounded to the nearest generator step instead of truncated.** The
+  step is 19,074 bit/s (one Q16.16 byte-per-cycle unit). Every rate can
+  therefore change by up to half a step; e.g. 50 frames/s of 74 B was 32.19
+  and becomes 64.38 frames/s on the wire (2 units instead of 1).
+- **A rate that rounds to zero is refused** with "rate too low" and the
+  smallest rate; such a flow used to load silently and send nothing (on
+  hardware: 1–30 frames/s of 74 B).
+- **A rate more than 1 % off is reported**: `pktwyrm load` prints a warning
+  with the frames per second the flow will really send, `config.load` returns
+  it in a new `warnings` list, and the daemon logs it.
+- The step itself is unchanged; a finer one needs a wider rate in the
+  generator (a bitstream change).
+
 ### Flow scaling: commit ids used below
 
 The four sections that follow (128 flows, scheduling descriptors in RAM,

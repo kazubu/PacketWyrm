@@ -96,12 +96,20 @@ struct pw_card_program {
     size_t                          n_hash_entries;
 };
 
+#define PW_PROGRAM_WARNING_LEN 200
+
 struct pw_program {
     struct pw_card_program *per_card;    /* indexed by card_id slot */
     size_t                  n_cards;
 
     struct pw_flow_meta    *flow_meta;
     size_t                  n_flow_meta;
+
+    /* Things the compile accepted but the user should know about -- e.g. a
+     * flow whose rate the hardware can only approximate. One line each;
+     * callers print them (pktwyrm) or return them (config.load "warnings"). */
+    char                  (*warnings)[PW_PROGRAM_WARNING_LEN];
+    size_t                  n_warnings;
 };
 
 struct pw_program *pw_program_new(void);
