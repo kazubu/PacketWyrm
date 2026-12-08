@@ -43,8 +43,11 @@ pattern matrix byte for byte) unchanged.
   the 64 KB IPC frame limit during a soak and the CLI failed with "the daemon
   closed the connection or sent a malformed reply" (single-flow reads and
   `/metrics` kept working). The limit (`PW_IPC_FRAME_MAX`, also what the
-  gateway relays) is now 1 MB. Covered by an e2e check with 200 flows that
-  fails with the old limit. **Not run on hardware.**
+  gateway relays) is now 1 MB. Covered by an e2e check with 200 flows (a 92 KB
+  reply) that fails with the old limit. On hardware (`bf2cf9d`) the 128-flow
+  reply reads through the CLI, the gateway and the GUI's HTTP path with
+  counters at zero (59,951 bytes); a reply above 64 KB was not produced there
+  because no traffic was run (FPGA temperature).
 
 ### Flow scaling: commit ids used below
 
