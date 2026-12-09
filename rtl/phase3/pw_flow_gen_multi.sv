@@ -719,6 +719,19 @@ module pw_flow_gen_multi #(
         sc_nxt     = SELW'(int'(sb) * 8 + int'(sc_bit));
         sc_more    = |(sc_grp & (8'hFE << sc_bit));
     end
+    // The block to search next: the next one that holds a slot of ours, so
+    // blocks of other ports' slots cost no cycle (one flag per block).
+    logic [NB-1:0]  blk_any;
+    logic [NBW-1:0] sb_nxt;
+    always_comb begin
+        automatic logic [NB*8-1:0] padded = (NB*8)'(mine_v_q);
+        for (int b = 0; b < NB; b++) blk_any[b] = |padded[b*8 +: 8];
+        sb_nxt = (sb == NBW'(NB - 1)) ? '0 : sb + 1'b1;
+        for (int k = NB - 1; k >= 1; k--) begin
+            automatic int b = (int'(sb) + k) % NB;
+            if (blk_any[b]) sb_nxt = NBW'(b);
+        end
+    end
     assign sched_scan_addr_o = sc_idx;
     wire pw_flow_sched_t sc_sched = sched_scan_i;
     wire [TW+KW-1:0]     sc_rd    = tk_mem[sc_idx];
@@ -961,10 +974,8 @@ module pw_flow_gen_multi #(
                         if (sc_nxt_any && sc_more) begin
                             sr <= sr & (8'hFE << sc_bit);         // the slots above it
                         end else begin
-                            // nothing (more) of ours in this block: a block
-                            // costs a cycle of its own only when it is empty
-
-                            sb <= (sb == NBW'(NB - 1)) ? '0 : sb + 1'b1;
+                            // nothing (more) of ours in this block
+                            sb <= sb_nxt;
                             sr <= '1;
                         end
                     end

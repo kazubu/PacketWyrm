@@ -567,10 +567,9 @@ registers) are gone; a slot now costs RAM depth:
   one of the port's slots per cycle, evaluates its bucket with one shared
   multiplier and sets the slot's `ready` bit once it holds a frame's cost; it
   also re-bases old stamps and starts a new row's bucket at 0. The scan looks
-  for its next slot one block of eight slots at a time (a block that holds no
-  further slot of the port costs one cycle), so the scan period is the number
-  of flows on the port plus the number of such blocks — never more than
-  `NUM_SLOTS` cycles, which is what the allowance below assumes. Before, the next slot was found across
+  for its next slot one block of eight slots at a time and goes straight to the
+  next block that holds a slot of the port (one flag per block), so the scan
+  period is the number of flows on the port, as before. Before, the next slot was found across
   all `NUM_SLOTS` in one cycle; that search was the generator's third largest
   block of logic.
 - The `HOT` (default 16) most recently launched slots each keep a token register

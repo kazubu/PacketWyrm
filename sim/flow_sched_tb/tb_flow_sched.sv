@@ -33,6 +33,9 @@ module tb_flow_sched;
     localparam int SLOTS = 128;
     localparam int SW    = $clog2(SLOTS);
     localparam int HOT   = 16;
+    // worst-flow shortfall allowed in 3b, 1/100 %: 1.73% with the scan period equal
+    // to the number of flows; 1.76% when blocks of other ports' slots cost a cycle
+    localparam int SHORT_3B = 174;
 
     logic clk = 1'b0;
     logic rst_n = 1'b0;
@@ -383,6 +386,36 @@ module tb_flow_sched;
                       $sformatf("(frames nominal %0d, new %0d, old %0d; worst shortfall new %0d, old %0d; bucket violations %0d) %s %s",
                                 tot_nom, tot_dut, tot_ref, worst, worst_ref, n_conf_bad, detail, first_conf));
             end
+        end
+
+        // ---- 3b. half the slots at 80% load, burst 1 ------------------------------------
+        // 64 flows of mixed length and rate in slots 64..127 (the other half of the table
+        // belongs to the other port), 80% of the port in total. With burst_size 1
+        // whatever accrues while a full bucket waits is dropped, so the flows fall
+        // short of nominal; how far depends on how soon the scan comes round.
+        begin
+            localparam longint T = 2000000;
+            automatic longint tot_nom = 0, tot_ref = 0, tot_dut = 0;
+            automatic int worst_pm = 0;
+            restart();
+            for (int i = 0; i < 64; i++) begin
+                automatic int len = 60 + int'(rnd() % 400);
+                // share of the port: random in [0.25, 1.75] x 0.8 / 64
+                automatic longint share_q16 = (65536 * 8 * (25 + longint'(rnd() % 151))) / (100 * 10 * 64);
+                f_rows[64 + i] = mk(1, len, 32'((8 * share_q16 * len) / (len + 20)), 1);
+            end
+            run(int'(T));
+            for (int s = 0; s < SLOTS; s++) if (f_sched[s].valid) begin
+                automatic longint nom = nominal(s, T);
+                automatic int pm = int'(((nom - longint'(dut_n[s])) * 10000) / nom);
+                tot_nom += nom; tot_ref += longint'(ref_n[s]); tot_dut += longint'(dut_n[s]);
+                if (pm > worst_pm) worst_pm = pm;
+            end
+            check("64 flows in half the table at 80% load, burst 1: shortfall from nominal",
+                  worst_pm <= SHORT_3B && tot_dut <= tot_nom + 64 && n_conf_bad == 0,
+                  $sformatf("(frames nominal %0d, new %0d, old %0d; total shortfall %0d.%02d%%, worst flow %0d.%02d%%; bucket violations %0d)",
+                            tot_nom, tot_dut, tot_ref, ((tot_nom - tot_dut) * 10000 / tot_nom) / 100, ((tot_nom - tot_dut) * 10000 / tot_nom) % 100,
+                            worst_pm / 100, worst_pm % 100, n_conf_bad));
         end
 
         // ---- 4. saturated port: round-robin share, same throughput ----------------------

@@ -10,31 +10,48 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Changed (generator: scan finds its next slot a block at a time)
 
-**Not synthesized and not on hardware yet** — no LUT or timing figure exists for
-this change.
+`pw_flow_gen_multi` found the next slot of its port across all `NUM_SLOTS` in
+one cycle (a rotating priority search). It now searches one block of eight
+slots per cycle.
 
-- `pw_flow_gen_multi` found the next slot of its port across all `NUM_SLOTS`
-  in one cycle (a rotating priority search; about 1,470 of the 11,690 LUTs of
-  generator 0 in the `5ac9b8d` build, together with the registers around it).
-  It now searches one block of eight slots per cycle. A block with no further
-  slot of the port costs one cycle, so the scan period is the number of flows on
-  the port plus the number of such blocks, never more than `NUM_SLOTS` cycles.
-- In simulation (`sim_sched`, same testbench on both): frame counts and
-  shortfalls are within a few frames of `5ac9b8d` in every scenario (128 flows
-  at ~50% load: 7,615 against 7,617 of 7,624 nominal; 12 fast + 100 slow flows:
-  worst fast-flow shortfall 2.3% against 3.3%). A flow that starts alone sends
-  its first frame up to about 16 cycles later.
-- **`burst_size` + 1 frames back to back are possible, and were before.** In the
-  "burst behind 1518-byte traffic" scenario this version sends 17 frames in a
-  row for `burst_size: 16` where `5ac9b8d` sends 16. Both start from the same
-  full bucket (16 frames plus the allowance of one scan period of accrual); the
-  tokens that accrue during the 16 frames plus the allowance reach one more
-  frame at this rate (450 kpps of 128-byte frames). `5ac9b8d` sends the same 17
-  frames, but another flow's frame happens to fall after the first, which
-  splits the run. The testbench check now compares the run with what a full
-  bucket allows (1 / 4 / 17 here; `burst_size` 4 stays at 4) instead of with
-  `burst_size`, and the single-flow frame count is taken from the first frame,
-  with a separate bound on when that frame leaves.
+**First version, measured and run on hardware** as `165c397` (build_id
+`0x6b19011f`; same tool and flow as `5ac9b8d`, post-route, one run):
+
+| | `5ac9b8d` | `165c397` |
+|---|---:|---:|
+| total CLB LUT | 106,630 (65.53%) | 104,291 (64.09%) |
+| total FF | 87,474 | 87,482 |
+| block RAM tiles / DSP | 281 / 10 | 281 / 10 |
+| WNS / WHS | +0.147 / +0.010 ns | +0.095 / +0.010 ns |
+| generator LUT, port 0 / 1 | 11,690 / 11,967 | 10,737 / 10,686 |
+| scan search, LUT cells, port 0 / 1 | 1,472 / 1,517 | 79 / 71 |
+
+Timing is met; WNS is set outside the generators, whose worst path has
++0.259 ns (`s2_r` → `fresh`). On hardware: 1 Mpps configured → 999,999.998 pps;
+`test start` tx = rx on every flow; 2,000 re-commits, 60 statistics clears and
+soft reset pass; `burst_size` 1 / 4 / 16 behind 1518-byte traffic give longest
+runs of 1 / 4 / 16 (30 captures for 16, no run of 17).
+
+**That version made the `burst_size: 1` shortfall under load worse:** in it a
+block holding none of the port's slots cost one scan cycle, so with 64 flows per
+port the scan period was 72 cycles instead of 64. 64 flows × 2 ports at 80%
+load: −0.42 .. −0.83% (`5ac9b8d`) became −0.46 .. −1.09%, port averages −0.60%
+→ −0.70%.
+
+**Fix — not synthesized and not on hardware yet:** the scan goes straight to
+the next block that holds a slot of the port (one flag per block), so the scan
+period is the number of flows again. `sim_sched` has a new scenario for this
+(64 flows of mixed length and rate in half the table, 80% load, burst 1):
+worst-flow shortfall 1.73% with `5ac9b8d`, 1.76% with `165c397`, 1.73% with the
+fix (frames 53,372 / 53,362 / 53,372 of 53,777 nominal).
+
+`sim_sched` also changed two checks. The burst check compares the longest run
+with what a full bucket allows (`burst_size` frames, the allowance, and what
+accrues during the run; 17 for `burst_size: 16` at 450 kpps of 128-byte frames)
+instead of with `burst_size`: `165c397` showed 17 there in simulation, from the
+same full bucket from which `5ac9b8d` sends 1 + 16 with another flow's frame in
+between. The single-flow frame count is taken from the first frame, whose time
+is bounded separately.
 
 ### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
 
