@@ -10,8 +10,48 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
 
-**Not synthesized and not on hardware yet** — no resource, timing or hardware
-numbers exist for this change.
+**Measured and validated on hardware** as `5ac9b8d` (build_id `0x6b18afcf`),
+bitstream and host software replaced together; same tool and flow, post-route,
+one run:
+
+| | `16f1e58` | `5ac9b8d` |
+|---|---:|---:|
+| total CLB LUT | 110,189 (67.72%) | 106,630 (65.53%) |
+| total FF | 86,512 | 87,474 |
+| block RAM tiles / DSP | 281 / 10 | 281 / 10 |
+| WNS / WHS | +0.147 / +0.010 ns | +0.147 / +0.010 ns |
+| generator LUT, port 0 / 1 | 14,280 / 13,199 | 11,690 / 11,967 |
+| generator FF, port 0 / 1 | 4,388 / 4,376 | 4,889 / 4,924 |
+
+Timing is met; WNS is set outside the generators (flow-table staging RAM →
+`desc_acc`), the generators' worst path has +0.413 ns (`s2_r` → `ready`).
+
+| On hardware | `16f1e58` + previous host | `5ac9b8d` |
+|---|---|---|
+| one 128 B flow, 1,000,000 / 100,000 / 10,000 frames/s configured | 964,506.16 / 99,649.26 / 9,998.72 | 1,000,000.01 / 100,000.05 / 10,000.01 |
+| same, 1,000 / 100 / 10 frames/s | 1,005.77 / 93.15 / 18.60 | 999.99 / 100.00 / 10.00 |
+| same, 1 frame/s | refused | 1.02 (warned: one rate step is 74.5 bit/s) |
+| 74 B / 1518 B at 1–200 frames/s | refused or up to +57 % off | within one frame of the configured count |
+| 32 flows, 50–205 Mbit/s: difference from configured | −0.131%..−0.006% | −0.062%..−0.017% |
+| 32 flows given in frames/s | −0.647%..+2.489% | −0.025%..−0.0001% |
+| swept `rate_bps` / `rate_pps` flows | −0.122%..+0.053% | −0.007%..+0.002% |
+| 128 flows (map), 64 on a port at 80 % load | −0.834%..+0.020% | −0.827%..−0.008% |
+| frames back to back, `burst_size` 1 / 4 / 16 | 1 / 4 / 16 | 1 / 4 / 16 |
+| shortest interval, `burst_size` 1 behind other traffic | 335 ticks | 326 ticks |
+| `test start`: flows with rx ≠ tx (128 map / 32 / line rate) | 2–9 / 0–3 / rx = tx + 77 | none / none / none |
+
+No flow exceeds its configured rate by 0.1 % in any test. Line rate
+(14.2045 Mpps at 64 B), latency, stop / restart, 2,000 re-commits, soft
+resets, clears, the pattern matrix (through the daemon and byte for byte) and
+6-minute soaks at 32 and 128 flows are unchanged, all with tx = rx and no loss
+/ duplicate / reorder. Old bitstream with the new host software is refused
+with the `RATE_Q24` diagnostic.
+
+Not improved: with 64 flows sharing a port at 80 % load, most of them still
+run 0.5–0.8 % under their rate. A `burst_size: 1` flow there often waits for
+the port longer than the allowance covers (128 cycles of its accrual, about
+5 % of a frame for these flows), and what accrues beyond that is still
+dropped.
 
 **Needs a new bitstream and the matching host software together.** Phase 3
 capabilities are now `0x7AD` (new bit 10, `CAP_RATE_Q24`): the flow row's token
