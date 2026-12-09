@@ -31,6 +31,11 @@ package pw_axis_pkg;
         return f;
     endfunction
 
+    // Fractional bits of the generator's token rate (flow row word
+    // PW_FLOW_W_TOKENS, bytes per cycle) and of its bucket levels. Must match
+    // PWFPGA_TOKENS_FRAC_BITS in csr.h; announced by PW_CAP_RATE_Q24.
+    parameter int PW_TOK_FRAC = 24;
+
     // Compact per-slot SCHEDULING descriptor. The flow table keeps an array
     // of these in flip-flops (one per slot, all slots visible every cycle) so
     // the generator's eligibility / round-robin pick / token bucket can run
@@ -40,7 +45,7 @@ package pw_axis_pkg;
     typedef struct packed {
         logic        valid;       // enable && tx_enable
         logic [3:0]  egress;      // egress local port this flow drives
-        logic [31:0] tokens_fp;   // Q16.16 bytes/cycle (token refill rate)
+        logic [31:0] tokens_fp;   // Q8.PW_TOK_FRAC bytes/cycle (token refill rate)
         logic [31:0] cap;         // token-bucket cap, Q16.16 (burst<<16)
         logic [31:0] cost;        // one frame's token cost, Q16.16 (bytes<<16)
         // Variable frame length: the generator sweeps the emitted total L2
@@ -314,7 +319,7 @@ package pw_axis_pkg;
     // picked slot only). No header field appears here -- only what the length
     // and checksum deltas need.
     typedef struct packed {
-        logic [31:0]      tokens_fp;      // Q16.16 bytes/cycle (launch-time accrue)
+        logic [31:0]      tokens_fp;      // Q8.PW_TOK_FRAC bytes/cycle
         logic [1:0]       frame_template; // 0 TEST (stampable) / raw
         // Checksum lanes: each is one modified 32-bit address word that feeds
         // the L4 pseudo-header sum (lanes 0 and 4 also the inner IPv4 header

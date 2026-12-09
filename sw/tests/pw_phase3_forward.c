@@ -78,8 +78,8 @@ int main(int argc, char **argv) {
     f.frame_len_min = 512; f.frame_len_max = 512; f.frame_len_step = 1;
     f.rate_bps     = 1000000000ULL;
     f.burst_size   = 4;
-    {   /* tokens_per_tick_fp = rate_Bps * 65536 / clock_hz (Q16.16) */
-        unsigned __int128 num = (unsigned __int128)f.rate_bps * 65536u;
+    {   /* tokens_per_tick_fp = rate_Bps * 2^FRAC / clock_hz */
+        unsigned __int128 num = (unsigned __int128)f.rate_bps * PWFPGA_TOKENS_ONE;
         unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u;
         f.tokens_per_tick_fp = (uint32_t)(num / den);
     }

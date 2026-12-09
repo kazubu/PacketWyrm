@@ -463,7 +463,7 @@ static pw_status compile_one_flow(struct pw_program *out,
     tx_row.burst_gap_ticks = f->traffic.burst_gap_ticks;
     /* Pre-compute the RTL's token bucket Q16.16 bytes/cycle so the
      * FPGA does not need a divider. tokens_per_tick = rate_Bps *
-     * 65536 / clock_hz = rate_bps * 65536 / (8 * clock_hz). The
+     * 2^FRAC / clock_hz = rate_bps * 2^FRAC / (8 * clock_hz). The
      * intermediate fits in 128 bits worst case; we clamp at the
      * 32-bit Q16.16 maximum (= 65535.99 bytes/cycle, well beyond
      * any line rate we target). */
@@ -518,10 +518,11 @@ static pw_status compile_one_flow(struct pw_program *out,
                 cyc_bytes = cost_bytes;
             }
         }
-        /* tokens/cycle (Q16.16 bytes), rounded to nearest. One unit is
-         * clock / 65536 bytes per second (about 19 kbit/s at 156.25 MHz): a
+        /* tokens/cycle (bytes, PWFPGA_TOKENS_FRAC_BITS fractional bits), rounded to
+         * nearest. One unit is
+         * clock / 2^FRAC bytes per second (74.5 bit/s at 156.25 MHz): a
          * slower flow cannot be represented, and a slow one only coarsely. */
-        unsigned __int128 num = (unsigned __int128)eff_rate_bps * 65536u
+        unsigned __int128 num = (unsigned __int128)eff_rate_bps * PWFPGA_TOKENS_ONE
                               * (unsigned __int128)(cost_bytes * cyc_frames);
         unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u
                               * (unsigned __int128)cyc_bytes;
@@ -535,8 +536,8 @@ static pw_status compile_one_flow(struct pw_program *out,
                          "flow %u: rate too low for the generator -- it would send "
                          "nothing. The smallest rate is %u bit/s (%.2f frames/s at "
                          "this frame length)", f->id,
-                         (unsigned)(((uint64_t)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u + 65535u) / 65536u),
-                         (double)PWFPGA_DATA_PLANE_CLOCK_HZ / 65536.0 / (double)cost_bytes);
+                         (unsigned)(((uint64_t)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u + PWFPGA_TOKENS_ONE - 1u) / PWFPGA_TOKENS_ONE),
+                         (double)PWFPGA_DATA_PLANE_CLOCK_HZ / (double)PWFPGA_TOKENS_ONE / (double)cost_bytes);
             }
             return PW_E_INVAL;
         }
@@ -551,7 +552,7 @@ static pw_status compile_one_flow(struct pw_program *out,
                 program_warn(out, "flow %u: the generator's rate step is about %u bit/s; "
                              "this flow will send %.2f frames/s instead of %.2f (%+.1f%%)",
                              f->id,
-                             (unsigned)(((uint64_t)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u + 65535u) / 65536u),
+                             (unsigned)(((uint64_t)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u + PWFPGA_TOKENS_ONE - 1u) / PWFPGA_TOKENS_ONE),
                              fps_got, fps_req, (fps_got - fps_req) * 100.0 / fps_req);
             }
         }

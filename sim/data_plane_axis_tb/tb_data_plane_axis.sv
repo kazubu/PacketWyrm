@@ -583,7 +583,7 @@ module tb_data_plane_axis;
         for (int s = 0; s < 2; s++) begin
             flow_rows[s].egress    = 4'(s);
             flow_rows[s].flow_id   = 32'(s + 1);
-            flow_rows[s].tokens_fp = 32'h00040000;   // 4.0 bytes/cycle, Q16.16
+            flow_rows[s].tokens_fp = 32'h0400_0000;  // 4.0 bytes/cycle, Q8.24
             flow_rows[s].burst     = 16'd256;
             flow_rows[s].src_mac   = 48'h02_a5_02_00_00_01;
             flow_rows[s].dst_mac   = 48'h02_a5_02_00_00_02;
@@ -696,7 +696,7 @@ module tb_data_plane_axis;
         // ---------------- scenario 5: token-bucket rate ----------------
         scenario = "rate";
         prog_map(1, 4);                 // re-map gen[0]'s flow_id=1 -> checker slot 4
-        flow_rows[0].tokens_fp = 32'h00040000;  // 4.0 B/cyc
+        flow_rows[0].tokens_fp = 32'h0400_0000; // 4.0 B/cyc
         flow_rows[0].burst     = 16'd256;
         commit_flows();
         @(posedge clk);

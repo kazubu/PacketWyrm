@@ -279,6 +279,10 @@ enum {
      * map. A bitstream without this bit has a 64 KB BAR with those windows at
      * their old low addresses and MUST NOT be programmed by this library. */
     PWFPGA_CAP_WIDE_MAP           = 1u << 9,
+    /* The flow row's token rate has PWFPGA_TOKENS_FRAC_BITS (24) fractional
+     * bits. A bitstream without this bit reads it as Q16.16 -- 256 times the
+     * rate -- and MUST NOT be programmed by this library. */
+    PWFPGA_CAP_RATE_Q24           = 1u << 10,
 };
 
 /* Classifier actions. */
@@ -353,6 +357,13 @@ enum pwfpga_payload_mode {
  * dp_clk or the generated line rate will be off by the ratio. */
 #define PWFPGA_DATA_PLANE_CLOCK_HZ  156250000u
 
+/* The token rate in a flow row (tokens_per_tick_fp) is bytes per data-plane
+ * cycle with this many fractional bits (Q8.24; PW_TOK_FRAC in the RTL,
+ * announced by PWFPGA_CAP_RATE_Q24). One unit is clock / 2^24 bytes per second:
+ * 9.31 bytes/s, 74.5 bit/s. (It was Q16.16 -- 19,074 bit/s a unit.) */
+#define PWFPGA_TOKENS_FRAC_BITS     24u
+#define PWFPGA_TOKENS_ONE           (1u << PWFPGA_TOKENS_FRAC_BITS)
+
 /* Structured description of ONE generator flow: the host-side input of the
  * template builder (pwfpga_flow_row_build, flow_template.c). This is what the
  * flow compiler, the daemon and the standalone HW tools fill in and hand to
@@ -401,7 +412,8 @@ struct pwfpga_flow_config {
 
     /* Host-computed for the RTL token bucket; derived from rate_bps,
      * burst_size, and PWFPGA_DATA_PLANE_CLOCK_HZ. Saves a divider
-     * in the FPGA. tokens_per_tick_fp is Q16.16 bytes/cycle. */
+     * in the FPGA. tokens_per_tick_fp is bytes/cycle with
+     * PWFPGA_TOKENS_FRAC_BITS fractional bits. */
     uint32_t tokens_per_tick_fp;
     uint16_t burst_bytes;
     uint16_t reserved0;

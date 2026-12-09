@@ -2254,25 +2254,29 @@ static void handle_client(int cfd,
                     }
                 }
             } else {
+                /* test.start gives a clean, corrected baseline: (re)prime the
+                 * cross-card lat_correction and zero the counters BEFORE the
+                 * generators are enabled, so the measurement starts from zero
+                 * with the right timebase and no frame is in flight across
+                 * the clear. (Clearing after the enable left the frames sent
+                 * before the clear and received after it counted on the
+                 * receive side only.) If flows are already running this is a
+                 * clear under traffic, as stats.clear is. The servo thread
+                 * keeps the correction tracked afterwards. test.stop just
+                 * freezes -- the counters stay readable. */
+                if (en) {
+                    prime_lat_correction(cfg, prog, cards);
+                    for (size_t ci = 0; ci < cfg->n_cards; ci++)
+                        if (cards[ci].open && cards[ci].backend.ops->write32)
+                            (void)cards[ci].backend.ops->write32(
+                                cards[ci].backend.ctx, PWFPGA_REG_STATS_CLEAR, 1u);
+                }
                 for (size_t k = 0; k < prog->n_flow_meta; k++) {
                     pw_status s = set_flow_enable(prog, cards,
                                                   prog->flow_meta[k].global_flow_id,
                                                   en, /*persist=*/true);
                     if (s == PW_OK) changed++;
                     else            failed++;
-                }
-                /* test.start gives a clean, corrected baseline: now that the
-                 * generators are enabled, zero the RX checker counters and
-                 * (re)prime the cross-card lat_correction so a measurement
-                 * begins from zero with the right timebase. (The servo thread
-                 * keeps the correction tracked afterwards.) test.stop just
-                 * freezes -- leave the counters readable. */
-                if (en && !failed) {
-                    prime_lat_correction(cfg, prog, cards);
-                    for (size_t ci = 0; ci < cfg->n_cards; ci++)
-                        if (cards[ci].open && cards[ci].backend.ops->write32)
-                            (void)cards[ci].backend.ops->write32(
-                                cards[ci].backend.ctx, PWFPGA_REG_STATS_CLEAR, 1u);
                 }
             }
             resp = json_object_new_object();

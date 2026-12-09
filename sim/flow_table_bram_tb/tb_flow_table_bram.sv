@@ -115,7 +115,7 @@ module tb_flow_table_bram;
         r1.dst_mac = 48'h02a5_0200_0002; r1.src_mac = 48'h02a5_0200_0001;
         r1.src_ipv4 = 32'hC000_0201; r1.dst_ipv4 = 32'hC000_0202;
         r1.udp_sp = 16'd49152; r1.udp_dp = 16'd50001;
-        r1.tokens_fp = 32'h0004_0000; r1.burst = 16'd256;
+        r1.tokens_fp = 32'h0400_0000; r1.burst = 16'd256;
         r1.encap_type = 2'd1; r1.outer_ttl = 8'd32;
         r1.outer_src_ipv4 = 32'h0A00_0001; r1.outer_dst_ipv4 = 32'h0A00_0002;
         r1.inner_dst_mac = 48'h02bb_0000_0002; r1.inner_src_mac = 48'h02bb_0000_0001;
@@ -129,7 +129,7 @@ module tb_flow_table_bram;
         // Scheduling descriptor for slot 1.
         chk("sched[1].valid",  sched[1].valid, 1);
         chk("sched[1].egress", sched[1].egress, 1);
-        chk("sched[1].tokens", sched[1].tokens_fp, 32'h0004_0000);
+        chk("sched[1].tokens", sched[1].tokens_fp, 32'h0400_0000);
         chk("sched[1].cap",    sched[1].cap, {16'd256, 16'h0});
         // cost = max(frame_len_min, min legal frame) << 16. IPIP v4-in-v4, no
         // vlan: 14 + outer20 + inner20 + 8 + 32 = 94 < 128.
@@ -150,7 +150,7 @@ module tb_flow_table_bram;
         @(posedge clk); @(posedge clk); #1;
         chkb("desc[port0] == host row", rd_desc[0] === pw_flow_desc_unpack(pw_sim_desc_words(w1)));
         chkb("desc[port1] == host row", rd_desc[1] === pw_flow_desc_unpack(pw_sim_desc_words(w1)));
-        chk("desc.tokens_fp",   rd_desc[0].tokens_fp, 32'h0004_0000);
+        chk("desc.tokens_fp",   rd_desc[0].tokens_fp, 32'h0400_0000);
         chk("desc.lane0 mask (src ip)", rd_desc[0].lane_mask[0], 32'h0000_03FF);
         chk("desc.lane0 rand",  rd_desc[0].lane_rand[0], 1);
         chk("desc.lane4 mask (dst ip, static)", rd_desc[0].lane_mask[4], 0);
@@ -235,7 +235,7 @@ module tb_flow_table_bram;
         rst_n = 0; repeat (4) @(posedge clk); rst_n = 1; @(posedge clk);
         r3 = '0;
         r3.valid = 1'b1; r3.egress = 4'd0; r3.flow_id = 32'd77;
-        r3.tokens_fp = 32'h0004_0000; r3.burst = 16'd256;
+        r3.tokens_fp = 32'h0400_0000; r3.burst = 16'd256;
         w3 = build(r3);
         write_row(3, w3);
         commit();

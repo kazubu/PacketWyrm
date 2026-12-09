@@ -8,6 +8,103 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
+
+**Measured and validated on hardware** as `5ac9b8d` (build_id `0x6b18afcf`),
+bitstream and host software replaced together; same tool and flow, post-route,
+one run:
+
+| | `16f1e58` | `5ac9b8d` |
+|---|---:|---:|
+| total CLB LUT | 110,189 (67.72%) | 106,630 (65.53%) |
+| total FF | 86,512 | 87,474 |
+| block RAM tiles / DSP | 281 / 10 | 281 / 10 |
+| WNS / WHS | +0.147 / +0.010 ns | +0.147 / +0.010 ns |
+| generator LUT, port 0 / 1 | 14,280 / 13,199 | 11,690 / 11,967 |
+| generator FF, port 0 / 1 | 4,388 / 4,376 | 4,889 / 4,924 |
+
+Timing is met; WNS is set outside the generators (flow-table staging RAM →
+`desc_acc`), the generators' worst path has +0.413 ns (`s2_r` → `ready`).
+
+| On hardware | `16f1e58` + previous host | `5ac9b8d` |
+|---|---|---|
+| one 128 B flow, 1,000,000 / 100,000 / 10,000 frames/s configured | 964,506.16 / 99,649.26 / 9,998.72 | 1,000,000.01 / 100,000.05 / 10,000.01 |
+| same, 1,000 / 100 / 10 frames/s | 1,005.77 / 93.15 / 18.60 | 999.99 / 100.00 / 10.00 |
+| same, 1 frame/s | refused | 1.02 (warned: one rate step is 74.5 bit/s) |
+| 74 B / 1518 B at 1–200 frames/s | refused or up to +57 % off | within one frame of the configured count |
+| 32 flows, 50–205 Mbit/s: difference from configured | −0.131%..−0.006% | −0.062%..−0.017% |
+| 32 flows given in frames/s | −0.647%..+2.489% | −0.025%..−0.0001% |
+| swept `rate_bps` / `rate_pps` flows | −0.122%..+0.053% | −0.007%..+0.002% |
+| 128 flows (map), 64 on a port at 80 % load | −0.834%..+0.020% | −0.827%..−0.008% |
+| frames back to back, `burst_size` 1 / 4 / 16 | 1 / 4 / 16 | 1 / 4 / 16 |
+| shortest interval, `burst_size` 1 behind other traffic | 335 ticks | 326 ticks |
+| `test start`: flows with rx ≠ tx (128 map / 32 / line rate) | 2–9 / 0–3 / rx = tx + 77 | none / none / none |
+
+No flow exceeds its configured rate by 0.1 % in any test. Line rate
+(14.2045 Mpps at 64 B), latency, stop / restart, 2,000 re-commits, soft
+resets, clears, the pattern matrix (through the daemon and byte for byte) and
+6-minute soaks at 32 and 128 flows are unchanged, all with tx = rx and no loss
+/ duplicate / reorder. Old bitstream with the new host software is refused
+with the `RATE_Q24` diagnostic.
+
+Not improved: with 64 flows sharing a port at 80 % load, most of them still
+run 0.5–0.8 % under their rate. A `burst_size: 1` flow there often waits for
+the port longer than the allowance covers (128 cycles of its accrual, about
+5 % of a frame for these flows), and what accrues beyond that is still
+dropped.
+
+**Needs a new bitstream and the matching host software together.** Phase 3
+capabilities are now `0x7AD` (new bit 10, `CAP_RATE_Q24`): the flow row's token
+rate is Q8.24 bytes per cycle instead of Q16.16. The library refuses to program
+flows into a bitstream without the bit (it would read the rates 256 times too
+high); an older library on this bitstream would program rates 256 times too
+low and is not caught.
+
+- **Rate step 74.5 bit/s** (was 19,074 bit/s). 1 frame/s of 74 B is now 8
+  units (0.7 % off, no warning) where it could not be sent at all; the "rate
+  too low" refusal and the 1 % warning remain, at the new step.
+- **A `burst_size: 1` flow now runs at its configured rate.** Its bucket was
+  exactly one frame deep, so whatever accrued between "bucket full" and the
+  launch (the few cycles of the launch pipeline, the wait for the port) was
+  dropped: on hardware 964,500 frames/s for 1,000,000 configured, and −0.1 % to
+  −0.8 % per flow with many flows. Every bucket is now cap plus an allowance of
+  one scan period of accrual (rate × number of flow slots), at most half a
+  frame. In simulation a single flow's launch intervals are the nominal period
+  rounded down or up for every rate tried (24,471 intervals), where the
+  previous scheduler sent 5,073 of 24,545 nominal frames fewer; 8 flows at 50 %
+  load send 7,320 of 7,320 nominal frames (previously 7,288).
+- **What this changes on the wire:** rate-limited flows send slightly more
+  frames than before (the configured number). After a flow has waited for the
+  port its next frame can follow up to the allowance early; the number of
+  frames sent back to back stays within `burst_size` (checked: 1 / 4 / 16).
+- The slot that launched last now stays primed in the pick pipeline between
+  its frames, not only during them: a flow whose period is a few cycles longer
+  than its frame used to alternate early and late launches.
+- Generator logic trimmed where behaviour is unaffected: a unit's "holds a
+  frame" test and its launch deduction use only the 17 integer bits of the
+  41-bit level (a frame's cost is whole bytes), the accrual has one clamp
+  comparison instead of two, and units no longer look their row up among all
+  slots every cycle (a unit whose row went away is dropped at its next launch
+  decision). What this saves is not known until it is synthesized; the token
+  values themselves grew from 33 to 41 bits with this change.
+- `sim_sched`: the single-flow check is now "every interval is the nominal
+  period rounded down or up, frame count nominal" instead of "identical to the
+  previous scheduler". `sim_equiv` no longer compares per-flow frame counts
+  (contents only).
+
+### Changed (`test start` clears before it starts; oversize request message)
+
+Host software only. **Not run on hardware.**
+
+- `test start` now primes the latency correction and clears the statistics
+  **before** enabling the generators, instead of after. With the old order the
+  frames sent before the clear and received after it were counted on the
+  receive side only (rx = tx + 1 per such frame; rx = tx + 77 for one flow at
+  line rate). If flows are already running when `test start` is issued it is
+  still a clear under traffic.
+- `pktwyrm` no longer sends a request larger than the daemon accepts (1 MB) and
+  says so, instead of reporting a dropped connection.
+
 ### Changed (statistics clear takes one cycle on the receive side too)
 
 No register, capability or host change. **Measured and validated on hardware**
@@ -39,6 +136,19 @@ On hardware, 128-flow image:
 | `test start`, 32 flows (two configurations) | all 32 by 1–2; 24 by 1 | none |
 | `test start`, one 74 B flow at line rate | 157 below; rx = tx + 67 | 0; rx = tx + 77 |
 | clear while stopped, 8 runs | tx = rx | tx = rx, histogram total = rx |
+
+The full regression was then run on this image with the main host software
+(`a3cb97d`): pattern matrix through the daemon (293 flows) and byte for byte
+(46,880 frames), the sample configurations, 6-minute soaks at 32 and 128
+flows, and a 2-hour soak at 128 flows (69,811,279,455 frames, tx = rx on all
+128 flows, no loss / duplicate / reorder, histogram totals equal to the
+received counts) -- no mismatch. Two points raised earlier are settled: the
+`unmatched` frames seen with `test start` are frames the host sends through
+its TAP interfaces shortly after the daemon starts (none without them, and the
+same on the previous image), and the latency minimum reads 30 or 31 ticks on
+both images from one reload to the next. With the counters of the 2-hour soak
+the all-flows statistics reply is 66,592 bytes and reads through every path
+(the 1 MB IPC limit, above).
 
 After a reset, a soft reset, ten clears in a row or a clear while stopped,
 all 128 records and all 2,048 buckets read empty (min latency / jitter min raw
@@ -100,8 +210,8 @@ pattern matrix byte for byte) unchanged.
   gateway relays) is now 1 MB. Covered by an e2e check with 200 flows (a 92 KB
   reply) that fails with the old limit. On hardware (`bf2cf9d`) the 128-flow
   reply reads through the CLI, the gateway and the GUI's HTTP path with
-  counters at zero (59,951 bytes); a reply above 64 KB was not produced there
-  because no traffic was run (FPGA temperature).
+  counters at zero (59,951 bytes), and with the counters of a 2-hour soak
+  (66,592 bytes, above the old limit).
 
 ### Flow scaling: commit ids used below
 

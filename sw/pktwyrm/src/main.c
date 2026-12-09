@@ -196,6 +196,7 @@ static int cmd_map(int argc, char **argv) {
 static int rpc_call(const char *sock, const char *json_req,
                     char *resp, size_t resp_cap, size_t *out_len);
 static void rpc_fail(const char *sock);
+static size_t g_last_req_too_large;   /* size of a request rpc_call refused to send */
 
 /* Read an entire file into a newly allocated buffer. Caller frees. */
 static char *slurp_file(const char *path, size_t *out_len) {
@@ -642,6 +643,15 @@ static int rpc_call(const char *sock, const char *json_req,
         }
     }
 
+    /* A request the daemon would refuse to read: say so, instead of sending
+     * it and reporting a dropped connection. */
+    g_last_req_too_large = 0;
+    if (strlen(send) > PW_IPC_FRAME_MAX) {
+        g_last_req_too_large = strlen(send);
+        if (o) json_object_put(o);
+        return -1;
+    }
+
     int rc;
     if (g_host_arg) {
         /* Remote: HTTPS to a packetwyrm-proxyd. `sock` is ignored. */
@@ -665,7 +675,11 @@ static int rpc_call(const char *sock, const char *json_req,
  * we captured errno; turn it into an actionable hint (daemon not running /
  * wrong path / permission) instead of the opaque "rpc call failed". */
 static void rpc_fail(const char *sock) {
-    if (g_host_arg) {
+    if (g_last_req_too_large) {
+        fprintf(stderr, "request not sent: it is %zu bytes and the daemon accepts at "
+                "most %u (a configuration this large cannot be loaded in one piece)\n",
+                g_last_req_too_large, (unsigned)PW_IPC_FRAME_MAX);
+    } else if (g_host_arg) {
         fprintf(stderr, "rpc call failed (host=%s) -- is packetwyrm-proxyd "
                 "reachable and serving TLS there?\n", g_host_arg);
     } else if (g_last_connect_errno) {

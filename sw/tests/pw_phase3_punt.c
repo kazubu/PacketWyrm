@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
     f.rate_bps     = 10000000ULL;   /* 10 Mbps -- slow enough to drain by poll */
     f.burst_size   = 1;
     {
-        unsigned __int128 num = (unsigned __int128)f.rate_bps * 65536u;
+        unsigned __int128 num = (unsigned __int128)f.rate_bps * PWFPGA_TOKENS_ONE;
         unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u;
         f.tokens_per_tick_fp = (uint32_t)(num / den);
     }

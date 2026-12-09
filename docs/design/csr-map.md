@@ -248,9 +248,10 @@ The former SLOW_RX/TX placeholders (0x8000 / 0x9000) were reclaimed.
 |   7 | CAP_FLOW_TEMPLATE     | flow window uses the template + patch row format |
 |   8 | CAP_HASH_GEOM         | hash table folds with CRC-32 and reports its geometry at 0x0028 |
 |   9 | CAP_WIDE_MAP          | BAR0 is 1 MB; per-flow windows sit above 64 KB |
+|  10 | CAP_RATE_Q24          | flow row token rate is Q8.24 bytes/cycle (was Q16.16) |
 
 > **Note:** the Phase 3 board top advertises `PW_PHASE3_CAPABILITIES`
-> = `0x0000_03AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM | WIDE_MAP). `CAP_HAS_DMA`
+> = `0x0000_07AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM | WIDE_MAP | RATE_Q24). `CAP_HAS_DMA`
 > replaces the retired `CAP_HAS_PUNT`: the slow path is now the PCIe-DMA
 > engine `pw_dma_slowpath` (XDMA AXI-Stream), not the CSR-window punt/inject
 > pair. MSI-X / cross-card timestamp sync stay clear. Software selects the

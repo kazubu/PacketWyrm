@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     f.ttl = 64; f.udp_src_port = 49152; f.udp_dst_port = 50001;
     f.frame_len_min = 256; f.frame_len_max = 256; f.frame_len_step = 1;
     f.rate_bps = 10000000ULL;
-    { unsigned __int128 num = (unsigned __int128)f.rate_bps * 65536u;
+    { unsigned __int128 num = (unsigned __int128)f.rate_bps * PWFPGA_TOKENS_ONE;
       unsigned __int128 den = (unsigned __int128)PWFPGA_DATA_PLANE_CLOCK_HZ * 8u;
       f.tokens_per_tick_fp = (uint32_t)(num / den); }
     f.burst_bytes = 256; f.payload_mode = PWFPGA_PAYLOAD_INCREMENT;
