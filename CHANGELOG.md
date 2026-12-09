@@ -60,6 +60,15 @@ another flow's frame in between; on hardware no run of 17 was seen in 40
 captures. The single-flow frame count is taken from the first frame, whose time
 is bounded separately.
 
+**Tried and not adopted** (simulation only, nothing synthesized): tying each
+slot to two of the 16 per-cycle units by slot number, which would shrink the
+eligibility decode. Results equal in every existing scenario, but four fast
+flows 8 slots apart then share two units and ran 39.5% under nominal (3.5% with
+any unit for any slot). `sim_sched` now runs the fast + slow scenarios with the
+fast flows 8 slots apart as well. Fewer units (`HOT` 12 / 8 instead of 16) were
+measured too: worst-flow shortfall in the 80% load scenario 1.82% / 1.97%
+against 1.73%; `HOT` stays 16.
+
 ### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
 
 **Measured and validated on hardware** as `5ac9b8d` (build_id `0x6b18afcf`),

@@ -449,16 +449,21 @@ module tb_flow_sched;
         // ones. The fast flows must not do worse than under the old scheduler
         // (both run under nominal here: burst 1, and the port is busy).
         begin
+            // Twice: the fast flows 9 slots apart, and 8 apart. The second guards
+            // against tying HOT units to slot numbers: with units that a slot may
+            // use chosen by slot number modulo 8 (two per set), four fast flows
+            // 8 slots apart ran 39.5% under nominal.
             automatic int fasts [3] = '{4, 8, 12};
-            for (int fi = 0; fi < 3; fi++) begin
-                automatic int F = fasts[fi];
+            for (int fi = 0; fi < 6; fi++) begin
+                automatic int F  = fasts[fi % 3];
+                automatic int ST = (fi < 3) ? 9 : 8;
                 automatic longint T = 400000;
                 automatic longint tot_nom = 0, tot_ref = 0, tot_dut = 0;
                 automatic int worst_pm = 0, worst_ref_pm = 0;
                 restart();
                 // fast: together 60% of the port; slow: 100 flows, together 5%
                 for (int i = 0; i < F; i++)
-                    f_rows[i * 9 + 3] = mk(1, 60, 32'((6 * 8 * 65536 * 60) / (10 * F * 80)), 1);
+                    f_rows[i * ST + 3] = mk(1, 60, 32'((6 * 8 * 65536 * 60) / (10 * F * 80)), 1);
                 for (int i = 0; i < 100; i++)
                     f_rows[(i * 9 + 4) % SLOTS].valid |= 1'b0;
                 for (int i = 0, k = 0; k < 100 && i < SLOTS; i++)
@@ -468,7 +473,7 @@ module tb_flow_sched;
                     end
                 run(int'(T));
                 for (int i = 0; i < F; i++) begin
-                    automatic int s = i * 9 + 3;
+                    automatic int s = i * ST + 3;
                     automatic longint nom = nominal(s, T);
                     automatic int pm  = int'(((nom - longint'(dut_n[s])) * 1000) / nom);
                     automatic int pmr = int'(((nom - longint'(ref_n[s])) * 1000) / nom);
@@ -476,7 +481,7 @@ module tb_flow_sched;
                     if (pm > worst_pm) worst_pm = pm;
                     if (pmr > worst_ref_pm) worst_ref_pm = pmr;
                 end
-                check($sformatf("%0d fast flows (60%% of the port) + 100 slow flows: fast flows keep their rate", F),
+                check($sformatf("%0d fast flows %0d slots apart (60%% of the port) + 100 slow flows: fast flows keep their rate", F, ST),
                       worst_pm <= worst_ref_pm + 5 && tot_dut * 1000 >= tot_ref * 998 && n_conf_bad == 0,
                       $sformatf("(fast frames nominal %0d, new %0d, old %0d; worst fast-flow shortfall new %0d.%0d%%, old %0d.%0d%%; bucket violations %0d) %s",
                                 tot_nom, tot_dut, tot_ref, worst_pm / 10, worst_pm % 10, worst_ref_pm / 10, worst_ref_pm % 10,
