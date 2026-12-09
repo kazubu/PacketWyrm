@@ -97,6 +97,19 @@ On hardware, 128-flow image:
 | `test start`, one 74 B flow at line rate | 157 below; rx = tx + 67 | 0; rx = tx + 77 |
 | clear while stopped, 8 runs | tx = rx | tx = rx, histogram total = rx |
 
+The full regression was then run on this image with the main host software
+(`a3cb97d`): pattern matrix through the daemon (293 flows) and byte for byte
+(46,880 frames), the sample configurations, 6-minute soaks at 32 and 128
+flows, and a 2-hour soak at 128 flows (69,811,279,455 frames, tx = rx on all
+128 flows, no loss / duplicate / reorder, histogram totals equal to the
+received counts) -- no mismatch. Two points raised earlier are settled: the
+`unmatched` frames seen with `test start` are frames the host sends through
+its TAP interfaces shortly after the daemon starts (none without them, and the
+same on the previous image), and the latency minimum reads 30 or 31 ticks on
+both images from one reload to the next. With the counters of the 2-hour soak
+the all-flows statistics reply is 66,592 bytes and reads through every path
+(the 1 MB IPC limit, above).
+
 After a reset, a soft reset, ten clears in a row or a clear while stopped,
 all 128 records and all 2,048 buckets read empty (min latency / jitter min raw
 `0xffffffff`, as before). After a clear, running 4 of 128 flows counts those 4
@@ -157,8 +170,8 @@ pattern matrix byte for byte) unchanged.
   gateway relays) is now 1 MB. Covered by an e2e check with 200 flows (a 92 KB
   reply) that fails with the old limit. On hardware (`bf2cf9d`) the 128-flow
   reply reads through the CLI, the gateway and the GUI's HTTP path with
-  counters at zero (59,951 bytes); a reply above 64 KB was not produced there
-  (no traffic was run in that check).
+  counters at zero (59,951 bytes), and with the counters of a 2-hour soak
+  (66,592 bytes, above the old limit).
 
 ### Flow scaling: commit ids used below
 
