@@ -12,45 +12,52 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 `pw_flow_gen_multi` found the next slot of its port across all `NUM_SLOTS` in
 one cycle (a rotating priority search). It now searches one block of eight
-slots per cycle.
+slots per cycle and goes straight to the next block that holds a slot of the
+port, so the scan period is still the number of flows on the port.
 
-**First version, measured and run on hardware** as `165c397` (build_id
-`0x6b19011f`; same tool and flow as `5ac9b8d`, post-route, one run):
+**Measured and validated on hardware** as `1cf8288` (build_id `0x6b191520`);
+same tool and flow for all three, post-route, one run each. `165c397` is the
+first version, in which a block without a slot of the port cost a scan cycle:
 
-| | `5ac9b8d` | `165c397` |
-|---|---:|---:|
-| total CLB LUT | 106,630 (65.53%) | 104,291 (64.09%) |
-| total FF | 87,474 | 87,482 |
-| block RAM tiles / DSP | 281 / 10 | 281 / 10 |
-| WNS / WHS | +0.147 / +0.010 ns | +0.095 / +0.010 ns |
-| generator LUT, port 0 / 1 | 11,690 / 11,967 | 10,737 / 10,686 |
-| scan search, LUT cells, port 0 / 1 | 1,472 / 1,517 | 79 / 71 |
+| | `5ac9b8d` | `165c397` | `1cf8288` |
+|---|---:|---:|---:|
+| total CLB LUT | 106,630 (65.53%) | 104,291 (64.09%) | 104,234 (64.06%) |
+| total FF | 87,474 | 87,482 | 87,507 |
+| block RAM tiles / DSP | 281 / 10 | 281 / 10 | 281 / 10 |
+| WNS / WHS | +0.147 / +0.010 ns | +0.095 / +0.010 ns | +0.247 / +0.010 ns |
+| generator LUT, port 0 / 1 | 11,690 / 11,967 | 10,737 / 10,686 | 10,576 / 10,830 |
+| generator FF, port 0 / 1 | 4,889 / 4,924 | 4,895 / 4,934 | 4,935 / 4,912 |
+| scan search, LUT cells, port 0 / 1 | 1,472 / 1,517 | 79 / 71 | 204 / 190 |
 
-Timing is met; WNS is set outside the generators, whose worst path has
-+0.259 ns (`s2_r` → `fresh`). On hardware: 1 Mpps configured → 999,999.998 pps;
-`test start` tx = rx on every flow; 2,000 re-commits, 60 statistics clears and
-soft reset pass; `burst_size` 1 / 4 / 16 behind 1518-byte traffic give longest
-runs of 1 / 4 / 16 (30 captures for 16, no run of 17).
+Timing is met; WNS is set outside the generators (receive parser 1), the
+generators' worst path has +0.358 ns (`pick_q` → `paylen_l`).
 
-**That version made the `burst_size: 1` shortfall under load worse:** in it a
-block holding none of the port's slots cost one scan cycle, so with 64 flows per
-port the scan period was 72 cycles instead of 64. 64 flows × 2 ports at 80%
-load: −0.42 .. −0.83% (`5ac9b8d`) became −0.46 .. −1.09%, port averages −0.60%
-→ −0.70%.
+| On hardware | `5ac9b8d` | `165c397` | `1cf8288` |
+|---|---|---|---|
+| 64 flows × 2 ports at 80% load, shortfall | −0.422 .. −0.831% | −0.463 .. −1.087% | −0.421 .. −0.831% |
+| ... port averages | −0.600 / −0.602% | −0.701 / −0.699% | −0.600 / −0.601% |
+| 128-flow map, port 1 at 80% | −0.423 .. −0.828% | −0.466 .. −1.085% | −0.425 .. −0.831% |
+| one 128-byte flow at 450 k / 1 M / 5 M pps | — / 1,000,000.01 / — | 449,999.98 / 999,999.998 / 5,000,000.01 | 450,000.010 / 999,999.991 / 5,000,000.018 |
+| `burst_size` 1 / 4 / 16 behind 1518-byte traffic, longest run | 1 / 4 / 16 | 1 / 4 / 16 (30 captures for 16) | 1 / 4 / 16 (10 captures for 16) |
 
-**Fix — not synthesized and not on hardware yet:** the scan goes straight to
-the next block that holds a slot of the port (one flag per block), so the scan
-period is the number of flows again. `sim_sched` has a new scenario for this
-(64 flows of mixed length and rate in half the table, 80% load, burst 1):
-worst-flow shortfall 1.73% with `5ac9b8d`, 1.76% with `165c397`, 1.73% with the
-fix (frames 53,372 / 53,362 / 53,372 of 53,777 nominal).
+The `165c397` shortfall is the scan period: with 64 flows per port its scan
+took 72 cycles instead of 64. With `1cf8288`: `test start` tx = rx on every
+flow (128-flow map, 32 flows, one flow at line rate), 2,000 re-commits with 4 /
+32 / 128 flows, 60 statistics clears and two soft resets pass with no loss,
+duplicate or reordering.
+
+`sim_sched` has a scenario for the shortfall (64 flows of mixed length and rate
+in half the table, 80% load, burst 1): worst flow 1.73% with `5ac9b8d`, 1.76%
+with `165c397`, 1.73% with `1cf8288` (frames 53,372 / 53,362 / 53,372 of 53,777
+nominal); the check fails above 1.74%.
 
 `sim_sched` also changed two checks. The burst check compares the longest run
 with what a full bucket allows (`burst_size` frames, the allowance, and what
 accrues during the run; 17 for `burst_size: 16` at 450 kpps of 128-byte frames)
-instead of with `burst_size`: `165c397` showed 17 there in simulation, from the
-same full bucket from which `5ac9b8d` sends 1 + 16 with another flow's frame in
-between. The single-flow frame count is taken from the first frame, whose time
+instead of with `burst_size`. In simulation `165c397` and `1cf8288` show a run
+of 17 there, from the same full bucket from which `5ac9b8d` sends 1 + 16 with
+another flow's frame in between; on hardware no run of 17 was seen in 40
+captures. The single-flow frame count is taken from the first frame, whose time
 is bounded separately.
 
 ### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
