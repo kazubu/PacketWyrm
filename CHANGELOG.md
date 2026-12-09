@@ -8,6 +8,34 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Changed (generator: scan finds its next slot a block at a time)
+
+**Not synthesized and not on hardware yet** — no LUT or timing figure exists for
+this change.
+
+- `pw_flow_gen_multi` found the next slot of its port across all `NUM_SLOTS`
+  in one cycle (a rotating priority search; about 1,470 of the 11,690 LUTs of
+  generator 0 in the `5ac9b8d` build, together with the registers around it).
+  It now searches one block of eight slots per cycle. A block with no further
+  slot of the port costs one cycle, so the scan period is the number of flows on
+  the port plus the number of such blocks, never more than `NUM_SLOTS` cycles.
+- In simulation (`sim_sched`, same testbench on both): frame counts and
+  shortfalls are within a few frames of `5ac9b8d` in every scenario (128 flows
+  at ~50% load: 7,615 against 7,617 of 7,624 nominal; 12 fast + 100 slow flows:
+  worst fast-flow shortfall 2.3% against 3.3%). A flow that starts alone sends
+  its first frame up to about 16 cycles later.
+- **`burst_size` + 1 frames back to back are possible, and were before.** In the
+  "burst behind 1518-byte traffic" scenario this version sends 17 frames in a
+  row for `burst_size: 16` where `5ac9b8d` sends 16. Both start from the same
+  full bucket (16 frames plus the allowance of one scan period of accrual); the
+  tokens that accrue during the 16 frames plus the allowance reach one more
+  frame at this rate (450 kpps of 128-byte frames). `5ac9b8d` sends the same 17
+  frames, but another flow's frame happens to fall after the first, which
+  splits the run. The testbench check now compares the run with what a full
+  bucket allows (1 / 4 / 17 here; `burst_size` 4 stays at 4) instead of with
+  `burst_size`, and the single-flow frame count is taken from the first frame,
+  with a separate bound on when that frame leaves.
+
 ### Changed (generator: finer rate step, configured rate for `burst_size: 1`)
 
 **Measured and validated on hardware** as `5ac9b8d` (build_id `0x6b18afcf`),

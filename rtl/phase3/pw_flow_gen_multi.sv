@@ -685,10 +685,17 @@ module pw_flow_gen_multi #(
     // reaches (or is retried in) S2 the slot has a HOT unit, and a HOT slot's
     // visit ignores what was read.
     // The scan steps through the slots of this port only. mine_v_q is one bit
-    // per slot (valid && egress == this port), registered; sc_nxt is the next
-    // set bit after the slot visited last. A slot that still has a visit in the
-    // pipeline is not visited again until that one is through (with one or two
-    // flows on the port the scan simply idles in between).
+    // per slot (valid && egress == this port), registered. The next slot is
+    // looked for eight slots at a time: (sb, sr) name a block of eight and the
+    // slots of it not visited yet; the lowest of those that is ours is next,
+    // and when none is left the search moves to the following block (one idle
+    // cycle). A full round is therefore the number of flows on the port plus
+    // at most one cycle per block -- finding the next slot among all
+    // NUM_SLOTS in one cycle cost a NUM_SLOTS-wide rotating priority encoder.
+    // A slot that still has a visit in the pipeline is not visited again until
+    // that one is through.
+    localparam int NB  = (NUM_SLOTS + 7) / 8;
+    localparam int NBW = (NB > 1) ? $clog2(NB) : 1;
     logic [NUM_SLOTS-1:0] mine_v_q;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) mine_v_q <= '0;
@@ -696,18 +703,21 @@ module pw_flow_gen_multi #(
     end
     logic [SELW-1:0] sc_idx;                    // slot to visit now (registered)
     logic            sc_any;                    // ... and it was ours when chosen
-    logic [SELW-1:0] sc_nxt;                    // next of our slots after sc_idx
+    logic [NBW-1:0]  sb;                        // block being searched
+    logic [7:0]      sr;                        // its slots still to visit
+    logic [SELW-1:0] sc_nxt;                    // next of our slots
     logic            sc_nxt_any;
+    logic            sc_more;                   // more of ours in the block after it
+    logic [7:0]      sc_grp;
+    logic [2:0]      sc_bit;
     always_comb begin
-        sc_nxt     = sc_idx;
-        sc_nxt_any = 1'b0;
-        for (int i = NUM_SLOTS; i >= 1; i--) begin
-            automatic int idx = (int'(sc_idx) + i) % NUM_SLOTS;
-            if (mine_v_q[idx]) begin
-                sc_nxt     = SELW'(idx);
-                sc_nxt_any = 1'b1;
-            end
-        end
+        automatic logic [NB*8-1:0] padded = (NB*8)'(mine_v_q);
+        sc_grp     = padded[int'(sb)*8 +: 8] & sr;
+        sc_nxt_any = |sc_grp;
+        sc_bit     = '0;
+        for (int i = 7; i >= 0; i--) if (sc_grp[i]) sc_bit = 3'(i);
+        sc_nxt     = SELW'(int'(sb) * 8 + int'(sc_bit));
+        sc_more    = |(sc_grp & (8'hFE << sc_bit));
     end
     assign sched_scan_addr_o = sc_idx;
     wire pw_flow_sched_t sc_sched = sched_scan_i;
@@ -847,7 +857,7 @@ module pw_flow_gen_multi #(
                 u_slot[k] <= '0; u_tok[k] <= '0; u_r[k] <= '0; u_cost[k] <= '0; u_capS[k] <= '0;
                 for (int j = 0; j < HOT; j++) u_newer[k][j] <= (k > j);
             end
-            sc_idx <= '0; sc_any <= 1'b0;
+            sc_idx <= '0; sc_any <= 1'b0; sb <= '0; sr <= '1;
             dw_v <= 1'b0; dw_slot <= '0; dw_unit <= '0;
             fa_v <= 1'b0; fa_slot <= '0; fa_unit <= '0; fa_m <= '0; fa_lim <= '0;
             fx_v <= 1'b0; fx_slot <= '0; fx_unit <= '0; fx_dt <= '0; fx_r <= '0; fx_cap <= '0; fx_cost <= '0;
@@ -948,6 +958,15 @@ module pw_flow_gen_multi #(
                     if (sc_go || !sc_any) begin
                         sc_idx <= sc_nxt;
                         sc_any <= sc_nxt_any;
+                        if (sc_nxt_any && sc_more) begin
+                            sr <= sr & (8'hFE << sc_bit);         // the slots above it
+                        end else begin
+                            // nothing (more) of ours in this block: a block
+                            // costs a cycle of its own only when it is empty
+
+                            sb <= (sb == NBW'(NB - 1)) ? '0 : sb + 1'b1;
+                            sr <= '1;
+                        end
                     end
                 end
             end

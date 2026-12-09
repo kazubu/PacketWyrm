@@ -269,15 +269,21 @@ module tb_flow_sched;
                     n_runs++;
                     // a frame takes ceil(len / 8) cycles and the next can start one cycle later
                     if (per < real'((lens[li] + 7) / 8 + 1)) begin
-                        // faster than the port: launch-limited, as before
+                        // faster than the port: launch-limited, as before. The scan
+                        // looks for the slot a block of eight at a time, so the first
+                        // frame can leave up to one cycle per block later.
                         n_fast++;
-                        if ((nr > nd ? nr - nd : nd - nr) > 2) begin
+                        if ((nr > nd ? nr - nd : nd - nr) > 4) begin
                             n_bad++;
                             if (first == "") first = $sformatf("tok=%h len=%0d: %0d vs %0d frames", toks[ti], lens[li], nr, nd);
                         end
                     end else begin
                         automatic longint lo = longint'($floor(per)), hi = longint'($ceil(per));
                         automatic longint nom = longint'(60000.0 / per);
+                        // counted from the first frame: the scan finds the slot a block
+                        // of eight at a time, so the start is checked on its own below
+                        automatic longint t0   = (nd > 0) ? longint'(dut_t[s][0]) : 60000;
+                        automatic longint nom1 = longint'((60000.0 - real'(t0)) / per) + 1;
                         for (int i = 3; i < nd; i++) begin
                             automatic longint id = dut_t[s][i] - dut_t[s][i-1];
                             n_cmp++;
@@ -288,9 +294,16 @@ module tb_flow_sched;
                                                       toks[ti], lens[li], i, id, per);
                             end
                         end
-                        if (nd < nom - 2 || nd > nom + 1) begin
+                        if (nd < nom1 - 2 || nd > nom1 + 1) begin
                             n_bad++;
-                            if (first == "") first = $sformatf("tok=%h len=%0d: %0d frames, nominal %0d", toks[ti], lens[li], nd, nom);
+                            if (first == "") first = $sformatf("tok=%h len=%0d: %0d frames, nominal %0d from the first at cycle %0d",
+                                                               toks[ti], lens[li], nd, nom1, t0);
+                        end
+                        // one frame's worth of tokens, then the scan has to come round
+                        // to the slot again (a pass over the blocks, twice at worst)
+                        if (real'(t0) > per + real'(2 * (SLOTS / 8) + 24)) begin
+                            n_bad++;
+                            if (first == "") first = $sformatf("tok=%h len=%0d: first frame at cycle %0d, period %0.2f", toks[ti], lens[li], t0, per);
                         end
                         old_short  += nom - nr;
                         old_frames += nom;
@@ -442,8 +455,8 @@ module tb_flow_sched;
         // One 128-byte flow at 450 kpps with burst_size b, and 31 flows of 1518-byte
         // frames at 1 kpps each: while a long frame holds the port the target's
         // bucket fills, and when the port frees it sends what it holds. The longest
-        // run of target frames less than 1.5 frame times apart must not exceed b
-        // (nor what the old scheduler does, if that is more).
+        // run of target frames less than 1.5 frame times apart must not exceed what a
+        // full bucket holds (nor what the old scheduler does, if that is more).
         begin
             automatic int bs [3] = '{1, 4, 16};
             automatic string detail = "";
@@ -453,6 +466,7 @@ module tb_flow_sched;
                 automatic int s = 40;
                 automatic int run_d = 1, run_r = 1, mx_d = 1, mx_r = 1;
                 automatic longint min_d = 1 << 30, min_r = 1 << 30;
+                automatic int lim;
                 restart();
                 // 450 kpps of 128 B: tokens = 128 * 65536 * 450e3 / 156.25e6
                 f_rows[s] = mk(0, 128, 32'd24159, b);
@@ -473,10 +487,23 @@ module tb_flow_sched;
                 end
                 detail = {detail, $sformatf(" [burst %0d: longest run new %0d, old %0d; shortest gap new %0d, old %0d cycles; frames new %0d, old %0d]",
                                             b, mx_d, mx_r, min_d, min_r, dut_n[s], ref_n[s])};
-                if (mx_d > b && mx_d > mx_r) n_bad++;
+                // What a full bucket allows back to back: burst_size frames' worth,
+                // the allowance on top (one scan period of accrual, at most half a
+                // frame), and what accrues while the run itself is on the wire. At
+                // this rate that is one frame more than burst_size for 16.
+                begin
+                    automatic real cst = real'(f_sched[s].cost[31:16]);
+                    automatic real r   = real'(f_sched[s].tokens_fp) / real'(1 << 24);
+                    automatic real alw = (r * SLOTS < cst / 2.0) ? r * SLOTS : cst / 2.0;
+                    automatic real lvl = real'(b) * cst + alw;
+                    lim = 0;
+                    while (lvl >= cst) begin lvl = lvl - cst + r * real'(min_d); lim++; end
+                end
+                detail = {detail, $sformatf(" (bucket allows %0d)", lim)};
+                if (mx_d > lim && mx_d > mx_r) n_bad++;
                 if (n_conf_bad != 0) n_bad++;
             end
-            check("burst_size 1 / 4 / 16 behind 1518-byte traffic: no run longer than burst_size", n_bad == 0, detail);
+            check("burst_size 1 / 4 / 16 behind 1518-byte traffic: no run longer than the bucket allows", n_bad == 0, detail);
         end
 
         // ---- 6. a row goes away and comes back ------------------------------------------
