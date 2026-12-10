@@ -1190,9 +1190,13 @@ static int cmd_test_run(int argc, char **argv) {
         if (json_object_object_get_ex(f, "lost", &v)) lost = json_object_get_int64(v);
         if (json_object_object_get_ex(f, "duplicate", &v)) dup = json_object_get_int64(v);
         if (json_object_object_get_ex(f, "out_of_order", &v)) ooo = json_object_get_int64(v);
-        /* A "measured" flow is one that has an RX checker (background/TX-only
-         * flows report no rx path); only those gate PASS/FAIL. */
-        bool is_measured = has_rx && json_object_object_get_ex(f, "rx_card_id", &v);
+        /* A "measured" flow is one that has an RX checker; only those gate
+         * PASS/FAIL. A background (TX-only) flow still reports rx_* (always 0),
+         * so it is told apart by the daemon's `background` flag. */
+        bool background = json_object_object_get_ex(f, "background", &v) &&
+                          json_object_get_boolean(v);
+        bool is_measured = !background && has_rx &&
+                           json_object_object_get_ex(f, "rx_card_id", &v);
         const char *verdict;
         if (!is_measured)                         verdict = "-- (tx-only)";
         else if (rx == 0)                         { verdict = "FAIL (no rx)"; failed++; measured++; }

@@ -1950,6 +1950,9 @@ static struct json_object *build_flow_stats(const struct pw_config *cfg,
         json_object_object_add(f, "id", json_object_new_int64(m->global_flow_id));
         json_object_object_add(f, "tx_card_id", json_object_new_int(m->tx_card_id));
         json_object_object_add(f, "rx_card_id", json_object_new_int(m->rx_card_id));
+        /* background (TX-only): no RX checker slot, so rx_* stay 0 by design;
+         * a client must not judge the flow by them. */
+        json_object_object_add(f, "background", json_object_new_boolean(!m->rx_slot_valid));
         /* Physical tx->rx path: global ports + "cardName.portName" labels, so a
          * client (CLI / GUI dashboard) can show "card0.p0 -> card1.p2" from the
          * live stats alone without joining against the topology. */

@@ -161,6 +161,30 @@ if [ "$sz" -le 65536 ]; then
 fi
 echo "[ ok ] rpc flow.stats reply of $sz bytes (> 64 KB)"
 "$CLI" test stop --socket "$SOCK" >/dev/null 2>&1
+# A background (TX-only) flow has no RX checker: `test run` must show it as
+# tx-only and judge only the measured flows (it used to print "FAIL (no rx)").
+CFGBG=$WORK/pwbg.yaml
+{
+    cat "$CFG"
+    cat <<EOT
+  - id: 9
+    name: "background"
+    tx_global_port: 0
+    rx_global_port: 1
+    l2:   { src_mac: "02:a5:02:00:00:09", dst_mac: "02:a5:02:00:00:0a" }
+    ipv4: { src: "192.0.2.9", dst: "192.0.2.10" }
+    udp:  { src_port: 49152, dst_port: 50009 }
+    traffic: { frame_len: 256, rate_bps: 500000000 }
+    background: true
+EOT
+} > "$CFGBG"
+check "config.load background flow" 'Deployed to .*: 2 flows' "$CLI" load "$CFGBG" --socket "$SOCK"
+outbg=$("$CLI" test run --duration 300ms --socket "$SOCK" 2>&1) && rcbg=0 || rcbg=$?
+if [ "$rcbg" -eq 0 ] && grep -q 'tx-only' <<<"$outbg" && grep -q 'PASS: 1 measured flow(s), 0 failed' <<<"$outbg"; then
+    echo "[ ok ] test run: background flow shown as tx-only, the measured flow PASS"
+else
+    echo "[FAIL test run background] exit $rcbg, output:"; echo "$outbg"; exit 1
+fi
 check "config.load back"   'Deployed to .* flows' "$CLI" load "$CFG" --socket "$SOCK"
 
 # A topology-different config (different card count) must be refused.

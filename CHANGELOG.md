@@ -8,6 +8,17 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Fixed (`pktwyrm test run`: background flows)
+
+- `pktwyrm test run` printed `FAIL (no rx)` for a background (TX-only) flow and
+  returned a failing exit code, e.g. with `configs/examples/phase3-clsmask.yaml`.
+  Such a flow has no RX checker, so its `rx_frames` is 0 by design; the CLI took
+  it for a measured flow because `flow.stats` reports `rx_frames` and
+  `rx_card_id` for it as well. `flow.stats` now reports `background` per flow
+  and the CLI shows those flows as `-- (tx-only)` and leaves them out of the
+  verdict. Host software only; `make -C sw e2e` covers it. Not run on hardware
+  yet.
+
 ### Changed (generator: scan finds its next slot a block at a time)
 
 `pw_flow_gen_multi` found the next slot of its port across all `NUM_SLOTS` in
