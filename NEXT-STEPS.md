@@ -215,9 +215,10 @@ Genuinely open / next:
    brings back `burst_size` + 1 frames back to back. `sim_sched` scenario 3b
    reproduces it. The user chose to leave the allowance as it is.
 6. **Not yet run on hardware:** the two-card latency correction with the
-   128-flow map (the correction table is a RAM now), and the bridge-removal
-   fallback of `firmware update --boot` (the card has re-enumerated every time
-   so far).
+   128-flow map (the correction table is a RAM now). The bridge-removal
+   fallback of `firmware update --boot` has been run with a forced failure of
+   the first re-enumeration, but not with a bridge window that is really too
+   small.
 7. **`phase3-forward` through the daemon** is rejected on the user's rig
    because the comparator pool is shared with their punt rules; not looked into.
 

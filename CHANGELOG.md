@@ -16,8 +16,17 @@ For where work is going next, see `NEXT-STEPS.md`.
   it for a measured flow because `flow.stats` reports `rx_frames` and
   `rx_card_id` for it as well. `flow.stats` now reports `background` per flow
   and the CLI shows those flows as `-- (tx-only)` and leaves them out of the
-  verdict. Host software only; `make -C sw e2e` covers it. Not run on hardware
-  yet.
+  verdict. Host software only; `make -C sw e2e` covers it. **Run on hardware**
+  (`282fb04`, card at `1cf8288`): the three flows of `phase3-clsmask.yaml` give
+  PASS / PASS / `-- (tx-only)`, "PASS: 2 measured flow(s), 0 failed", exit
+  code 0; the background flow sent 2,441,608 frames in 10 s.
+- **`firmware update --boot`, bridge fallback run on hardware.** With the first
+  re-enumeration made to fail (the card's PCI node removed repeatedly during the
+  reload), the tool went on to "re-enumerating through its upstream bridge",
+  the bridge window was reassigned, BAR 0 (1 MB) and BAR 1 (64 KB) were
+  assigned and the card reopened. Not reproduced: a bridge window that is
+  really too small for the BARs. A normal run re-enumerates without the
+  fallback.
 
 ### Changed (generator: scan finds its next slot a block at a time)
 
