@@ -8,8 +8,9 @@ not relearn the hazards".
 ## Current state
 
 **Phase 3 is complete on the AS02MC04 (silicon).** The 64-bit AXIS
-streaming data plane runs at **32 flows / 16 classifier rows / 16 latency
-bins, loss=0 at line rate**, booting from the onboard flash. Implemented
+streaming data plane runs at **128 flows / 16 classifier rows / 16 latency
+bins, loss=0 at line rate**, booting from the onboard flash (the hash exact
+table is 512 × 2). Implemented
 and HW-validated:
 
 - Multi-flow generator + per-port RX checkers (loss / dup / OOO / latency)
@@ -51,7 +52,38 @@ and HW-validated:
   responsive + a11y). `make e2e` (`e2e_proxyd.sh`) green (51/51).
   Design: `docs/design/web-gui.md`.
 
-### Since the last handoff (current shipping build `0x6a4d2892`)
+### Since the last handoff (current build `0x6b191520`, git `1cf8288`)
+
+Flow scaling and rate accuracy; all measured post-route and run on the
+single-card rig. `CHANGELOG.md` (Unreleased) has the numbers per step.
+
+- **128 flows per card.** BAR0 is 1 MB (`CAP_WIDE_MAP`); the per-flow windows
+  (latency correction, flow table, histogram, statistics snapshot, hash table)
+  sit above 64 KB, see `docs/design/csr-map.md`. The host refuses a bitstream
+  without the capability, and the other way round.
+- **Generator rewritten around RAMs** (`pw_flow_gen_multi`): per-slot state and
+  token buckets in distributed RAM, buckets evaluated lazily by a scan, plus 16
+  per-cycle units for the most recently launched slots. `sim_sched`
+  (`sim/flow_sched_tb/`) compares it with the frozen previous scheduler
+  (`sim/ref/pw_flow_gen_multi_sref.sv`) and checks every launch against a
+  testbench token bucket. Read the "generator" part of
+  `docs/design/rtl-modules.md` before touching it.
+- **Rate accuracy.** Tokens are Q8.24 bytes per cycle (`CAP_RATE_Q24`); a
+  single flow is paced to its configured rate (1 Mpps configured → 999,999.99
+  measured). The host scales a swept `rate_bps`, rounds to nearest, refuses a
+  rate that rounds to 0 and warns when the step is more than 1% off.
+- **Statistics clear in one cycle** on the receive side (per-flow blank flags
+  instead of a walk), so a clear under traffic no longer miscounts.
+- **IPC frames up to 1 MB** (`flow stats` for 128 flows is over 64 KB).
+- **`pktwyrm firmware update --boot`** falls back to removing the upstream
+  bridge when the card does not re-enumerate.
+- **`pktwyrm test run`** shows a background (TX-only) flow as tx-only instead of
+  `FAIL (no rx)` (`flow.stats` reports `background`).
+
+Current build: total CLB LUT 104,234 (64.06%), WNS +0.247 ns; generators
+10,576 / 10,830 LUT.
+
+### Before that (build `0x6a4d2892`)
 
 Cross-card + a broad SW/UX/packaging layer landed and are HW-validated on the
 two-card `pwhost1` rig (01:00.0 + 02:00.0, J5 GPIO) and the single-card `arran`
@@ -104,8 +136,8 @@ As-built design: `docs/design/csr-map.md`, `docs/design/rtl-modules.md`,
 
 ## Branch / tree state
 
-All work is **merged to `main`**, which is **many commits ahead of
-`origin/main` — the user pushes** (CI/release only run once pushed). For the
+All work is **merged to `main` and pushed**. Work happens on a `claude/...`
+branch and is merged with `--no-ff` when the user says so. For the
 current tip and history use `git log --oneline`; `CHANGELOG.md` (Unreleased) is
 the human-readable "what landed". Do not hardcode a tip here — it goes stale.
 
@@ -174,8 +206,21 @@ Genuinely open / next:
    HDR_BYTES=128 capability boundary above; TX generation is unaffected, only
    the deepest v6-in-v6 encap case loses RX classification. (The old "IPv6
    low-volume loopback" item is RESOLVED — see the HW re-verification above.)
-4. **Push + tag a release** — `main` is unpushed; a `v*` tag triggers the .deb
-   release workflow.
+4. **Tag a release** — `main` is pushed; a `v*` tag triggers the .deb release
+   workflow. Wait for the user's word.
+5. **`burst_size: 1` under load runs 0.4–0.8% under nominal** (64 flows per
+   port at 80% load). Cause: with a one-frame bucket, what accrues while a full
+   bucket waits for the scan or the port is dropped. The bucket may run past cap
+   by one scan period of accrual (at most half a frame); a larger allowance
+   brings back `burst_size` + 1 frames back to back. `sim_sched` scenario 3b
+   reproduces it. The user chose to leave the allowance as it is.
+6. **Not yet run on hardware:** the two-card latency correction with the
+   128-flow map (the correction table is a RAM now). The bridge-removal
+   fallback of `firmware update --boot` has been run with a forced failure of
+   the first re-enumeration, but not with a bridge window that is really too
+   small.
+7. **`phase3-forward` through the daemon** is rejected on the user's rig
+   because the comparator pool is shared with their punt rules; not looked into.
 
 Optional RTL features (all DONE — kept for context):
 
@@ -198,12 +243,16 @@ Optional RTL features (all DONE — kept for context):
 5. **Classifier extensions — DONE.** IPv6 *src* match (all four words now
    selectable) + masked IPv6 dst/src in forward rules (auto `is_ipv6` guard);
    `match.ipv6_*_prefix` for `classify: header` (hash, per-card-global mask).
-6. **Further LUT reduction** — no longer blocking (TCP shipped after the
-   flow-table-staging→BRAM pass). The one proven lever on this KU3P is the
+6. **Further LUT reduction** — no longer blocking (64% used). In the generator
+   the scan's next-slot search went from ~1,470 to ~200 LUT; what is left there
+   (token arithmetic of the 16 units ~3,350, eligibility decode ~1,520, pick
+   ~1,590) is needed as it is: fewer units or units tied to slot numbers cost
+   rate accuracy (measured, see CHANGELOG). Older notes: TCP shipped after the
+   flow-table-staging→BRAM pass. The one proven lever on this KU3P is the
    register-array→BRAM transform (checker, SPI-flash, flow-table staging); the
    parser is NOT a lever (build-confirmed twice — see `dp-clk-timing-lessons`
-   UPDATE 11/12). Largest blocks now: parser ~39K LUT (2 ports, 176 B), generator
-   ~28K, field classifier ~16K, flow-table down to ~4K.
+   UPDATE 11/12). Largest blocks at that time: parser ~39K LUT (2 ports, 176 B),
+   generator ~28K (now 21.4K, measured), field classifier ~16K, flow-table ~4K.
 7. **Generator frame templates — DONE + HW-validated.** A per-flow
    `frame_template` (`test|raw|ip|eth`) lets the generator emit a raw (no test
    header) payload so a **true 64-byte frame** comes out instead of the 74 B
@@ -234,8 +283,10 @@ payload-agnostic), and the field+UDF comparator classifier (punt/forward/
 few-rule). Variable frame length (RFC2544 + IMIX), the RFC2544 driver, and the
 slow-path TCP SYN generator are done.
 
-**Timing:** the current shipping build is `0x6a4d2892` (the review-sweep RTL,
-post-route WNS +0.076 @156.25 MHz, HW-validated on arran + pwhost1). The
+**Timing:** the current build is `0x6b191520` (post-route WNS +0.247 ns
+@156.25 MHz, worst path in receive parser 1). The build before the 128-flow
+work was `0x6a4d2892` (the review-sweep RTL, post-route WNS +0.076,
+HW-validated on arran + pwhost1). The
 paragraph below is the *record of how the timing ceiling was reached* (earlier
 build `0x6a41dbaf`); it stays as the hard-won reference, not the current number.
 The prior canonical build (A+B+C TCP + flow-table-staging→BRAM +
@@ -297,6 +348,7 @@ staged install) and the rtl-sim job (`sim_all` + AS02MC04 lint).
 make -C sw test
 make -C sw e2e
 make -C sim sim_all
+make -C sim/cocotb all
 make -C fpga/as02mc04 lint
 ```
 

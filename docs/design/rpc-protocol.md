@@ -181,6 +181,7 @@ ns/tick) so a client can compute exact per-flow frame/byte rates as
       "id": 1,
       "name": "flow-1",
       "tx_card_id": 0, "rx_card_id": 0,
+      "background": false,
       "tx_global_port": 0, "rx_global_port": 1,
       "tx_port": "card0.p0", "rx_port": "card0.p1",
       "read_ok": true,
