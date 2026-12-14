@@ -127,6 +127,25 @@ pw_status pw_config_validate(const struct pw_config *cfg, struct pw_diag *d) {
             diag(d, PW_E_UNKNOWN_GLOBAL_PORT, p, "rx_global_port is not declared in any card");
             return PW_E_UNKNOWN_GLOBAL_PORT;
         }
+        /* further RX ports: declared, and on the first one's card (one flow has
+         * one checker slot, on one card) */
+        for (unsigned k = 1; k < f->n_rx_ports; k++) {
+            struct pwfpga_port_ref rk;
+            char p[80]; snprintf(p, sizeof(p), "flows[%zu].rx_global_ports", i);
+            if (pw_config_resolve_port(cfg, f->rx_ports[k], &rk) != PW_OK) {
+                diag(d, PW_E_UNKNOWN_GLOBAL_PORT, p, "an rx_global_ports entry is not declared in any card");
+                return PW_E_UNKNOWN_GLOBAL_PORT;
+            }
+            if (rk.card_id != rx.card_id) {
+                diag(d, PW_E_INVAL, p, "rx_global_ports must all be on one card");
+                return PW_E_INVAL;
+            }
+        }
+        if (f->n_rx_ports > 1 && f->background) {
+            char p[80]; snprintf(p, sizeof(p), "flows[%zu].rx_global_ports", i);
+            diag(d, PW_E_INVAL, p, "a background flow is TX-only: give one rx_global_port");
+            return PW_E_INVAL;
+        }
         if (f->logical_if_id != 0 && !pw_config_logical_if_by_id(cfg, f->logical_if_id)) {
             char p[80]; snprintf(p, sizeof(p), "flows[%zu].logical_if_id", i);
             diag(d, PW_E_UNKNOWN_LOGICAL_IF, p, "logical_if_id is not declared");

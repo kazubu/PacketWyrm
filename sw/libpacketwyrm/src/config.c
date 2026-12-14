@@ -431,9 +431,39 @@ static pw_status parse_flow(const pw_yaml_node *m, struct pw_flow *f,
     if (!pw_parse_u16(s, &f->tx_global_port)) {
         diag_set(diag, PW_E_PARSE, path, "tx_global_port must be unsigned integer"); return PW_E_PARSE;
     }
-    if ((r = get_scalar(m, "rx_global_port", path, true, &s, diag)) != PW_OK) return r;
-    if (!pw_parse_u16(s, &f->rx_global_port)) {
-        diag_set(diag, PW_E_PARSE, path, "rx_global_port must be unsigned integer"); return PW_E_PARSE;
+    /* rx_global_port: N, or rx_global_ports: [N, M, ..] for a flow received on
+     * several ports (ECMP / LAG). Exactly one of the two. */
+    const pw_yaml_node *rxl = pw_yaml_map_get(m, "rx_global_ports");
+    if (rxl) {
+        if (pw_yaml_map_get(m, "rx_global_port")) {
+            diag_set(diag, PW_E_INVAL, path, "give rx_global_port or rx_global_ports, not both");
+            return PW_E_INVAL;
+        }
+        if (rxl->kind != PW_YAML_SEQ || rxl->u.seq.n == 0 || rxl->u.seq.n > PW_FLOW_RX_PORTS_MAX) {
+            diag_set(diag, PW_E_PARSE, path, "rx_global_ports must be a list of 1..4 ports");
+            return PW_E_PARSE;
+        }
+        for (size_t k = 0; k < rxl->u.seq.n; k++) {
+            const pw_yaml_node *e = rxl->u.seq.items[k];
+            if (!e || e->kind != PW_YAML_SCALAR || !pw_parse_u16(e->u.scalar.value, &f->rx_ports[k])) {
+                diag_set(diag, PW_E_PARSE, path, "rx_global_ports entries must be unsigned integers");
+                return PW_E_PARSE;
+            }
+            for (size_t j = 0; j < k; j++)
+                if (f->rx_ports[j] == f->rx_ports[k]) {
+                    diag_set(diag, PW_E_INVAL, path, "rx_global_ports lists a port twice");
+                    return PW_E_INVAL;
+                }
+        }
+        f->n_rx_ports = (uint8_t)rxl->u.seq.n;
+        f->rx_global_port = f->rx_ports[0];
+    } else {
+        if ((r = get_scalar(m, "rx_global_port", path, true, &s, diag)) != PW_OK) return r;
+        if (!pw_parse_u16(s, &f->rx_global_port)) {
+            diag_set(diag, PW_E_PARSE, path, "rx_global_port must be unsigned integer"); return PW_E_PARSE;
+        }
+        f->rx_ports[0] = f->rx_global_port;
+        f->n_rx_ports  = 1;
     }
     if ((r = get_scalar(m, "logical_if_id", path, false, &s, diag)) != PW_OK) return r;
     if (s && !pw_parse_u32(s, &f->logical_if_id)) {

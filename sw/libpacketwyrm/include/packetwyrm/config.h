@@ -186,11 +186,19 @@ struct pw_flow_modifiers {
     uint8_t dst_ipv6_mask[16];
 };
 
+#define PW_FLOW_RX_PORTS_MAX 4
+
 struct pw_flow {
     uint32_t id;                         /* global_flow_id */
     char     name[PW_NAME_MAX];
     uint16_t tx_global_port;
-    uint16_t rx_global_port;
+    uint16_t rx_global_port;             /* the first (or only) RX port */
+    /* Every port the flow is received on (rx_ports[0] == rx_global_port); more
+     * than one with `rx_global_ports: [..]`, all on one card. The RX checker
+     * keeps its sequence state per port, so with several ports the counts and
+     * latency are right but lost / duplicate / out-of-order are not. */
+    uint16_t rx_ports[PW_FLOW_RX_PORTS_MAX];
+    uint8_t  n_rx_ports;
     uint32_t logical_if_id;              /* 0 means unset */
 
     struct pw_flow_l2      l2;
