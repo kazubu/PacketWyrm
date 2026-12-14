@@ -10,8 +10,10 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Added (RX classification: per-flow masks, per port, several RX ports)
 
-**Bitstream and host software change together. Not synthesized and not on
-hardware yet** -- no LUT, block RAM or timing figure exists for it.
+**Bitstream and host software change together.** Built as `6702742`
+(build_id `0x6b2048a9`): timing is met, post-route WNS +0.073 / WHS +0.010 ns
+(`1cf8288`: +0.247 / +0.010). LUT / block RAM figures and the hardware
+regression are not in yet.
 
 - **`match:` masks for VLAN, source port and source address.** A
   `classify: header` flow can leave fields out of its RX key with
