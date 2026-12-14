@@ -137,6 +137,12 @@ module tb_csr_full;
     // Hash exact-table programming outputs (exercises the hash_acc_key write pipeline).
     logic                     hash_wr_en; logic [6:0] hash_wr_index;
     logic                     hash_wr_valid; logic [351:0] hash_wr_key;
+    logic [351:0]             hash_wr_mask;  logic [351:0] cap_hash_mask;
+    logic [NUM_PORTS-1:0]     hash_wr_ports, cap_hash_ports, map_wr_ports, cap_map_ports, stats_ports;
+    logic                     map_wr_en_w;
+    logic [NUM_PORTS*32-1:0]  hash_seed_w;
+    logic [NUM_PORTS*352-1:0] hash_mask_w;
+    always_ff @(posedge clk) if (map_wr_en_w) cap_map_ports <= map_wr_ports;
     logic [$clog2(NUM_FLOWS)-1:0] hash_wr_lfid;
     logic                     hash_wr_way;   // HASH_WAYS = 1: always 0
     logic                     cap_hash_way;
@@ -157,6 +163,7 @@ module tb_csr_full;
             hash_seen <= 1; cap_hash_idx <= hash_wr_index; cap_hash_valid <= hash_wr_valid;
             cap_hash_way <= hash_wr_way;
             cap_hash_key <= hash_wr_key; cap_hash_lfid <= hash_wr_lfid;
+            cap_hash_mask <= hash_wr_mask; cap_hash_ports <= hash_wr_ports;
         end
     end
 
@@ -217,6 +224,7 @@ module tb_csr_full;
         .last_unmatched_ctx_i (pl_zero),
         .last_unmatched_fid_i (pl_zero),
         .flow_rd_addr_o      (snap_addr),
+        .flow_rd_ports_o     (stats_ports),
         .flow_rx_i           (flow_rx_r),
         .flow_lost_i         (flow_lost_r),
         .flow_dup_i          (flow_dup_r),
@@ -237,7 +245,8 @@ module tb_csr_full;
         .flow_wr_en_o        (),
         .flow_wr_addr_o      (),
         .flow_wr_data_o      (),
-        .map_wr_en_o         (),
+        .map_wr_en_o         (map_wr_en_w),
+        .map_wr_ports_o      (map_wr_ports),
         .map_wr_addr_o       (),
         .map_wr_valid_o      (),
         .map_wr_lfid_o       (),
@@ -260,13 +269,15 @@ module tb_csr_full;
         .rule_wr_lif_o       (),
         .rule_wr_prio_o      (),
         .rule_wr_enable_o    (rule_wr_enable),
-        .hash_seed_o         (),
-        .hash_mask_o         (),
+        .hash_seed_o         (hash_seed_w),
+        .hash_mask_o         (hash_mask_w),
+        .hash_wr_ports_o     (hash_wr_ports),
         .hash_wr_en_o        (hash_wr_en),
         .hash_wr_index_o     (hash_wr_index),
         .hash_wr_way_o       (hash_wr_way),
         .hash_wr_valid_o     (hash_wr_valid),
         .hash_wr_key_o       (hash_wr_key),
+        .hash_wr_mask_o      (hash_wr_mask),
         .hash_wr_lfid_o      (hash_wr_lfid),
         .stats_clear_o       (),
         .dp_soft_rst_o       (),
@@ -504,6 +515,84 @@ module tb_csr_full;
             check_eq("hash_wr_lfid",              cap_hash_lfid, 6);
             // the whole 352-bit key must reflect all 11 staged words (pipeline drained)
             check_eq("hash_wr_key all 11 words",  (cap_hash_key == exp_key) ? 1 : 0, 1);
+        end
+
+        // ---- per-entry mask (PW_CAP_HASH_EMASK): 11 words staged at 0x2F40 go
+        //      with the NEXT commit only; a commit without them takes the index
+        //      mask at 0x2F00 (what software from before the capability relies on) ----
+        scenario = "hash_entry_mask";
+        begin
+            logic [351:0] exp_gm, exp_em;
+            logic [19:0]  hbase;
+            hbase = 20'h8_0000 + 20'(5 * 64);
+            for (int w = 0; w < 11; w++) begin
+                axi_write(20'h2F00 + 20'(w*4), 32'hFFFF_0000 + 32'(w));
+                exp_gm[w*32 +: 32] = 32'hFFFF_0000 + 32'(w);
+            end
+            // no entry mask staged -> the index mask
+            axi_write(hbase + 20'h2C, 32'h8000_0001);
+            repeat (4) @(posedge clk);
+            check_eq("entry mask defaults to the index mask", (cap_hash_mask == exp_gm) ? 1 : 0, 1);
+            // staged -> used once
+            for (int w = 0; w < 11; w++) begin
+                axi_write(20'h2F40 + 20'(w*4), 32'h0F0F_1000 + 32'(w));
+                exp_em[w*32 +: 32] = 32'h0F0F_1000 + 32'(w);
+            end
+            for (int w = 0; w < 11; w++) axi_write(hbase + 20'(w*4), 32'hABCD_0000 + 32'(w));
+            axi_write(hbase + 20'h2C, 32'h8000_0002);
+            repeat (4) @(posedge clk);
+            check_eq("staged entry mask goes with the commit", (cap_hash_mask == exp_em) ? 1 : 0, 1);
+            check_eq("... and the key written after it is intact",
+                     (cap_hash_key[31:0] == 32'hABCD_0000 && cap_hash_key[351:320] == 32'hABCD_000A) ? 1 : 0, 1);
+            axi_write(hbase + 20'h2C, 32'h8000_0003);
+            repeat (4) @(posedge clk);
+            check_eq("the next commit is back on the index mask", (cap_hash_mask == exp_gm) ? 1 : 0, 1);
+        end
+
+        // ---- per-port RX classification (PW_CAP_RX_PER_PORT) ----
+        scenario = "rx_per_port";
+        begin
+            logic [19:0] hbase;
+            logic [31:0] rd;
+            hbase = 20'h8_0000 + 20'(7 * 64);
+            // entry / map writes name their ports in [27:24]; 0 = all (as before)
+            axi_write(hbase + 20'h2C, 32'h8000_0004);
+            repeat (4) @(posedge clk);
+            check_eq("hash commit without ports -> all", cap_hash_ports, (1 << NUM_PORTS) - 1);
+            axi_write(hbase + 20'h2C, 32'h8200_0004);
+            repeat (4) @(posedge clk);
+            check_eq("hash commit for port 1 only", cap_hash_ports, 2);
+            check_eq("... lfid unaffected by the port bits", cap_hash_lfid, 4);
+            axi_write(20'h0400 + 20'(9 * 4), 32'h8100_0003);
+            repeat (4) @(posedge clk);
+            check_eq("map write for port 0 only", cap_map_ports, 1);
+            axi_write(20'h0400 + 20'(9 * 4), 32'h8000_0003);
+            repeat (4) @(posedge clk);
+            check_eq("map write without ports -> all", cap_map_ports, (1 << NUM_PORTS) - 1);
+            // 0x2F00 / 0x2FFC set every port, 0x2C00 + port * 0x40 one port
+            axi_write(20'h2FFC, 32'h1111_1111);
+            axi_write(20'h2F00 + 20'h8, 32'h2222_2222);
+            repeat (4) @(posedge clk);
+            check_eq("seed write reaches port 0", hash_seed_w[31:0], 32'h1111_1111);
+            check_eq("seed write reaches port 1", hash_seed_w[63:32], 32'h1111_1111);
+            check_eq("mask word 2 reaches port 1", hash_mask_w[352 + 64 +: 32], 32'h2222_2222);
+            axi_write(20'h2C40 + 20'h2C, 32'h3333_3333);
+            axi_write(20'h2C40 + 20'h8,  32'h4444_4444);
+            repeat (4) @(posedge clk);
+            check_eq("per-port seed: port 1 set", hash_seed_w[63:32], 32'h3333_3333);
+            check_eq("per-port seed: port 0 kept", hash_seed_w[31:0], 32'h1111_1111);
+            check_eq("per-port mask: port 1 word 2 set", hash_mask_w[352 + 64 +: 32], 32'h4444_4444);
+            check_eq("per-port mask: port 0 word 2 kept", hash_mask_w[64 +: 32], 32'h2222_2222);
+            // statistics port select: all after reset, 0 means all
+            check_eq("stats ports after reset", stats_ports, (1 << NUM_PORTS) - 1);
+            axi_write(20'h011C, 32'h2);
+            repeat (2) @(posedge clk);
+            check_eq("stats ports = port 1", stats_ports, 2);
+            axi_read(20'h011C, rd);
+            check_eq("stats ports reads back", rd, 2);
+            axi_write(20'h011C, 32'h0);
+            repeat (2) @(posedge clk);
+            check_eq("stats ports 0 -> all", stats_ports, (1 << NUM_PORTS) - 1);
         end
 
         // ---- stats snapshot trigger ----

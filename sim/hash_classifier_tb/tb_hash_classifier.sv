@@ -25,6 +25,7 @@ module tb_hash_classifier;
     logic [IDX_W-1:0]         wr_index;
     logic                     wr_valid;
     logic [KB-1:0]            wr_key;
+    logic [KB-1:0]            wr_mask;       // the entry's own mask
     logic [LFW-1:0]           wr_lfid;
     logic                     valid_o;
     logic [LFW-1:0]           lfid_o;
@@ -32,7 +33,7 @@ module tb_hash_classifier;
     pw_hash_classifier #(.NUM_FLOWS(NUM_FLOWS), .DEPTH(DEPTH)) dut (
         .clk(clk), .rst_n(rst_n), .key_i(key), .key_valid_i(key_valid), .seed_i(seed),
         .mask_i(mask), .wr_en(wr_en), .wr_index(wr_index), .wr_way(1'b0), .wr_valid(wr_valid),
-        .wr_key(wr_key), .wr_lfid(wr_lfid), .valid_o(valid_o), .local_flow_id_o(lfid_o)
+        .wr_key(wr_key), .wr_mask(wr_mask), .wr_lfid(wr_lfid), .valid_o(valid_o), .local_flow_id_o(lfid_o)
     );
 
     // Second DUT: 2 entries per bucket (64 buckets -> the same 128 slots). Shares
@@ -48,7 +49,7 @@ module tb_hash_classifier;
     pw_hash_classifier #(.NUM_FLOWS(NUM_FLOWS), .DEPTH(DEPTH2), .WAYS(2)) dut2 (
         .clk(clk), .rst_n(rst_n), .key_i(key), .key_valid_i(key_valid), .seed_i(seed),
         .mask_i(mask), .wr_en(wr2_en), .wr_index(wr2_index), .wr_way(wr2_way), .wr_valid(wr2_valid),
-        .wr_key(wr_key), .wr_lfid(wr_lfid), .valid_o(valid2_o), .local_flow_id_o(lfid2_o)
+        .wr_key(wr_key), .wr_mask(wr_mask), .wr_lfid(wr_lfid), .valid_o(valid2_o), .local_flow_id_o(lfid2_o)
     );
 
     int errors = 0;
@@ -106,7 +107,14 @@ module tb_hash_classifier;
 
     task automatic prog(input logic [KB-1:0] k, input int lf);  // k already masked
         @(negedge clk);
-        wr_en=1; wr_index=idx_of(k, seed); wr_valid=1; wr_key=k; wr_lfid=lf[LFW-1:0];
+        wr_en=1; wr_index=idx_of(k, seed); wr_valid=1; wr_key=k; wr_mask=mask; wr_lfid=lf[LFW-1:0];
+        @(negedge clk); wr_en=0;
+    endtask
+    // An entry with its own mask: stored key = k & em, bucket from k under the
+    // index mask (which must be a subset of em).
+    task automatic progm(input logic [KB-1:0] k, input logic [KB-1:0] em, input int lf);
+        @(negedge clk);
+        wr_en=1; wr_index=idx_of(k & mask, seed); wr_valid=1; wr_key=k & em; wr_mask=em; wr_lfid=lf[LFW-1:0];
         @(negedge clk); wr_en=0;
     endtask
     task automatic lookup(input logic [31:0] dst, input logic [31:0] src,
@@ -120,7 +128,7 @@ module tb_hash_classifier;
 
     task automatic prog2(input logic [KB-1:0] k, input int lf, input logic way, input logic v);
         @(negedge clk);
-        wr2_en=1; wr2_index=idx2_of(k, seed); wr2_way=way; wr2_valid=v; wr_key=k; wr_lfid=lf[LFW-1:0];
+        wr2_en=1; wr2_index=idx2_of(k, seed); wr2_way=way; wr2_valid=v; wr_key=k; wr_mask=mask; wr_lfid=lf[LFW-1:0];
         @(negedge clk); wr2_en=0;
     endtask
     task automatic lookup6(input logic [127:0] dst, input logic [127:0] src,
@@ -144,7 +152,7 @@ module tb_hash_classifier;
     initial begin
         wr2_en=0; wr2_index=0; wr2_way=0; wr2_valid=0;
         key='0; key_valid=0; seed=32'h9E3779B1; mask='1;   // full mask = exact 5-tuple
-        wr_en=0; wr_index=0; wr_valid=0; wr_key=0; wr_lfid=0;
+        wr_en=0; wr_index=0; wr_valid=0; wr_key=0; wr_mask='1; wr_lfid=0;
         repeat (3) @(negedge clk); rst_n=1; @(negedge clk);
 
         // --- exact full 5-tuple ---
@@ -173,6 +181,40 @@ module tb_hash_classifier;
         // but a different dst port still misses (dst port is kept)
         lookup(32'hC000_0203, 32'hDEAD_BEEF, 16'd59999, 16'hAAAA, 8'd17);
         chk("masked dst-port differs miss", valid_o, 0);
+
+        // --- per-entry masks under that index mask (src address and src port do
+        // not pick the bucket). Entry X keys on everything, entry Y ignores the
+        // source, entry Z also ignores the low byte of the destination port. ---
+        begin
+            automatic logic [KB-1:0] emz = mask;
+            emz[8*32 +: 8] = 8'h00;
+            progm(mk_v4(32'hC000_020A, 32'hC000_0201, 16'd50010, 16'd49152, 8'd17), '1,   21);
+            progm(mk_v4(32'hC000_020B, 32'hC000_0201, 16'd50011, 16'd49152, 8'd17), mask, 22);
+            // Z: the index mask has to leave out what Z ignores, or Z's frames
+            // would land in other buckets -- narrow it, then program Z.
+            @(negedge clk); mask = emz; @(negedge clk);
+            progm(mk_v4(32'hC000_020C, 32'hC000_0201, 16'hC400, 16'd49152, 8'd17), emz,  23);
+            @(negedge clk);
+            mask = '1; mask[8*32+16 +: 16] = 16'h0000;
+            for (int i=4;i<8;i++) mask[i*32 +: 32] = 32'h0;
+            @(negedge clk);
+        end
+        lookup(32'hC000_020A, 32'hC000_0201, 16'd50010, 16'd49152, 8'd17);
+        chk("entry mask: X exact hit", valid_o, 1);  chk("entry mask: X lfid", lfid_o, 21);
+        lookup(32'hC000_020A, 32'hC000_02EE, 16'd50010, 16'd49152, 8'd17);
+        chk("entry mask: X keys on src ip although the index mask does not", valid_o, 0);
+        lookup(32'hC000_020A, 32'hC000_0201, 16'd50010, 16'd40000, 8'd17);
+        chk("entry mask: X keys on src port", valid_o, 0);
+        lookup(32'hC000_020B, 32'hDEAD_BEEF, 16'd50011, 16'h1234, 8'd17);
+        chk("entry mask: Y ignores the source", valid_o, 1);  chk("entry mask: Y lfid", lfid_o, 22);
+        lookup(32'hC000_020B, 32'hDEAD_BEEF, 16'd50012, 16'h1234, 8'd17);
+        chk("entry mask: Y keys on dst port", valid_o, 0);
+        // Z under its own (narrower) index mask
+        @(negedge clk); mask[8*32 +: 8] = 8'h00; @(negedge clk);
+        lookup(32'hC000_020C, 32'h0A00_0001, 16'hC4A7, 16'h1234, 8'd17);
+        chk("entry mask: Z ignores the dst port's low byte", valid_o, 1);  chk("entry mask: Z lfid", lfid_o, 23);
+        lookup(32'hC000_020C, 32'h0A00_0001, 16'hC5A7, 16'h1234, 8'd17);
+        chk("entry mask: Z keys on the dst port's high byte", valid_o, 0);
 
         // --- the fold is CRC-32, pinned to zlib values (not just self-consistent) ---
         @(negedge clk); mask = '1; @(negedge clk);
