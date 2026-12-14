@@ -972,11 +972,28 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
 - Bucketed BRAM hash table — **1 read + `WAYS` compares**, not a NUM_FLOWS-way
   parallel match, so it routes: assemble a **wide** key — 11 field-aligned 32-bit
   words covering the full IPv4/IPv6 5-tuple + VLAN + ethertype — from the parser's
-  canonical fields; AND a **global key mask**; fold to 32 bits with **CRC-32**;
+  canonical fields; AND the port's **index mask**; fold to 32 bits with **CRC-32**;
   bucket = `(k32 * (seed|1)) >> (32-log2 DEPTH)` (Dietzfelbinger multiply-shift);
-  read every way of `mem[bucket]`; hit = any way `valid && stored_key ==
-  masked_key` (FULL masked-key verify, so no misclassification — the hash only
-  picks the bucket).
+  read every way of `mem[bucket]`; hit = any way `valid && ((stored_key ^
+  frame_key) & entry_mask) == 0` (verify under the entry's own mask, so no
+  misclassification — the hash only picks the bucket).
+- **Masks.** Every entry stores its own 352-bit mask next to its key, so flows
+  differ in which fields they match (one ignores the VLAN tag, another the
+  source). The bucket has to be found before any entry is read, so it may depend
+  only on bits every entry of the port keys on: the index mask is the AND of
+  the port's entry masks (software computes it) and the unmasked frame key rides
+  along the pipeline for the verify. Software refuses two entries of one port
+  that a single frame could satisfy.
+- **One table per port.** There always was an instance per port, but all were
+  written alike, so a flow matched whichever port it arrived on. A commit now
+  names the ports that take the entry, and each port has its own index mask and
+  seed: a frame on the wrong port does not match, and one header may be
+  different flows on different ports. `pw_flowid_map` is per port the same way.
+  A flow received on several ports has an entry in each port's table; the
+  checkers are per port too, so its counts and latency merge correctly but its
+  sequence checks do not (each port sees gaps for the frames the other took).
+  The statistics snapshot can be taken for a subset of the ports to read each
+  port's share.
 - The fold only compresses the key to the multiplier's width, and the seed only
   scales it, so two keys with the same fold share a bucket for every seed. It
   was a plain XOR of the words until `05cf63b`: differences in two fields
@@ -989,7 +1006,8 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
   reduction-XOR trees, not a 352-step serial chain.
 - `WAYS` (entries per bucket, a power of two, default 1) is the knob for packing
   more flows in later: each way is one more entry RAM (the RAM is width-bound,
-  about 5 RAMB36 per way per port) and one more 352-bit comparator, read at the
+  10 RAMB36 per way per port with the entry mask: 20 tiles per classifier at
+  2 ways, measured) and one more 352-bit comparator, read at the
   same index in the same cycle, so the latency does not change; with `WAYS = 1`
   it is the direct-indexed table. `HASH_WAYS` is a board-top parameter next to
   `HASH_DEPTH`; the CSR window addresses `bucket * WAYS + way` and holds 128

@@ -116,7 +116,14 @@ flows:
   - id: 1                          # global_flow_id, unique
     name: "same-card-flow"         # optional
     tx_global_port: 0
-    rx_global_port: 1
+    rx_global_port: 1              # the port the flow is received on: a frame
+                                   # arriving on another port does not match.
+                                   # Or rx_global_ports: [1, 0] (up to 4, one
+                                   # card) for a flow that may arrive on several
+                                   # ports (ECMP / LAG): counts and latency are
+                                   # reported in total and per port, but lost /
+                                   # duplicate / out-of-order are not (the
+                                   # checker's sequence state is per port).
     logical_if_id: 1000            # optional metadata, no forwarding effect
 
     l2:
@@ -261,17 +268,26 @@ flows:
     match:                           # optional: narrow the RX match for masked
       udp_dst: 0xff00                # field-comparator matching. bitwise mask
       ipv4_dst: 0xffffff00           # (1 = bit must match); default full match.
+      vlan: 0                        # classify: header only -- the hash key also
+      udp_src: 0                     # carries VLAN id, source port and source
+      ipv4_src: 0                    # address. 0 = ignore the field, e.g. vlan: 0
+                                     # when a routed path changes or strips the
+                                     # tag (this also ignores whether a second
+                                     # tag is present), udp_src / ipv4_src: 0
+                                     # behind a source NAT. Partial masks work
+                                     # too (vlan is 12 bits). The masks are the
+                                     # flow's own: other flows keep matching
+                                     # these fields. Two flows of one RX port
+                                     # that a single frame could satisfy are
+                                     # refused at load. Refused on a classify:
+                                     # map flow (no effect there).
       ipv6_dst_prefix: 64            # classify:header (hash) only: narrow the
       ipv6_src_prefix: 0             # matched IPv6 dst/src to this prefix length
                                      # (0..128). Value is the flow's own ipv6
-                                     # addr; the hash key mask is per-card GLOBAL
-                                     # so distinct per-flow prefixes merge into
-                                     # one mask -- use a `forwards` rule (field
-                                     # classifier) for a private per-flow prefix.
-                                     # (classify: header uses an exact tuple, so
-                                     # the masks are advisory there.) Also lets a
-                                     # modifier rotate the unmatched bits.
-                                     # rotate the unmatched bits. mask 0 = ignore
+                                     # addr, and so is the prefix (each hash
+                                     # entry has its own mask). Also lets a
+                                     # modifier rotate the unmatched bits. mask
+                                     # 0 = ignore
                                      # that field. A modifier on a matched field
                                      # auto-relaxes its mask.
 
@@ -356,7 +372,8 @@ benefit. (Both inner and outer may be v4 or v6.)
 Constraints:
 
 - `id` unique.
-- `tx_global_port` and `rx_global_port` must exist.
+- `tx_global_port` and `rx_global_port` (or every entry of `rx_global_ports`,
+  all on one card; give one of the two keys) must exist.
 - `logical_if_id`, if set, must exist.
 - Exactly one of `ipv4` / `ipv6` must be set, at full feature parity:
   both emit DSCP/traffic-class, TTL/hop-limit, and address field modifiers
