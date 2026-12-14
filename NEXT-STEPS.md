@@ -219,10 +219,9 @@ Genuinely open / next:
    fallback of `firmware update --boot` has been run with a forced failure of
    the first re-enumeration, but not with a bridge window that is really too
    small.
-8. **Per-flow hash masks / per-port RX tables / `rx_global_ports`** are in RTL
-   and host software but not synthesized or run on hardware (CHANGELOG,
-   Unreleased). A flow on several ports has no sequence checks: the checkers
-   are per port. Sharing one checker between ports would fix that and is a
+8. **Per-flow hash masks / per-port RX tables / `rx_global_ports`** are built
+   and run on hardware (`6702742`, CHANGELOG Unreleased). A flow on several
+   ports has no sequence checks: the checkers are per port. Sharing one checker between ports would fix that and is a
    larger change (two ports can deliver in the same cycle).
 7. **`phase3-forward` through the daemon** is rejected on the user's rig
    because the comparator pool is shared with their punt rules; not looked into.

@@ -1006,8 +1006,8 @@ TEST_RX on `pw_flowid_map`. Actions are unchanged: `DROP`, `TEST_RX`,
   reduction-XOR trees, not a 352-step serial chain.
 - `WAYS` (entries per bucket, a power of two, default 1) is the knob for packing
   more flows in later: each way is one more entry RAM (the RAM is width-bound,
-  about 10 RAMB36 per way per port with the entry mask -- arithmetic from the
-  entry width, not measured) and one more 352-bit comparator, read at the
+  10 RAMB36 per way per port with the entry mask: 20 tiles per classifier at
+  2 ways, measured) and one more 352-bit comparator, read at the
   same index in the same cycle, so the latency does not change; with `WAYS = 1`
   it is the direct-indexed table. `HASH_WAYS` is a board-top parameter next to
   `HASH_DEPTH`; the CSR window addresses `bucket * WAYS + way` and holds 128

@@ -10,10 +10,43 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ### Added (RX classification: per-flow masks, per port, several RX ports)
 
-**Bitstream and host software change together.** Built as `6702742`
-(build_id `0x6b2048a9`): timing is met, post-route WNS +0.073 / WHS +0.010 ns
-(`1cf8288`: +0.247 / +0.010). LUT / block RAM figures and the hardware
-regression are not in yet.
+**Bitstream and host software change together. Measured and validated on
+hardware** as `6702742` (build_id `0x6b2048a9`, capabilities `0x1FAD`); same
+tool and flow as `1cf8288`, post-route, one run:
+
+| | `1cf8288` | `6702742` |
+|---|---:|---:|
+| total CLB LUT | 104,234 (64.06%) | 105,855 (65.05%) |
+| total FF | 87,507 | 89,326 |
+| block RAM tiles / DSP | 281 / 10 | 301 / 10 |
+| WNS / WHS | +0.247 / +0.010 ns | +0.073 / +0.010 ns |
+| `pw_hash_classifier`, each: LUT / FF / block RAM | 1,431 / 985 / 10 | 1,653 / 1,310 / 20 |
+| `pw_csr_full`: LUT / FF | 9,036 / 11,443 | 9,560 / 12,620 |
+
+Timing is met. The three worst paths are inside the XDMA IP (+0.073 ns); the
+worst path that touches a hash classifier is the per-port seed register to the
+entry RAM's address (+0.294 ns; `1cf8288` +0.752), the worst inside the module
++0.769 ns.
+
+On hardware (the two ports joined through a transparent bridge):
+
+- **Previous host software on the new bitstream:** 128-flow map and the
+  `classify: header` examples (24 / 4 / 3 / 128 flows) all tx = rx.
+- **Regression with the new host software:** 128-flow map `test start` tx = rx
+  on every flow, `flow stats`, 200 re-commits with 4 / 32 / 128 flows, 60
+  statistics clears -- no loss, duplicate or reordering.
+- **Per-flow masks:** three header flows on one port (`vlan: 0`;
+  `udp_src: 0, ipv4_src: 0`; none) all tx = rx.
+- **Per port:** the same header as two flows, one per direction, loads and both
+  run tx = rx; a flow whose `rx_global_port` names the wrong port receives 0 of
+  about 1.95 M frames (map and header).
+- **Several RX ports:** `rx_global_ports: [1, 0]` shows the total and a line per
+  port (1,953,278 on one, 0 on the other); after stop the shares add up to the
+  total in frames, bytes and samples; `test run` passes it without the sequence
+  check. The GUI shows the per-port lines, and its flow editor wrote a flow
+  with `rx` `1,0` and the three new masks to the card.
+- **New host software on the old bitstream (`1cf8288`):** `classify: header` is
+  refused with the reason, `classify: map` configurations run.
 
 - **`match:` masks for VLAN, source port and source address.** A
   `classify: header` flow can leave fields out of its RX key with
@@ -30,7 +63,7 @@ regression are not in yet.
   an entry is read, so only the fields ALL header flows of a port match pick
   it; flows that then differ only in a field another flow ignores share a
   bucket, and more than two of them are refused at load. The entry RAM doubles
-  in width (about +20 RAMB36 by arithmetic, not measured).
+  in width (+20 block RAM tiles, measured).
 - **RX classification is per port.** The flow-id map and the hash table had one
   instance per port, all written alike, so a flow was counted on whichever port
   its frames arrived. An entry is now written only to the port(s) of the flow's
@@ -66,7 +99,7 @@ regression are not in yet.
   ports). The GUI's YAML emit was exercised under node and the dashboard
   opened in a browser against the fake backend (a flow on two ports: the total,
   a line per port, `—` for the sequence counters, no console errors); the flow
-  editor's new fields were not opened in a browser.
+  editor's new fields were exercised on hardware (above).
 
 ### Fixed (`pktwyrm test run`: background flows)
 

@@ -242,7 +242,9 @@ if ! grep -qE '"enabled":[[:space:]]*true' <<<"$before"; then
     echo "[FAIL rollback setup] flow 1 not enabled before reload:"; echo "$before"; exit 1
 fi
 touch "$WORK/failflag"
-rb=$("$CLI" load "$CFG" --socket "$SOCK" 2>&1 || true)
+rb=$("$CLI" load "$CFG" --socket "$SOCK" 2>&1) && rbrc=0 || rbrc=$?
+[ "$rbrc" -ne 0 ] || { echo "[FAIL] a rejected load returned exit code 0"; exit 1; }
+echo "[ ok ] a rejected load returns a failing exit code ($rbrc)"
 if grep -q 'previous config still running' <<<"$rb"; then
     echo "[ ok ] config.load stage-fail rolled back"
 else
