@@ -29,11 +29,11 @@ enum {
     PWFPGA_REG_TIMESTAMP_LOW        = 0x0108,
     PWFPGA_REG_TIMESTAMP_HIGH       = 0x010c,
     PWFPGA_REG_ERROR_STATUS         = 0x0110,
-    /* RW (PWFPGA_CAP_RX_PER_PORT): bit p = merge port p's RX records into the
-     * statistics snapshot. All ones after reset; 0 is taken as all ones. */
-    PWFPGA_REG_STATS_PORTS          = 0x0114,
     PWFPGA_REG_IRQ_STATUS           = 0x0114,
     PWFPGA_REG_IRQ_MASK             = 0x0118,
+    /* RW (PWFPGA_CAP_RX_PER_PORT): bit p = merge port p's RX records into the
+     * statistics snapshot. All ones after reset; 0 is taken as all ones. */
+    PWFPGA_REG_STATS_PORTS          = 0x011c,
     /* Write PWFPGA_REBOOT_MAGIC to trigger ICAP IPROG: the FPGA reloads
      * its bitstream from flash (PCIe drops; host must re-enumerate). */
     PWFPGA_REG_REBOOT               = 0x0120,

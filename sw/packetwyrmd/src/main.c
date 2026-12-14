@@ -1217,7 +1217,15 @@ static struct json_object *flow_to_form_json(const struct pw_flow *f) {
     json_object_object_add(o, "id", json_object_new_int((int)f->id));
     json_object_object_add(o, "name", json_object_new_string(f->name));
     json_object_object_add(o, "tx", json_object_new_int(f->tx_global_port));
-    json_object_object_add(o, "rx", json_object_new_int(f->rx_global_port));
+    /* one RX port: the number; several: "1,0" (the form's rx field takes both) */
+    if (f->n_rx_ports > 1) {
+        char rb[40]; size_t n = 0; rb[0] = 0;
+        for (unsigned k = 0; k < f->n_rx_ports && k < PW_FLOW_RX_PORTS_MAX; k++)
+            n += (size_t)snprintf(rb + n, sizeof rb - n, "%s%u", k ? "," : "", (unsigned)f->rx_ports[k]);
+        json_object_object_add(o, "rx", json_object_new_string(rb));
+    } else {
+        json_object_object_add(o, "rx", json_object_new_int(f->rx_global_port));
+    }
     json_object_object_add(o, "src_mac", js_mac(f->l2.src_mac));
     json_object_object_add(o, "dst_mac", js_mac(f->l2.dst_mac));
     if (f->l2.vlan_set) json_object_object_add(o, "vlan", json_object_new_int(f->l2.vlan));
@@ -1284,6 +1292,18 @@ static struct json_object *flow_to_form_json(const struct pw_flow *f) {
         snprintf(hb, sizeof hb, "0x%x", f->match_ipv4_dst_mask);
         json_object_object_add(mt, "ipv4_dst", json_object_new_string(hb));
     } else json_object_object_add(mt, "ipv4_dst", json_object_new_string(""));
+    if (f->match_udp_src_mask != 0xFFFF) {
+        snprintf(hb, sizeof hb, "0x%x", f->match_udp_src_mask);
+        json_object_object_add(mt, "udp_src", json_object_new_string(hb));
+    } else json_object_object_add(mt, "udp_src", json_object_new_string(""));
+    if (f->match_ipv4_src_mask != 0xFFFFFFFFu) {
+        snprintf(hb, sizeof hb, "0x%x", f->match_ipv4_src_mask);
+        json_object_object_add(mt, "ipv4_src", json_object_new_string(hb));
+    } else json_object_object_add(mt, "ipv4_src", json_object_new_string(""));
+    if (f->match_vlan_mask != 0x0FFF) {
+        snprintf(hb, sizeof hb, "0x%x", f->match_vlan_mask);
+        json_object_object_add(mt, "vlan", json_object_new_string(hb));
+    } else json_object_object_add(mt, "vlan", json_object_new_string(""));
     if (f->match_ipv6_dst_set)
         json_object_object_add(mt, "ipv6_dst_prefix",
                                json_object_new_int(v6_prefix_len(f->match_ipv6_dst_mask)));
@@ -1592,6 +1612,12 @@ static struct json_object *build_flows(const struct pw_config *cfg,
         json_object_object_add(fl, "name",          json_object_new_string(f->name));
         json_object_object_add(fl, "tx_global_port",json_object_new_int(f->tx_global_port));
         json_object_object_add(fl, "rx_global_port",json_object_new_int(f->rx_global_port));
+        {   /* every RX port (one entry unless rx_global_ports lists several) */
+            struct json_object *rl = json_object_new_array();
+            for (unsigned k = 0; k < (f->n_rx_ports ? f->n_rx_ports : 1) && k < PW_FLOW_RX_PORTS_MAX; k++)
+                json_object_array_add(rl, json_object_new_int(f->n_rx_ports ? f->rx_ports[k] : f->rx_global_port));
+            json_object_object_add(fl, "rx_global_ports", rl);
+        }
         json_object_object_add(fl, "tx_card_id",    json_object_new_int(m->tx_card_id));
         json_object_object_add(fl, "rx_card_id",    json_object_new_int(m->rx_card_id));
         /* Latency is available for BOTH same-card (counter-direct) and cross-card
@@ -1882,6 +1908,47 @@ static struct json_object *build_flow_stats(const struct pw_config *cfg,
     /* Trigger one snapshot per card so the counters are consistent
      * across the report. Cheap on the fake backend; the real BAR
      * backend writes the stats_snapshot_trigger CSR. */
+    /* Flows received on several ports: first take one snapshot per port (the
+     * card merges only the selected ports' RX records) and keep each port's
+     * share; the snapshot of all ports comes last, so everything below reads
+     * the merged records as before. The per-port shares are therefore a little
+     * older than the totals while traffic runs, and equal to them once stopped. */
+    struct pw_flow_stats (*pp)[4] = calloc(prog->n_flow_meta ? prog->n_flow_meta : 1, sizeof *pp);
+    bool *pp_ok = calloc(prog->n_flow_meta ? prog->n_flow_meta : 1, sizeof *pp_ok);
+    for (size_t ci = 0; pp && pp_ok && ci < cfg->n_cards && ci < MAX_CARDS; ci++) {
+        const struct pw_card_backend_ops *ops = cards[ci].backend.ops;
+        struct pw_card_info inf;
+        uint8_t want = 0;
+        for (size_t i = 0; i < prog->n_flow_meta; i++) {
+            const struct pw_flow_meta *m = &prog->flow_meta[i];
+            if (m->rx_slot_valid && m->n_rx_ports > 1 && m->rx_card_id == cfg->cards[ci].id)
+                want |= m->rx_port_mask;
+        }
+        if (!want || !cards[ci].open || !ops->write32 || !ops->stats_snapshot ||
+            !ops->flow_stats_read || !ops->card_info ||
+            ops->card_info(cards[ci].backend.ctx, &inf) != PW_OK ||
+            !(inf.capabilities & PWFPGA_CAP_RX_PER_PORT))
+            continue;
+        for (unsigned p = 0; p < 4; p++) {
+            if (!(want & (1u << p))) continue;
+            bool ok = ops->write32(cards[ci].backend.ctx, PWFPGA_REG_STATS_PORTS, 1u << p) == PW_OK &&
+                      ops->stats_snapshot(cards[ci].backend.ctx) == PW_OK;
+            for (size_t i = 0; i < prog->n_flow_meta; i++) {
+                const struct pw_flow_meta *m = &prog->flow_meta[i];
+                if (!m->rx_slot_valid || m->n_rx_ports <= 1 || m->rx_card_id != cfg->cards[ci].id ||
+                    !(m->rx_port_mask & (1u << p)))
+                    continue;
+                for (unsigned k = 0; k < m->n_rx_ports && k < 4; k++)
+                    if (m->rx_local_ports[k] == p) {
+                        bool rd = ok && ops->flow_stats_read(cards[ci].backend.ctx,
+                                                             m->rx_local_flow_id, &pp[i][k]) == PW_OK;
+                        if (k == 0) pp_ok[i] = rd; else pp_ok[i] = pp_ok[i] && rd;
+                    }
+            }
+        }
+        (void)ops->write32(cards[ci].backend.ctx, PWFPGA_REG_STATS_PORTS, 0u);   /* all ports again */
+    }
+
     bool snap_ok[MAX_CARDS];
     for (size_t ci = 0; ci < cfg->n_cards && ci < MAX_CARDS; ci++) {
         snap_ok[ci] = true;
@@ -1967,7 +2034,45 @@ static struct json_object *build_flow_stats(const struct pw_config *cfg,
             json_object_object_add(f, "tx_global_port", json_object_new_int(txgp));
             json_object_object_add(f, "rx_global_port", json_object_new_int(rxgp));
             json_object_object_add(f, "tx_port", json_object_new_string(txl));
-            json_object_object_add(f, "rx_port", json_object_new_string(rxl));
+            /* several RX ports: "card0.p0+card0.p1" */
+            if (m->n_rx_ports > 1) {
+                char all[4 * (PW_NAME_MAX * 2 + 3)]; size_t n = 0; all[0] = 0;
+                for (unsigned k = 0; k < m->n_rx_ports && k < 4; k++) {
+                    port_label(cfg, m->rx_global_ports[k], rxl, sizeof rxl);
+                    n += (size_t)snprintf(all + n, sizeof all - n, "%s%s", k ? "+" : "", rxl);
+                    if (n >= sizeof all) break;
+                }
+                json_object_object_add(f, "rx_port", json_object_new_string(all));
+            } else {
+                json_object_object_add(f, "rx_port", json_object_new_string(rxl));
+            }
+        }
+        /* The RX checker keeps its sequence state per port. A flow received on
+         * several ports sees a gap on each for every frame the other took, so
+         * lost / duplicate / out_of_order / seq_gap / last_seq do not describe
+         * the flow; rx counts, bytes and latency do. */
+        json_object_object_add(f, "seq_checks_valid", json_object_new_boolean(m->n_rx_ports <= 1));
+        if (m->n_rx_ports > 1 && pp && pp_ok) {
+            struct json_object *pa = json_object_new_array();
+            for (unsigned k = 0; k < m->n_rx_ports && k < 4; k++) {
+                const struct pw_flow_stats *ps = &pp[i][k];
+                struct json_object *po = json_object_new_object();
+                char lbl[PW_NAME_MAX * 2 + 2];
+                port_label(cfg, m->rx_global_ports[k], lbl, sizeof lbl);
+                json_object_object_add(po, "global_port", json_object_new_int(m->rx_global_ports[k]));
+                json_object_object_add(po, "port", json_object_new_string(lbl));
+                json_object_object_add(po, "read_ok", json_object_new_boolean(pp_ok[i]));
+                json_object_object_add(po, "rx_frames", json_object_new_int64((int64_t)ps->rx_frames));
+                json_object_object_add(po, "rx_bytes",  json_object_new_int64((int64_t)ps->rx_bytes));
+                json_object_object_add(po, "sample_count", json_object_new_int64((int64_t)ps->sample_count));
+                json_object_object_add(po, "min_latency",
+                    json_object_new_int64(ps->sample_count ? (int64_t)(uint32_t)ps->min_latency : 0));
+                json_object_object_add(po, "max_latency", json_object_new_int64((int64_t)(uint32_t)ps->max_latency));
+                json_object_object_add(po, "avg_latency",
+                    json_object_new_int64(ps->sample_count ? (int64_t)(ps->sum_latency / ps->sample_count) : 0));
+                json_object_array_add(pa, po);
+            }
+            json_object_object_add(f, "rx_ports", pa);
         }
         json_object_object_add(f, "enabled",
             json_object_new_boolean(flow_enabled(prog, m->global_flow_id)));
@@ -2030,6 +2135,7 @@ static struct json_object *build_flow_stats(const struct pw_config *cfg,
         json_object_array_add(arr, f);
     }
     json_object_object_add(r, "flows", arr);
+    free(pp); free(pp_ok);
     return r;
 }
 

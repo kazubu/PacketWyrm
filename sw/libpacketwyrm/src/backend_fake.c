@@ -60,6 +60,11 @@ struct fake_ctx {
     struct fake_slow_fifo tx_inject; /* host -> FPGA */
 
     struct pw_fake_wr_counts wr;     /* per-window CSR write counts (test hook) */
+    /* RX per port: the ports each checker slot's classifier entries name, and
+     * the ports the next snapshot merges (0 = all). The traffic model splits a
+     * flow's RX evenly over its ports, the remainder to the lowest. */
+    uint8_t  rx_ports[FAKE_NUM_FLOWS];
+    uint8_t  stats_ports;
     int      fail_armed;             /* test hook: next flow_commit fails once */
     int      flag_was_present;       /* test hook: prior PW_FAKE_FAIL_FLAG state */
 };
@@ -157,6 +162,10 @@ static pw_status fake_write32(void *vctx, uint32_t off, uint32_t v) {
             memset(c->flow_stats, 0, sizeof(c->flow_stats));
         }
         return PW_OK;
+    case PWFPGA_REG_STATS_PORTS:
+        c->stats_ports = (uint8_t)(v & ((1u << PW_PORTS_PER_CARD) - 1u));
+        if (c->stats_ports == (1u << PW_PORTS_PER_CARD) - 1u) c->stats_ports = 0;
+        return PW_OK;
     case PWFPGA_REG_ERROR_STATUS:
     case PWFPGA_REG_IRQ_STATUS:
         /* W1C; nothing sticky in fake model */
@@ -173,6 +182,20 @@ static pw_status fake_write32(void *vctx, uint32_t off, uint32_t v) {
     /* Record writes to the classification windows so daemon-programming tests
      * can assert each table was actually programmed (otherwise the fake just
      * swallows them and a forgotten/misaddressed window goes unnoticed). */
+    /* Which ports a slot is received on: from the flow-id map / hash entry words
+     * (programming invalidates map entry 0 first -- forget everything then). */
+    {
+        bool is_map  = off >= PWFPGA_WIN_FLOWID_MAP && off < PWFPGA_WIN_FLOWID_MAP + 0x400u;
+        bool is_hctl = off >= PWFPGA_WIN_FC_HASH && off < PWFPGA_WIN_END &&
+                       ((off - PWFPGA_WIN_FC_HASH) & 0x3Fu) == 0x2Cu;
+        if (off == PWFPGA_WIN_FLOWID_MAP && v == 0) memset(c->rx_ports, 0, sizeof(c->rx_ports));
+        if ((is_map || is_hctl) && (v & (1u << 31))) {
+            uint32_t lfid = v & 0xFFFFu;
+            uint8_t  pm   = (uint8_t)((v >> 24) & 0xFu);
+            if (pm == 0) pm = (uint8_t)((1u << PW_PORTS_PER_CARD) - 1u);
+            if (lfid < FAKE_NUM_FLOWS) c->rx_ports[lfid] |= pm;
+        }
+    }
     if      (off >= PWFPGA_WIN_FLOWID_MAP && off < PWFPGA_WIN_FLOWID_MAP + 0x400u) c->wr.flowid_map++;
     else if (off >= PWFPGA_WIN_FC_CMP     && off < PWFPGA_WIN_FC_UDF)              c->wr.fc_cmp++;
     else if (off >= PWFPGA_WIN_FC_UDF     && off < PWFPGA_WIN_FC_RULE)             c->wr.fc_udf++;
@@ -240,6 +263,27 @@ static pw_status fake_flow_commit(void *vctx) {
 
 static pw_status fake_stats_snapshot(void *vctx) {
     struct fake_ctx *c = vctx;
+    /* A snapshot of some of the ports: no time passes, and each slot shows the
+     * selected ports' share of its RX. */
+    if (c->stats_ports) {
+        memcpy(c->flow_stats_snapshot, c->flow_stats, sizeof(c->flow_stats));
+        for (size_t i = 0; i < FAKE_NUM_FLOWS; i++) {
+            struct pw_flow_stats *s = &c->flow_stats_snapshot[i];
+            uint8_t fm = c->rx_ports[i] ? c->rx_ports[i] : (uint8_t)((1u << PW_PORTS_PER_CARD) - 1u);
+            unsigned n = 0, lowest = 0; bool have_low = false;
+            uint64_t frames = 0, bytes = 0;
+            for (unsigned p = 0; p < PW_PORTS_PER_CARD; p++)
+                if (fm & (1u << p)) { if (!have_low) { lowest = p; have_low = true; } n++; }
+            for (unsigned p = 0; p < PW_PORTS_PER_CARD && n; p++) {
+                if (!(fm & c->stats_ports & (1u << p))) continue;
+                frames += s->rx_frames / n + (p == lowest ? s->rx_frames % n : 0);
+                bytes  += s->rx_bytes  / n + (p == lowest ? s->rx_bytes  % n : 0);
+            }
+            s->rx_frames = frames; s->rx_bytes = bytes;
+            s->last_sequence = frames;
+        }
+        return PW_OK;
+    }
     for (size_t i = 0; i < FAKE_NUM_FLOWS; i++) {
         const struct pwfpga_flow_config *f = &c->flow[i];
         if (!f->enable || !f->tx_enable) continue;

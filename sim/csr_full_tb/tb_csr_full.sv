@@ -585,12 +585,12 @@ module tb_csr_full;
             check_eq("per-port mask: port 0 word 2 kept", hash_mask_w[64 +: 32], 32'h2222_2222);
             // statistics port select: all after reset, 0 means all
             check_eq("stats ports after reset", stats_ports, (1 << NUM_PORTS) - 1);
-            axi_write(20'h0114, 32'h2);
+            axi_write(20'h011C, 32'h2);
             repeat (2) @(posedge clk);
             check_eq("stats ports = port 1", stats_ports, 2);
-            axi_read(20'h0114, rd);
+            axi_read(20'h011C, rd);
             check_eq("stats ports reads back", rd, 2);
-            axi_write(20'h0114, 32'h0);
+            axi_write(20'h011C, 32'h0);
             repeat (2) @(posedge clk);
             check_eq("stats ports 0 -> all", stats_ports, (1 << NUM_PORTS) - 1);
         end

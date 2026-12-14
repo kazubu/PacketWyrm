@@ -91,7 +91,9 @@ function renderFlowList() {
   });
 }
 
-function field(label, obj, key, type = "text", opts = null) {
+// `ckey` names the validator when it is not the model key (match.vlan is a
+// mask, l2 vlan a tag).
+function field(label, obj, key, type = "text", opts = null, ckey = key) {
   let input;
   if (type === "select") {
     input = el("select", {});
@@ -105,10 +107,10 @@ function field(label, obj, key, type = "text", opts = null) {
     let v = type === "checkbox" ? e.target.checked : e.target.value;
     if (type === "number") v = v === "" ? "" : Number(v);
     obj[key] = v;   // mutate the STAGED working copy (committed only on "Apply edit")
-    if (type !== "checkbox" && type !== "select") input.classList.toggle("invalid", !!fieldError(key, v));
+    if (type !== "checkbox" && type !== "select") input.classList.toggle("invalid", !!fieldError(ckey, v));
     refreshRows();
   });
-  if (type !== "checkbox" && type !== "select") input.classList.toggle("invalid", !!fieldError(key, obj[key]));
+  if (type !== "checkbox" && type !== "select") input.classList.toggle("invalid", !!fieldError(ckey, obj[key]));
   if (type === "checkbox") return el("div", { class: "chk" }, [input, el("span", { text: label })]);
   return el("div", {}, [el("label", { text: label }), input]);
 }
@@ -118,7 +120,7 @@ function buildFlowEditor(box, f) {
   const w = workingFor(f);
   box.append(el("div", { class: "grid" }, [
     field("id (int)", w, "id", "number"), field("name", w, "name"),
-    field("tx port", w, "tx", "number"), field("rx port", w, "rx", "number"),
+    field("tx port", w, "tx", "number"), field("rx port(s), e.g. 1 or 1,0", w, "rx"),
     field("src MAC", w, "src_mac"), field("dst MAC", w, "dst_mac"),
     field("vlan (blank=none)", w, "vlan", "number"),
     field("ethertype (eth tmpl, blank=auto)", w, "ethertype"),
@@ -147,10 +149,13 @@ function buildFlowEditor(box, f) {
     return d;
   };
   box.append(det("match — partial-field classifier masks (classify: header)", [
-    el("p", { class: "muted", text: "Blank = exact match. Masks are hex (e.g. 0xff00); prefixes are lengths." }),
+    el("p", { class: "muted", text: "Blank = exact match. Masks are hex (e.g. 0xff00), 0 = ignore the field; prefixes are lengths. The masks are this flow's own. udp_src / ipv4_src / vlan need classify: header (vlan: 0 for a path that changes or strips the tag)." }),
     el("div", { class: "grid" }, [
       field("udp_dst mask", w.match, "udp_dst"),
       field("ipv4_dst mask", w.match, "ipv4_dst"),
+      field("udp_src mask", w.match, "udp_src"),
+      field("ipv4_src mask", w.match, "ipv4_src"),
+      field("vlan mask", w.match, "vlan", "text", null, "match_vlan"),
       field("ipv6_dst_prefix", w.match, "ipv6_dst_prefix", "number"),
       field("ipv6_src_prefix", w.match, "ipv6_src_prefix", "number"),
     ])]));

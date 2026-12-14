@@ -270,7 +270,7 @@ module pw_csr_full #(
     localparam logic [15:0] REG_ERROR_STATUS   = 16'h0110;
     // RW (PW_CAP_RX_PER_PORT): [NUM_PORTS-1:0] ports whose RX records the
     // statistics snapshot merges. All ones after reset; 0 is taken as all ones.
-    localparam logic [15:0] REG_STATS_PORTS    = 16'h0114;
+    localparam logic [15:0] REG_STATS_PORTS    = 16'h011C;
     localparam logic [15:0] REG_SYSMON_TEMP    = 16'h0124;   // R: [15:0] on-chip temp ADC code (meas in [15:4])
     localparam logic [15:0] REG_SYSMON_SUPPLY  = 16'h0128;   // R: [15:0] VCCINT code, [31:16] VCCAUX code
     localparam logic [15:0] REG_REBOOT         = 16'h0120;   // write magic -> ICAP IPROG

@@ -185,6 +185,38 @@ if [ "$rcbg" -eq 0 ] && grep -q 'tx-only' <<<"$outbg" && grep -q 'PASS: 1 measur
 else
     echo "[FAIL test run background] exit $rcbg, output:"; echo "$outbg"; exit 1
 fi
+# A flow received on two ports: flow stats shows the total and each port's
+# share, without the sequence counters; test run passes it on arrival.
+CFGMP=$WORK/pwmp.yaml
+sed -e 's/^    rx_global_port: 1$/    rx_global_ports: [1, 0]/' "$CFG" > "$CFGMP"
+grep -q 'rx_global_ports' "$CFGMP" || { echo "[FAIL multi-port] could not rewrite the config"; exit 1; }
+check "config.load two RX ports" 'Deployed to .* flows' "$CLI" load "$CFGMP" --socket "$SOCK"
+"$CLI" test start --socket "$SOCK" >/dev/null 2>&1
+"$CLI" flow stats --socket "$SOCK" >/dev/null 2>&1
+"$CLI" test stop --socket "$SOCK" >/dev/null 2>&1
+jmp=$("$CLI" rpc flow.stats --socket "$SOCK" 2>&1)
+if python3 - "$jmp" <<'PY'
+import json, sys
+f = json.loads(sys.argv[1])["flows"][0]
+ports = f["rx_ports"]
+assert f["seq_checks_valid"] is False, f
+assert len(ports) == 2 and "+" in f["rx_port"], f
+assert f["rx_frames"] > 0 and sum(p["rx_frames"] for p in ports) == f["rx_frames"], f
+assert all(p["rx_frames"] > 0 for p in ports), f
+PY
+then echo "[ ok ] flow.stats: two RX ports, shares add up to the total"
+else echo "[FAIL multi-port] flow.stats: $jmp"; exit 1; fi
+omp=$("$CLI" flow stats --socket "$SOCK" 2>&1)
+if [ "$(grep -c '  rx ' <<<"$omp")" -eq 2 ]; then
+    echo "[ ok ] flow stats lists each RX port"
+else
+    echo "[FAIL multi-port] flow stats output:"; echo "$omp"; exit 1
+fi
+if "$CLI" test run --duration 300ms --socket "$SOCK" 2>&1 | grep -q 'several rx ports'; then
+    echo "[ ok ] test run passes a multi-port flow without the sequence check"
+else
+    echo "[FAIL multi-port] test run"; exit 1
+fi
 check "config.load back"   'Deployed to .* flows' "$CLI" load "$CFG" --socket "$SOCK"
 
 # A topology-different config (different card count) must be refused.

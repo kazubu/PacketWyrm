@@ -1197,9 +1197,14 @@ static int cmd_test_run(int argc, char **argv) {
                           json_object_get_boolean(v);
         bool is_measured = !background && has_rx &&
                            json_object_object_get_ex(f, "rx_card_id", &v);
+        /* Received on several ports: the checker's sequence state is per port,
+         * so lost / dup / ooo say nothing; such a flow passes when it arrives. */
+        bool seq_ok = !json_object_object_get_ex(f, "seq_checks_valid", &v) ||
+                      json_object_get_boolean(v);
         const char *verdict;
         if (!is_measured)                         verdict = "-- (tx-only)";
         else if (rx == 0)                         { verdict = "FAIL (no rx)"; failed++; measured++; }
+        else if (!seq_ok)                         { verdict = "PASS (several rx ports: no sequence check)"; measured++; }
         else if (lost || dup || ooo)              { verdict = "FAIL";         failed++; measured++; }
         else                                      { verdict = "PASS";                    measured++; }
         if (!raw)
@@ -1690,6 +1695,10 @@ int main(int argc, char **argv) {
                             GETI("avg_latency", avg);
                             GETI("sample_count", samp);
                             GETB("latency_valid", lv);
+                            /* a flow received on several ports: the sequence
+                             * checks do not apply, and each port's share follows */
+                            bool seq_ok = true;
+                            GETB("seq_checks_valid", seq_ok);
                             #undef GETI
                             #undef GETB
                             #undef GETS
@@ -1709,12 +1718,46 @@ int main(int argc, char **argv) {
                                 snprintf(ans, sizeof ans, "-");
                                 snprintf(xns, sizeof xns, "-");
                             }
-                            printf("%-4ld %-19s %10ld %10ld %8ld %8ld %8ld %10s %10s %10s %s\n",
+                            char ls[24], ds[24], rs[24];
+                            if (seq_ok) {
+                                snprintf(ls, sizeof ls, "%ld", (long)lost);
+                                snprintf(ds, sizeof ds, "%ld", (long)dup);
+                                snprintf(rs, sizeof rs, "%ld", (long)reord);
+                            } else {
+                                snprintf(ls, sizeof ls, "-"); snprintf(ds, sizeof ds, "-"); snprintf(rs, sizeof rs, "-");
+                            }
+                            printf("%-4ld %-19s %10ld %10ld %8s %8s %8s %10s %10s %10s %s\n",
                                    (long)fid, path,
                                    (long)tx, (long)rx,
-                                   (long)lost, (long)dup, (long)reord,
+                                   ls, ds, rs,
                                    mns, ans, xns,
                                    lv ? "yes" : "no");
+                            struct json_object *pa = NULL;
+                            if (json_object_object_get_ex(f, "rx_ports", &pa) &&
+                                json_object_get_type(pa) == json_type_array) {
+                                size_t np = json_object_array_length(pa);
+                                for (size_t k = 0; k < np; k++) {
+                                    struct json_object *po = json_object_array_get_idx(pa, k), *pv;
+                                    const char *pn = "?"; int64_t prx = 0, pmn = 0, pav = 0, pmx = 0, psm = 0;
+                                    if (json_object_object_get_ex(po, "port", &pv)) pn = json_object_get_string(pv);
+                                    if (json_object_object_get_ex(po, "rx_frames", &pv)) prx = json_object_get_int64(pv);
+                                    if (json_object_object_get_ex(po, "min_latency", &pv)) pmn = json_object_get_int64(pv);
+                                    if (json_object_object_get_ex(po, "avg_latency", &pv)) pav = json_object_get_int64(pv);
+                                    if (json_object_object_get_ex(po, "max_latency", &pv)) pmx = json_object_get_int64(pv);
+                                    if (json_object_object_get_ex(po, "sample_count", &pv)) psm = json_object_get_int64(pv);
+                                    char sub[PW_NAME_MAX * 2 + 8];
+                                    snprintf(sub, sizeof sub, "  rx %s", pn);
+                                    if (lv && psm > 0)
+                                        printf("%-4s %-19s %10s %10ld %8s %8s %8s %10ld %10ld %10ld\n",
+                                               "", sub, "", (long)prx, "", "", "",
+                                               (long)pw_ticks_to_ns((unsigned long long)pmn),
+                                               (long)pw_ticks_to_ns((unsigned long long)pav),
+                                               (long)pw_ticks_to_ns((unsigned long long)pmx));
+                                    else
+                                        printf("%-4s %-19s %10s %10ld %8s %8s %8s %10s %10s %10s\n",
+                                               "", sub, "", (long)prx, "", "", "", "-", "-", "-");
+                                }
+                            }
                         }
                         json_object_put(root);
                     }

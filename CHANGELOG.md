@@ -8,20 +8,63 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
-### Added (`match:` masks for VLAN, source port and source address)
+### Added (RX classification: per-flow masks, per port, several RX ports)
 
-- A `classify: header` flow can leave fields out of its RX key with
+**Bitstream and host software change together. Not synthesized and not on
+hardware yet** -- no LUT, block RAM or timing figure exists for it.
+
+- **`match:` masks for VLAN, source port and source address.** A
+  `classify: header` flow can leave fields out of its RX key with
   `match: { vlan: <mask>, udp_src: <mask>, ipv4_src: <mask> }`, next to the
   existing `udp_dst` / `ipv4_dst` / IPv6 prefixes (1 = bit must match, 0 =
   ignored). `vlan: 0` lets a header-classified flow be recognised after a routed
   path that changes or strips the tag; before, the key always carried the
-  sender's VLAN id, so only `classify: map` worked there.
-- Host software only: the hash classifier already masks its key with one mask
-  per card. So a mask applies to every header-classified flow received on that
-  card, and flows that differ only in an ignored field are refused at load. The
-  three new masks are refused on a `classify: map` flow, where they would do
-  nothing. Unit test `header_classify_match_fields`. **Not run on hardware
-  yet.**
+  sender's VLAN id, so only `classify: map` worked there. Refused on a
+  `classify: map` flow, where they would do nothing.
+- **The masks are per flow.** Every hash table entry stores its own key mask
+  and hits when (frame key ^ stored key) & mask == 0. Before, one mask per card
+  applied to every header-classified flow, so one flow's `match:` or modifier
+  took the field away from all of them. The bucket still has to be found before
+  an entry is read, so only the fields ALL header flows of a port match pick
+  it; flows that then differ only in a field another flow ignores share a
+  bucket, and more than two of them are refused at load. The entry RAM doubles
+  in width (about +20 RAMB36 by arithmetic, not measured).
+- **RX classification is per port.** The flow-id map and the hash table had one
+  instance per port, all written alike, so a flow was counted on whichever port
+  its frames arrived. An entry is now written only to the port(s) of the flow's
+  `rx_global_port`: a frame on another port does not match (and shows as loss),
+  and the same header may be different flows on different ports. Each port has
+  its own hash index mask and seed.
+- **`rx_global_ports: [..]`** lists several RX ports of one card for a flow
+  that may arrive on any of them (ECMP / LAG). `flow.stats` reports the totals
+  as before plus `rx_ports` with each port's frames, bytes and latency, and
+  `pktwyrm flow stats` prints a line per port. The RX checker keeps its sequence
+  state per port, so for such a flow lost / duplicate / out-of-order are not
+  meaningful (`seq_checks_valid: false`, shown as `-`; `test run` passes it when
+  it arrives). The per-port figures are read from snapshots taken just before
+  the total's.
+- **Web GUI.** The flow editor's rx field takes one port or a list (`1,0` ->
+  `rx_global_ports`), and the match section has the three new masks. The
+  dashboard's flow table adds a line per RX port under a flow received on
+  several, shows `—` for its lost / dup / reorder and keeps those counters out
+  of the health verdict, the totals and the event log. `flows` reports
+  `rx_global_ports`.
+- Registers: entry mask staging at `0x2F40`, per-port index mask + seed at
+  `0x2C00`, port bits `[27:24]` in the map / hash entry words, statistics port
+  select at `0x011C`; capabilities `HASH_EMASK` (bit 11) and `RX_PER_PORT`
+  (bit 12), `0x1FAD` in all. Software from before the change keeps working on
+  the new bitstream (an entry without a staged mask takes the index mask, an
+  entry without port bits goes to every port). The new host software programs
+  `classify: map` flows on an older bitstream as before and refuses
+  `classify: header` flows there.
+- Tests: `sim_hclass` (entry masks), `sim_dpa` (an entry on one port only, the
+  same key on two ports, a flow on both ports with each port's share),
+  `tb_csr_full` (staging, port bits, per-port mask / seed, port select), unit
+  tests `header_classify_match_fields` and `rx_per_port`, e2e (a flow on two
+  ports). The GUI's YAML emit was exercised under node and the dashboard
+  opened in a browser against the fake backend (a flow on two ports: the total,
+  a line per port, `—` for the sequence counters, no console errors); the flow
+  editor's new fields were not opened in a browser.
 
 ### Fixed (`pktwyrm test run`: background flows)
 

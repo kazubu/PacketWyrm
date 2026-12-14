@@ -67,6 +67,11 @@ field bit definitions are owned by the `fpga/as02mc04/` sources and the matching
 0x0110  error_status           W1C   sticky error bits
 0x0114  irq_status             W1C   sticky interrupt sources (future)
 0x0118  irq_mask               RW    interrupt mask (future)
+0x011c  stats_ports            RW    CAP_RX_PER_PORT: bit p = merge port p's RX
+                                     records into the statistics snapshot. All
+                                     ones after reset; 0 is taken as all ones.
+                                     The host selects one port, triggers a
+                                     snapshot and reads a flow's share on it.
 0x0124  sysmon_temp            R     on-chip SYSMONE4 die-temperature ADC code
                                      ([15:4]); PWFPGA_SYSMON_TEMP_C() -> °C
 0x0128  sysmon_supply          R     [15:0] VCCINT code, [31:16] VCCAUX code;
@@ -174,7 +179,10 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
 # Fixed-size windows and the commit / trigger registers (low 64 KB).
 0x0400..0x07ff  flowid_map_window         (TEST_RX flow-id -> checker slot;
                                            entry[flow_id] at +flow_id*4,
-                                           data {[31]valid,[15:0]local_flow_id})
+                                           data {[31]valid,[27:24]ports,
+                                           [15:0]local_flow_id}; ports = the
+                                           ports whose map takes the entry, 0 =
+                                           all (CAP_RX_PER_PORT))
 # Unified field+UDF classifier (pw_field_classifier; legacy classifier retired).
 # 16 B/entry, last sub-word commits. care bit i = field comparator i; UDF
 # comparator j = bit NCMP+j. rule word0 = {[13:0]care,[16:14]action,
@@ -184,17 +192,26 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
 0x2100..0x21ff  fc_udf_window     NUDF(2) UDF comparators: offset@+0 (inner-frame
                                   relative), mask@+4, value@+8 (commit).
 0x2200..0x25ff  fc_rule_window    NRULE(32) rules: word0@+0, lfid@+4, lif@+8 (commit)
-# Hash exact table (pw_hash_classifier): header-keyed high-count TEST_RX. Bucket
-# = multiply-shift hash of an 11-word (masked) key {l3_dst,l3_src,l4_dst,l4_src,
-# vlan,ethertype,proto}; full-key verify on read. A global key mask is ANDed in
-# before hash + verify (mask out randomized/unwanted bits). The key is folded to
+# Hash exact table (pw_hash_classifier), one per port: header-keyed high-count
+# TEST_RX. Bucket = multiply-shift hash of an 11-word key {l3_dst,l3_src,l4_dst,
+# l4_src,vlan,ethertype,proto} under the port's INDEX mask; an entry hits when
+# (frame key ^ stored key) & the ENTRY's own mask == 0 (CAP_HASH_EMASK). The
+# index mask must be a subset of every entry mask on the port -- SW sets it to
+# their AND. The key is folded to
 # 32 bits with CRC-32 (zlib crc32 over the words as little-endian bytes), then
 # bucket = (fold * (seed|1)) >> (32 - log2 buckets). SW finds a seed that puts at
 # most HASH_WAYS keys in a bucket and writes each entry's slot. The geometry
 # (buckets, entries per bucket, fold) is readable at 0x0028; SW refuses to
 # program entries into a bitstream that reports another one.
-0x2f00..0x2f2b  hash_key_mask     RW    11 words: global key mask (word w @+w*4)
-0x2ffc          hash_seed         RW    hash multiplier seed (odd-forced in HW)
+0x2c00..0x2cff  hash_port         RW    CAP_RX_PER_PORT: 64 B per port; index
+                                        mask word w @+w*4 (w=0..10), seed @+0x2C
+0x2f00..0x2f2b  hash_key_mask     RW    11 words: index mask of EVERY port
+                                        (word w @+w*4); also the mask of an
+                                        entry committed without its own
+0x2f40..0x2f6b  hash_entry_mask   W     CAP_HASH_EMASK: 11 words, the mask of
+                                        the NEXT entry committed (used once)
+0x2ffc          hash_seed         RW    hash multiplier seed of EVERY port
+                                        (odd-forced in HW)
 0x9ffc          flow_commit       W     write 1: commit the staged flow table
 0xfff4          dp_reset          W     write 1: data-plane soft reset
 0xfff8          stats_clear       W     write 1: clear RX checker counters
@@ -211,8 +228,10 @@ silkscreen before wiring. (Authoritative pin LOCs: fpga/as02mc04/xdc/gpio_phase3
                                           @+0x100 (128 B each)
 0x8_0000..0x9_ffff  hash_table            64 B/slot, up to 2048 slots: key word
                                           w @+w*4 (w=0..10), control
-                                          {[31]valid,[lfw-1:0]lfid} @+0x2C
-                                          (commit). slot = bucket * HASH_WAYS +
+                                          {[31]valid,[27:24]ports,[lfw-1:0]lfid}
+                                          @+0x2C (commit; ports = the ports
+                                          whose table takes the entry, 0 = all).
+                                          slot = bucket * HASH_WAYS +
                                           way; today HASH_DEPTH(512) buckets x
                                           HASH_WAYS(2).
 ```
@@ -249,9 +268,11 @@ The former SLOW_RX/TX placeholders (0x8000 / 0x9000) were reclaimed.
 |   8 | CAP_HASH_GEOM         | hash table folds with CRC-32 and reports its geometry at 0x0028 |
 |   9 | CAP_WIDE_MAP          | BAR0 is 1 MB; per-flow windows sit above 64 KB |
 |  10 | CAP_RATE_Q24          | flow row token rate is Q8.24 bytes/cycle (was Q16.16) |
+|  11 | CAP_HASH_EMASK        | every hash entry carries its own key mask (staged at 0x2f40) |
+|  12 | CAP_RX_PER_PORT       | map / hash entries name their ports; per-port hash mask + seed (0x2c00); statistics port select (0x011c) |
 
 > **Note:** the Phase 3 board top advertises `PW_PHASE3_CAPABILITIES`
-> = `0x0000_07AD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM | WIDE_MAP | RATE_Q24). `CAP_HAS_DMA`
+> = `0x0000_1FAD` (DMA | HISTOGRAM | QINQ_PARSER | MIRROR | FLOW_TEMPLATE | HASH_GEOM | WIDE_MAP | RATE_Q24 | HASH_EMASK | RX_PER_PORT). `CAP_HAS_DMA`
 > replaces the retired `CAP_HAS_PUNT`: the slow path is now the PCIe-DMA
 > engine `pw_dma_slowpath` (XDMA AXI-Stream), not the CSR-window punt/inject
 > pair. MSI-X / cross-card timestamp sync stay clear. Software selects the

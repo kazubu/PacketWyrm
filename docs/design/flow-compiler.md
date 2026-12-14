@@ -169,11 +169,19 @@ picks one of two RX-identification paths, selected per flow by `classify:`:
 
 - **`classify: header` — hash exact table.** For payload-agnostic matching
   (e.g. traffic that must classify on the header alone), the compiler builds
-  a `pw_hash_classifier` entry: a masked 11-word header key (IPv4/IPv6
-  5-tuple + VLAN + ethertype) with a global key mask and a collision-free
-  seed found in a per-card post-pass. Two header-classify flows that collide
-  in a non-randomized field are rejected with a diagnostic (make a field
-  differ, or use `classify: map`).
+  a `pw_hash_classifier` entry in the table of every port the flow is received
+  on: an 11-word header key (IPv4/IPv6 5-tuple + VLAN + ethertype) under the
+  flow's OWN mask. A per-card, per-port post-pass sets the port's index mask to
+  the AND of its entries' masks and searches a seed. Two flows of one port that
+  a single frame could satisfy -- they agree on every bit both match -- are
+  rejected with a diagnostic (make a field both match differ, receive them on
+  different ports, or use `classify: map`).
+
+  The index mask is the cost of per-flow masks: only the fields ALL header
+  flows of a port match pick the bucket. If one flow ignores the destination
+  address, flows that differ only in the destination address share a bucket,
+  and more than `PWFPGA_HASH_WAYS` of them cannot be placed ("share a bucket
+  for every seed").
 
   The bucket is `(k32 * (seed | 1)) >> (32 - IDX_W)` where `k32` is the
   **CRC-32** of the 11 masked key words (`pw_fc_hash_fold()`, bit-identical to
@@ -211,9 +219,9 @@ the tunneled frame (`rx_expect: tunneled`).
 fields with modifiers (`inc` / `rand` / `mask` per field; IPv6 uses 128-bit
 per-lane salts), applied by sequence number in the generator. When a field is
 modified — or narrowed by an explicit match mask — the compiler **clears the
-corresponding bits from the hash key mask** (`pw_fc_relax_mask`), so the
-randomized/don't-care bits do not break classification (the RTL masks the same
-bits before hashing and verifying). The flow-id-map path is unaffected: it keys
+corresponding bits from that flow's hash entry mask** (`pw_fc_relax_mask`), so
+the randomized/don't-care bits do not break classification; other flows keep
+matching those bits. The flow-id-map path is unaffected: it keys
 only on the fixed `flow_id`.
 
 RX flow row mirrors the TX configuration (so the FPGA knows the
