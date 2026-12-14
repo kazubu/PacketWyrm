@@ -21,7 +21,11 @@ export function flowObj(f) {
   const o = { id: scalar(f.id) };
   if (f.name) o.name = String(f.name);
   o.tx_global_port = scalar(f.tx);
-  o.rx_global_port = scalar(f.rx);
+  // "1" -> rx_global_port: 1; "1,0" -> rx_global_ports: [1, 0] (received on
+  // several ports of one card)
+  const rxl = String(f.rx).split(",").map(s => s.trim()).filter(s => s !== "");
+  if (rxl.length > 1) o.rx_global_ports = rxl.map(scalar);
+  else o.rx_global_port = scalar(rxl.length ? rxl[0] : f.rx);
 
   const l2 = { src_mac: String(f.src_mac), dst_mac: String(f.dst_mac) };
   if (setv(f.vlan)) l2.vlan = scalar(f.vlan);
@@ -54,6 +58,9 @@ export function flowObj(f) {
   const m = f.match || {}, mo = {};
   if (setv(m.udp_dst))         mo.udp_dst = scalar(m.udp_dst);
   if (setv(m.ipv4_dst))        mo.ipv4_dst = scalar(m.ipv4_dst);
+  if (setv(m.udp_src))         mo.udp_src = scalar(m.udp_src);
+  if (setv(m.ipv4_src))        mo.ipv4_src = scalar(m.ipv4_src);
+  if (setv(m.vlan))            mo.vlan = scalar(m.vlan);
   if (setv(m.ipv6_dst_prefix)) mo.ipv6_dst_prefix = scalar(m.ipv6_dst_prefix);
   if (setv(m.ipv6_src_prefix)) mo.ipv6_src_prefix = scalar(m.ipv6_src_prefix);
   if (Object.keys(mo).length) o.match = mo;
@@ -135,6 +142,7 @@ const isBlank = v => v === "" || v == null;
 const asInt = v => (typeof v === "number") ? v : Number(String(v).trim());
 const RE_MAC = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const RE_HEX = /^(0x)?[0-9a-fA-F]+$/;
+const RE_MASK = /^(0x[0-9a-fA-F]+|[0-9]+)$/;
 function intRange(v, lo, hi) {
   const n = asInt(v);
   return (Number.isInteger(n) && n >= lo && n <= hi) ? null : `must be an integer ${lo}–${hi}`;
@@ -151,12 +159,24 @@ const CHECK = {
   vlan:  v => isBlank(v) ? null : intRange(v, 0, 4095),
   dscp:  v => isBlank(v) ? null : intRange(v, 0, 63),
   frame_len: v => intRange(v, 1, 16384),
-  id: v => intRange(v, 0, 4294967295), tx: v => intRange(v, 0, 4095), rx: v => intRange(v, 0, 4095),
+  id: v => intRange(v, 0, 4294967295), tx: v => intRange(v, 0, 4095),
+  // one port, or up to four separated by commas (a flow received on several)
+  rx: v => {
+    const l = String(v).split(",").map(s => s.trim());
+    if (l.length > 4) return "at most 4 ports";
+    if (new Set(l).size !== l.length) return "a port is listed twice";
+    for (const s of l) { const e = intRange(s, 0, 4095); if (e) return e; }
+    return null;
+  },
   rate: v => intRange(v, 0, Number.MAX_SAFE_INTEGER),
   tcp_flags: v => isBlank(v) ? null : (RE_HEX.test(String(v)) ? null : "hex (e.g. 0x18)"),
   ethertype: v => isBlank(v) ? null : (RE_HEX.test(String(v)) ? null : "hex (e.g. 0x0800)"),
-  udp_dst: v => isBlank(v) ? null : (RE_HEX.test(String(v)) ? null : "hex mask"),
-  ipv4_dst: v => isBlank(v) ? null : (RE_HEX.test(String(v)) ? null : "hex mask"),
+  // match masks: hex, or a plain number (0 = ignore the field)
+  udp_dst: v => isBlank(v) ? null : (RE_MASK.test(String(v)) ? null : "hex mask or 0"),
+  ipv4_dst: v => isBlank(v) ? null : (RE_MASK.test(String(v)) ? null : "hex mask or 0"),
+  udp_src: v => isBlank(v) ? null : (RE_MASK.test(String(v)) ? null : "hex mask or 0"),
+  ipv4_src: v => isBlank(v) ? null : (RE_MASK.test(String(v)) ? null : "hex mask or 0"),
+  match_vlan: v => isBlank(v) ? null : (RE_MASK.test(String(v)) && Number(v) <= 0xfff ? null : "mask 0..0xfff"),
   ipv6_dst_prefix: v => isBlank(v) ? null : intRange(v, 0, 128),
   ipv6_src_prefix: v => isBlank(v) ? null : intRange(v, 0, 128),
   mask: v => isBlank(v) ? null : ((RE_HEX.test(String(v)) || String(v).includes(":")) ? null : "hex or IPv6 literal"),
@@ -184,9 +204,10 @@ export function flowErrors(f) {
   // advanced: match masks + modifier masks (these can also go red inline, so
   // aggregate them here too -- otherwise a red field would still let Apply run).
   const m = f.match || {};
-  ["udp_dst", "ipv4_dst", "ipv6_dst_prefix", "ipv6_src_prefix"].forEach(k => {
+  ["udp_dst", "ipv4_dst", "udp_src", "ipv4_src", "ipv6_dst_prefix", "ipv6_src_prefix"].forEach(k => {
     const e2 = fieldError(k, m[k]); if (e2) errs.push(`flow ${f.id} match.${k}: ${e2}`);
   });
+  { const e2 = fieldError("match_vlan", m.vlan); if (e2) errs.push(`flow ${f.id} match.vlan: ${e2}`); }
   const mods = f.mods || {};
   Object.keys(mods).forEach(k => {
     const e2 = fieldError("mask", mods[k] && mods[k].mask);
