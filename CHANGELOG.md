@@ -8,6 +8,21 @@ For where work is going next, see `NEXT-STEPS.md`.
 
 ## Unreleased
 
+### Added (`match:` masks for VLAN, source port and source address)
+
+- A `classify: header` flow can leave fields out of its RX key with
+  `match: { vlan: <mask>, udp_src: <mask>, ipv4_src: <mask> }`, next to the
+  existing `udp_dst` / `ipv4_dst` / IPv6 prefixes (1 = bit must match, 0 =
+  ignored). `vlan: 0` lets a header-classified flow be recognised after a routed
+  path that changes or strips the tag; before, the key always carried the
+  sender's VLAN id, so only `classify: map` worked there.
+- Host software only: the hash classifier already masks its key with one mask
+  per card. So a mask applies to every header-classified flow received on that
+  card, and flows that differ only in an ignored field are refused at load. The
+  three new masks are refused on a `classify: map` flow, where they would do
+  nothing. Unit test `header_classify_match_fields`. **Not run on hardware
+  yet.**
+
 ### Fixed (`pktwyrm test run`: background flows)
 
 - `pktwyrm test run` printed `FAIL (no rx)` for a background (TX-only) flow and

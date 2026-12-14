@@ -188,6 +188,18 @@ pw_status pw_config_validate(const struct pw_config *cfg, struct pw_diag *d) {
                 return PW_E_INVAL;
             }
         }
+        /* match.vlan / udp_src / ipv4_src narrow the header key of the hash
+         * table; the flow-id map does not look at headers, so there they would
+         * be silently without effect. */
+        if (!f->classify_header &&
+            (f->match_vlan_mask != 0x0FFFu || f->match_udp_src_mask != 0xFFFFu ||
+             f->match_ipv4_src_mask != 0xFFFFFFFFu)) {
+            char p[80]; snprintf(p, sizeof(p), "flows[%zu].match", i);
+            diag(d, PW_E_INVAL, p, "match.vlan / udp_src / ipv4_src apply to "
+                 "classify: header only (classify: map keys on the test header "
+                 "flow_id and ignores these fields anyway)");
+            return PW_E_INVAL;
+        }
         /* Background (load) flows are TX-only: the compiler emits no RX row /
          * classifier and allocates no RX checker slot, so loss/latency/jitter
          * cannot be measured. Reject the combination up front rather than

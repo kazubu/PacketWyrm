@@ -1345,6 +1345,93 @@ static void test_background_and_match_mask(void) {
 /* A flow with `classify: header` is lowered to generic slice-classifier configs
  * + a rule (NOT a flow-id map entry), so it is classified by its header fields
  * with no dependency on the payload. */
+/* match: { vlan: 0, udp_src: 0, ipv4_src: 0 } takes those fields out of the hash
+ * key (a routed path changes or strips the tag; a NAT rewrites the source), and
+ * they are refused on a classify: map flow, where they would do nothing. */
+static void test_header_classify_match_fields(void) {
+    const char *head =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n";
+    const char *flow_fmt =
+        "  - id: %d\n"
+        "%s"
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\", vlan: 100 }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.%d\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50007 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "%s";
+    char yaml[2048]; int n;
+    struct pw_diag d = {0};
+
+    /* two header flows; one asks to ignore vlan, source port and source address */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "    classify: header\n", 2,
+                  "    match: { vlan: 0, udp_src: 0, ipv4_src: 0 }\n");
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 2, "    classify: header\n", 3, "");
+    struct pw_config *cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(cfg->flows[0].match_vlan_mask, 0);
+    PW_ASSERT_EQ(cfg->flows[0].match_udp_src_mask, 0);
+    PW_ASSERT_EQ(cfg->flows[0].match_ipv4_src_mask, 0u);
+    PW_ASSERT_EQ(cfg->flows[1].match_vlan_mask, 0x0FFF);          /* defaults: full */
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    const struct pw_card_program *cp = &prog->per_card[0];
+    PW_ASSERT_EQ(cp->n_hash_entries, 2);
+    /* the mask is per card: one flow's request clears the field for both */
+    PW_ASSERT_EQ(cp->hash_mask[0], 0xFFFFFFFFu);                  /* dst address kept */
+    PW_ASSERT_EQ(cp->hash_mask[4], 0u);                           /* src address ignored */
+    PW_ASSERT_EQ(cp->hash_mask[8], 0x0000FFFFu);                  /* src port ignored, dst kept */
+    PW_ASSERT_EQ(cp->hash_mask[9], 0x0000FFFFu);                  /* vlan (and tag flags) ignored, ethertype kept */
+    PW_ASSERT_EQ(cp->hash_mask[10], 0xFFFFFFFFu);
+    for (size_t i = 0; i < 2; i++) {
+        PW_ASSERT_EQ(cp->hash_entries[i].key_word[4], 0u);
+        PW_ASSERT_EQ(cp->hash_entries[i].key_word[8], 50007u);
+        PW_ASSERT_EQ(cp->hash_entries[i].key_word[9], 0x0800u);
+    }
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* flows that differ only in an ignored field cannot be told apart */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "    classify: header\n", 2,
+                  "    match: { ipv4_dst: 0 }\n");
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 2, "    classify: header\n", 3, "");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_OK);
+    prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "indistinguishable") != NULL);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* on a classify: map flow the new masks are refused */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "", 2, "    match: { vlan: 0 }\n");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "classify: header only") != NULL);
+    pw_config_free(cfg);
+
+    /* a vlan mask wider than 12 bits is a parse error */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "    classify: header\n", 2,
+                  "    match: { vlan: 0x1fff }\n");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_E_PARSE);
+    pw_config_free(cfg);
+    (void)n;
+}
+
 static void test_header_classify_compiles(void) {
     const char *yaml =
         "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
@@ -3144,6 +3231,7 @@ int main(void) {
         { "flow_field_modifiers", test_flow_field_modifiers },
         { "background_and_match_mask", test_background_and_match_mask },
         { "header_classify_compiles", test_header_classify_compiles },
+        { "header_classify_match_fields", test_header_classify_match_fields },
         { "header_classify_mask_collision", test_header_classify_mask_collision },
         { "header_classify_fold_collision", test_header_classify_fold_collision },
         { "header_classify_fold_is_crc32", test_header_classify_fold_is_crc32 },

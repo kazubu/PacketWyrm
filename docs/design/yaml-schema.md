@@ -261,6 +261,19 @@ flows:
     match:                           # optional: narrow the RX match for masked
       udp_dst: 0xff00                # field-comparator matching. bitwise mask
       ipv4_dst: 0xffffff00           # (1 = bit must match); default full match.
+      vlan: 0                        # classify: header only -- the hash key also
+      udp_src: 0                     # carries VLAN id, source port and source
+      ipv4_src: 0                    # address. 0 = ignore the field, e.g. vlan: 0
+                                     # when a routed path changes or strips the
+                                     # tag (this also ignores whether a second
+                                     # tag is present), udp_src / ipv4_src: 0
+                                     # behind a source NAT. Partial masks work
+                                     # too (vlan is 12 bits). Like every mask of
+                                     # the hash key they apply to ALL header
+                                     # flows received on the card; flows left
+                                     # indistinguishable are refused at load.
+                                     # Refused on a classify: map flow (no
+                                     # effect there).
       ipv6_dst_prefix: 64            # classify:header (hash) only: narrow the
       ipv6_src_prefix: 0             # matched IPv6 dst/src to this prefix length
                                      # (0..128). Value is the flow's own ipv6

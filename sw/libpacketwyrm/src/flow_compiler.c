@@ -255,6 +255,7 @@ static void pw_fc_relax_mask(uint32_t mask[11], const struct pw_flow *f) {
     if (f->match_ipv4_dst_mask != 0xFFFFFFFFu)       mask[0] &=  f->match_ipv4_dst_mask;
     /* l3_src (w4) */
     if (f->mod.src_ipv4.mode != PWFPGA_FIELD_STATIC) mask[4] &= ~(uint32_t)f->mod.src_ipv4.mask;
+    if (f->match_ipv4_src_mask != 0xFFFFFFFFu)       mask[4] &=  f->match_ipv4_src_mask;
     /* IPv6 full-128 modifier high words: dst w1..3 / src w5..7 also rotate (w0/w4
      * cleared above via the low mask). Hash word w -> MSB-first mask bytes
      * [(3-w)*4 .. +3]. */
@@ -288,8 +289,10 @@ static void pw_fc_relax_mask(uint32_t mask[11], const struct pw_flow *f) {
     if (f->mod.udp_dst.mode != PWFPGA_FIELD_STATIC)  mask[8] &= ~((uint32_t)f->mod.udp_dst.mask & 0xFFFFu);
     if (f->match_udp_dst_mask != 0xFFFFu)            mask[8] &= (0xFFFF0000u | f->match_udp_dst_mask);
     if (f->mod.udp_src.mode != PWFPGA_FIELD_STATIC)  mask[8] &= ~(((uint32_t)f->mod.udp_src.mask & 0xFFFFu) << 16);
+    if (f->match_udp_src_mask != 0xFFFFu)            mask[8] &= (((uint32_t)f->match_udp_src_mask << 16) | 0xFFFFu);
     /* vlan (w9 high 16) */
     if (f->mod.vlan.mode != PWFPGA_FIELD_STATIC)     mask[9] &= ~(((uint32_t)f->mod.vlan.mask & 0x0FFFu) << 16);
+    if (f->match_vlan_mask != 0x0FFFu)               mask[9] &= (((uint32_t)f->match_vlan_mask << 16) | 0xFFFFu);
 }
 
 /* Minimum legal on-wire frame (bytes), mirroring RTL pw_frame_bytes(row, 32B

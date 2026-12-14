@@ -222,6 +222,12 @@ struct pw_flow {
      * mask 0 = wildcard (field ignored). */
     uint16_t match_udp_dst_mask;     /* default 0xFFFF */
     uint32_t match_ipv4_dst_mask;    /* default 0xFFFFFFFF */
+    /* classify: header only (the hash key also carries these; the flow-id map
+     * does not look at headers). Same meaning: 1 = bit must match, 0 = field
+     * ignored -- e.g. vlan: 0 when the path changes or strips the tag. */
+    uint16_t match_vlan_mask;        /* default 0x0FFF */
+    uint16_t match_udp_src_mask;     /* default 0xFFFF */
+    uint32_t match_ipv4_src_mask;    /* default 0xFFFFFFFF */
 
     /* IPv6 match masks for classify:header (hash). A classify:header flow keys
      * on the FULL v6 address by default (the hash key carries all 128 bits); a

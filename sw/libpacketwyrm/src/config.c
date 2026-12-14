@@ -698,6 +698,9 @@ static pw_status parse_flow(const pw_yaml_node *m, struct pw_flow *f,
      * `match:` block narrows them for partial-field classification. */
     f->match_udp_dst_mask  = 0xFFFFu;
     f->match_ipv4_dst_mask = 0xFFFFFFFFu;
+    f->match_vlan_mask     = 0x0FFFu;
+    f->match_udp_src_mask  = 0xFFFFu;
+    f->match_ipv4_src_mask = 0xFFFFFFFFu;
     const pw_yaml_node *mm = pw_yaml_map_get(m, "match");
     if (mm) {
         char mp[96]; snprintf(mp, sizeof(mp), "%s.match", path);
@@ -709,6 +712,18 @@ static pw_status parse_flow(const pw_yaml_node *m, struct pw_flow *f,
         if ((r = get_scalar(mm, "ipv4_dst", mp, false, &s, diag)) != PW_OK) return r;
         if (s && !pw_parse_u32(s, &f->match_ipv4_dst_mask)) {
             diag_set(diag, PW_E_PARSE, mp, "ipv4_dst mask must be 32-bit"); return PW_E_PARSE;
+        }
+        if ((r = get_scalar(mm, "udp_src", mp, false, &s, diag)) != PW_OK) return r;
+        if (s && !pw_parse_u16(s, &f->match_udp_src_mask)) {
+            diag_set(diag, PW_E_PARSE, mp, "udp_src mask must be 16-bit"); return PW_E_PARSE;
+        }
+        if ((r = get_scalar(mm, "ipv4_src", mp, false, &s, diag)) != PW_OK) return r;
+        if (s && !pw_parse_u32(s, &f->match_ipv4_src_mask)) {
+            diag_set(diag, PW_E_PARSE, mp, "ipv4_src mask must be 32-bit"); return PW_E_PARSE;
+        }
+        if ((r = get_scalar(mm, "vlan", mp, false, &s, diag)) != PW_OK) return r;
+        if (s && (!pw_parse_u16(s, &f->match_vlan_mask) || f->match_vlan_mask > 0x0FFFu)) {
+            diag_set(diag, PW_E_PARSE, mp, "vlan mask must be 12-bit (0..0xfff)"); return PW_E_PARSE;
         }
         /* IPv6 match prefix (classify:header / hash). Value comes from the
          * flow's own ipv6.dst/src; this narrows the matched prefix. */
