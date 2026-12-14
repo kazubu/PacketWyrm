@@ -32,7 +32,7 @@ export async function renderCtlFlows() {
         await renderCtlFlows();
       }) });
     t.append(el("tr", {}, [el("td", { text: f.id }), el("td", { text: f.name || "—" }),
-      el("td", { text: `${f.tx_global_port}→${f.rx_global_port}` }),
+      el("td", { text: `${f.tx_global_port}→${(f.rx_global_ports || [f.rx_global_port]).join("+")}` }),
       el("td", {}, [statePill(on)]), el("td", {}, [btn])]));
   });
   box.append(t);

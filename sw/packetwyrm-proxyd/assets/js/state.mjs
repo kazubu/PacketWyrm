@@ -17,7 +17,7 @@ export const newFlow = () => ({
   frame_template: "test", seq: true, ts: true,
   m_loss: true, m_lat: true, m_jit: true, classify: "map", background: false,
   // advanced (optional)
-  match: { udp_dst: "", ipv4_dst: "", ipv6_dst_prefix: "", ipv6_src_prefix: "" },
+  match: { udp_dst: "", ipv4_dst: "", udp_src: "", ipv4_src: "", vlan: "", ipv6_dst_prefix: "", ipv6_src_prefix: "" },
   mods: newMods(),
   encap: { type: "none", l3: "ipv4", src: "", dst: "", ttl: "", dscp: "",
            inner_src_mac: "", inner_dst_mac: "" },
@@ -28,7 +28,7 @@ export const newFlow = () => ({
 export function flowFromJson(j) {
   const f = newFlow();
   Object.assign(f, j);
-  f.match = Object.assign({ udp_dst: "", ipv4_dst: "", ipv6_dst_prefix: "", ipv6_src_prefix: "" }, j.match || {});
+  f.match = Object.assign({ udp_dst: "", ipv4_dst: "", udp_src: "", ipv4_src: "", vlan: "", ipv6_dst_prefix: "", ipv6_src_prefix: "" }, j.match || {});
   f.mods = newMods();
   if (j.mods) for (const k of MOD_FIELDS)
     if (j.mods[k]) f.mods[k] = Object.assign({ mode: "static", mask: "" }, j.mods[k]);

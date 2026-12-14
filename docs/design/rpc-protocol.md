@@ -184,6 +184,7 @@ ns/tick) so a client can compute exact per-flow frame/byte rates as
       "background": false,
       "tx_global_port": 0, "rx_global_port": 1,
       "tx_port": "card0.p0", "rx_port": "card0.p1",
+      "seq_checks_valid": true,
       "read_ok": true,
       "tx_frames": 0, "tx_bytes": 0,
       "rx_frames": 0, "rx_bytes": 0,
@@ -203,6 +204,18 @@ ns/tick) so a client can compute exact per-flow frame/byte rates as
 card1.p2` from the live stats alone: `tx_global_port`/`rx_global_port` are the
 numeric global ports and `tx_port`/`rx_port` are the resolved
 `cardName.portName` labels (falling back to `gpN` if a port is unknown).
+
+A flow received on several ports (`rx_global_ports`) reports `rx_port` as
+`"card0.p1+card0.p0"`, `seq_checks_valid: false` -- the RX checker keeps its
+sequence state per port, so `lost` / `duplicate` / `out_of_order` / `seq_gap` /
+`last_seq` do not describe the flow -- and `rx_ports`: one object per port with
+`global_port`, `port`, `read_ok`, `rx_frames`, `rx_bytes`, `sample_count` and
+`min_latency` / `avg_latency` / `max_latency`. The top-level `rx_*` and latency
+fields are the totals over the ports. The per-port figures come from snapshots
+taken just before the total's, so they add up to slightly less than the total
+while traffic runs and to exactly the total once it has stopped. They need a
+bitstream with `CAP_RX_PER_PORT`; without it `rx_ports` holds zeros with
+`read_ok: false`.
 
 Cross-card flows are supported via the J5 GPIO time-sync, **corrected in
 hardware per sample, per flow**: the daemon servo writes each cross-card flow's

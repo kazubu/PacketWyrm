@@ -76,7 +76,8 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
         if (cp->map_entries[m].flow_id >= PWFPGA_FLOWID_MAP_DEPTH) return PW_E_INVAL;
     for (size_t i = 0; i < cp->n_hash_entries; i++)
         if (cp->hash_entries[i].index >= PWFPGA_HASH_DEPTH ||
-            cp->hash_entries[i].way   >= PWFPGA_HASH_WAYS)         return PW_E_INVAL;
+            cp->hash_entries[i].way   >= PWFPGA_HASH_WAYS ||
+            cp->hash_entries[i].port  >= PWFPGA_RX_PORTS_MAX)      return PW_E_INVAL;
 
     /* Enforce the card's REAL flow capacity, not just the BAR-window ceiling
      * checked above: PWFPGA_FLOW_TABLE_ROWS is how many rows the CSR
@@ -190,6 +191,20 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
                       (unsigned)PWFPGA_HASH_WAYS, (unsigned)PWFPGA_HASH_LOG2_DEPTH);
             return PW_E_BACKEND;
         }
+        /* Entries are written with their own masks into per-port tables. A
+         * bitstream without both would verify them under one card-wide mask in
+         * tables shared by the ports. */
+        if ((info.capabilities & (PWFPGA_CAP_HASH_EMASK | PWFPGA_CAP_RX_PER_PORT)) !=
+            (PWFPGA_CAP_HASH_EMASK | PWFPGA_CAP_RX_PER_PORT)) {
+            prog_diag(diag, PW_E_BACKEND, path,
+                      "bitstream predates per-flow hash masks / per-port RX "
+                      "tables (capabilities 0x%08x lacks 0x%08x): classify: "
+                      "header flows cannot be programmed -- update the "
+                      "bitstream, or use classify: map for these flows",
+                      (unsigned)info.capabilities,
+                      (unsigned)(PWFPGA_CAP_HASH_EMASK | PWFPGA_CAP_RX_PER_PORT));
+            return PW_E_BACKEND;
+        }
     }
 
     #define CHK(call) do { \
@@ -232,7 +247,8 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
         for (size_t m = 0; m < cp->n_map_entries; m++)
             CHK(ops->write32(ctx,
                 PWFPGA_WIN_FLOWID_MAP + cp->map_entries[m].flow_id * 4u,
-                PWFPGA_FLOWID_MAP_VALID | cp->map_entries[m].local_flow_id));
+                PWFPGA_FLOWID_MAP_VALID | PWFPGA_ENTRY_PORTS(cp->map_entries[m].ports) |
+                cp->map_entries[m].local_flow_id));
 
         /* Field+UDF classifier: configured comparators / UDFs, then ALL rules
          * (configured enabled, the rest enable=0) so deleted punt/forward/
@@ -267,21 +283,31 @@ pw_status pw_program_card_tables_diag(const struct pw_card_backend_ops *ops,
         /* Hash exact table: invalidate every entry slot, then (if any) write the
          * mask + seed + configured entries. Buckets are sparse-indexed, so a
          * shrunk config must clear all DEPTH x WAYS slots, not just the new ones. */
+        /* (a control word without port bits reaches every port's table) */
         for (unsigned b = 0; b < PWFPGA_HASH_SLOTS; b++)
             CHK(ops->write32(ctx, PWFPGA_HASH_CTRL(PWFPGA_WIN_FC_HASH, b), 0u));
         if (cp->n_hash_entries > 0) {
-            for (unsigned w = 0; w < PWFPGA_HASH_KEY_WORDS; w++)
-                CHK(ops->write32(ctx, PWFPGA_HASH_MASK_WORD(PWFPGA_WIN_HASH_MASK, w),
-                                 cp->hash_mask[w]));
-            CHK(ops->write32(ctx, PWFPGA_REG_HASH_SEED, cp->hash_seed));
+            unsigned nports = (have_info && info.num_local_ports && info.num_local_ports <= PWFPGA_RX_PORTS_MAX)
+                              ? info.num_local_ports : PWFPGA_RX_PORTS_MAX;
+            for (unsigned p = 0; p < nports; p++) {
+                for (unsigned w = 0; w < PWFPGA_HASH_KEY_WORDS; w++)
+                    CHK(ops->write32(ctx, PWFPGA_HASH_PORT_MASK_WORD(p, w),
+                                     cp->hash_port[p].mask[w]));
+                CHK(ops->write32(ctx, PWFPGA_HASH_PORT_SEED(p), cp->hash_port[p].seed));
+            }
             for (size_t i = 0; i < cp->n_hash_entries; i++) {
                 const struct pw_fc_hash_entry *he = &cp->hash_entries[i];
                 unsigned slot = PWFPGA_HASH_SLOT(he->index, he->way);
+                /* the entry's mask is staged for this commit only */
+                for (unsigned w = 0; w < PWFPGA_HASH_KEY_WORDS; w++)
+                    CHK(ops->write32(ctx, PWFPGA_HASH_MASK_WORD(PWFPGA_WIN_HASH_EMASK, w),
+                                     he->mask_word[w]));
                 for (unsigned w = 0; w < PWFPGA_HASH_KEY_WORDS; w++)
                     CHK(ops->write32(ctx, PWFPGA_HASH_KEY_WORD(PWFPGA_WIN_FC_HASH, slot, w),
                                      he->key_word[w]));
                 CHK(ops->write32(ctx, PWFPGA_HASH_CTRL(PWFPGA_WIN_FC_HASH, slot),
-                                 PWFPGA_HASH_CTRL_VALID | he->local_flow_id));
+                                 PWFPGA_HASH_CTRL_VALID | PWFPGA_ENTRY_PORTS(1u << he->port) |
+                                 he->local_flow_id));
             }
         }
     }

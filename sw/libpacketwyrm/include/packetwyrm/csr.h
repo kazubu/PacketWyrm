@@ -31,6 +31,9 @@ enum {
     PWFPGA_REG_ERROR_STATUS         = 0x0110,
     PWFPGA_REG_IRQ_STATUS           = 0x0114,
     PWFPGA_REG_IRQ_MASK             = 0x0118,
+    /* RW (PWFPGA_CAP_RX_PER_PORT): bit p = merge port p's RX records into the
+     * statistics snapshot. All ones after reset; 0 is taken as all ones. */
+    PWFPGA_REG_STATS_PORTS          = 0x011c,
     /* Write PWFPGA_REBOOT_MAGIC to trigger ICAP IPROG: the FPGA reloads
      * its bitstream from flash (PCIe drops; host must re-enumerate). */
     PWFPGA_REG_REBOOT               = 0x0120,
@@ -112,7 +115,9 @@ enum {
     /* Hash exact table (pw_hash_classifier): header-keyed high-count TEST_RX.
      * 32 B/entry: key words @+0x0..+0x14, control {[31]valid,[lfw-1:0]lfid}
      * @+0x18 (commit). Indexed by the SW-computed bucket. seed reg just below. */
-    PWFPGA_WIN_HASH_MASK            = 0x2F00,  /* 11 words: global key mask */
+    PWFPGA_WIN_HASH_MASK            = 0x2F00,  /* 11 words: index mask, every port */
+    PWFPGA_WIN_HASH_EMASK           = 0x2F40,  /* 11 words: mask of the next entry committed */
+    PWFPGA_WIN_HASH_PORT            = 0x2C00,  /* 64 B per port: index mask words, seed @+0x2C */
     PWFPGA_REG_HASH_SEED            = 0x2FFC,
     PWFPGA_WIN_FLOW_TABLE           = 0x20000, /* 0x2_0000..0x5_FFFF (640 B template rows) */
     PWFPGA_WIN_HISTOGRAM            = 0x60000, /* 0x6_0000..0x6_FFFF */
@@ -157,6 +162,12 @@ enum {
 #define PWFPGA_HASH_KEY_WORD(base, i, w) ((base) + (i) * 64u + (w) * 4u)
 #define PWFPGA_HASH_CTRL(base, i)        ((base) + (i) * 64u + 0x2Cu)
 #define PWFPGA_HASH_CTRL_VALID           (1u << 31)
+/* PWFPGA_CAP_RX_PER_PORT: the ports an entry is written to, in the hash control
+ * word and the flow-id map word alike (0 = every port). */
+#define PWFPGA_RX_PORTS_MAX              4u
+#define PWFPGA_ENTRY_PORTS(mask)         (((uint32_t)(mask) & 0xFu) << 24)
+#define PWFPGA_HASH_PORT_MASK_WORD(p, w) (PWFPGA_WIN_HASH_PORT + (p) * 64u + (w) * 4u)
+#define PWFPGA_HASH_PORT_SEED(p)         (PWFPGA_WIN_HASH_PORT + (p) * 64u + 0x2Cu)
 /* PWFPGA_REG_HASH_GEOM fields + the geometry this library compiles for. */
 #define PWFPGA_HASH_FOLD_XOR             0u   /* pre-HASH_GEOM bitstreams (no register) */
 #define PWFPGA_HASH_FOLD_CRC32           1u
@@ -283,6 +294,15 @@ enum {
      * bits. A bitstream without this bit reads it as Q16.16 -- 256 times the
      * rate -- and MUST NOT be programmed by this library. */
     PWFPGA_CAP_RATE_Q24           = 1u << 10,
+    /* Every hash table entry carries its own key mask (staged at
+     * PWFPGA_WIN_HASH_EMASK before the entry's commit); the mask at
+     * PWFPGA_WIN_HASH_MASK only selects the bits that pick the bucket. */
+    PWFPGA_CAP_HASH_EMASK         = 1u << 11,
+    /* RX classification is per port: flow-id map and hash table entries name
+     * the ports they are valid on, each port has its own hash index mask and
+     * seed (PWFPGA_WIN_HASH_PORT), and PWFPGA_REG_STATS_PORTS selects the ports
+     * whose RX records the statistics snapshot merges. */
+    PWFPGA_CAP_RX_PER_PORT        = 1u << 12,
 };
 
 /* Classifier actions. */

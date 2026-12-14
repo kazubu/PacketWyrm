@@ -119,6 +119,9 @@ module tb_data_plane_axis;
     logic [7:0]  map_wr_addr  = 8'h0;     // MAP_DEPTH=256 default
     logic        map_wr_valid = 1'b0;
     logic [$clog2(FLOWS)-1:0] map_wr_lfid = '0;
+    logic [PORTS-1:0]         map_wr_ports  = '1;     // ports the entry is written to
+    logic [PORTS-1:0]         hash_wr_ports = '1;
+    logic [PORTS-1:0]         flow_rd_ports = '1;     // ports whose RX records are merged
     // Unified field+UDF classifier programming.
     localparam int NCMP  = 12;
     localparam int NUDF  = 2;
@@ -265,6 +268,7 @@ module tb_data_plane_axis;
         .flow_wr_addr_i   (flow_wr_addr),
         .flow_wr_data_i   (flow_wr_data),
         .map_wr_en_i      (map_wr_en),
+        .map_wr_ports_i   (map_wr_ports),
         .map_wr_addr_i    (map_wr_addr),
         .map_wr_valid_i   (map_wr_valid),
         .map_wr_lfid_i    (map_wr_lfid),
@@ -287,15 +291,18 @@ module tb_data_plane_axis;
         .rule_wr_lif_i    (rule_wr_lif),
         .rule_wr_prio_i   (rule_wr_prio),
         .rule_wr_enable_i (rule_wr_enable),
-        .hash_seed_i      (hash_seed),
-        .hash_mask_i      (hash_mask),
+        .hash_seed_i      ({PORTS{hash_seed}}),
+        .hash_mask_i      ({PORTS{hash_mask}}),
+        .hash_wr_ports_i  (hash_wr_ports),
         .hash_wr_en_i     (hash_wr_en),
         .hash_wr_index_i  (hash_wr_index),
         .hash_wr_way_i    (1'b0),
         .hash_wr_valid_i  (hash_wr_valid),
         .hash_wr_key_i    (hash_wr_key),
+        .hash_wr_mask_i   (hash_mask),
         .hash_wr_lfid_i   (hash_wr_lfid),
         .flow_rd_addr_i   (flow_rd_addr),
+        .flow_rd_ports_i  (flow_rd_ports),
         .flow_rx          (dp_rx),
         .flow_lost        (dp_lost),
         .flow_dup         (dp_dup),
@@ -1009,6 +1016,8 @@ module tb_data_plane_axis;
             // dst 192.0.2.2, src 192.0.2.1, udp src 49152, proto 17, eth 0x0800).
             logic [351:0] hk;
             logic [31:0]  w [11];
+            logic [63:0]  base [FLOWS];
+            logic [63:0]  b5p0, b5p1;
             for (int i=0;i<11;i++) w[i]=0;
             w[0]=32'hC000_0202;                       // l3_dst
             w[4]=32'hC000_0201;                       // l3_src
@@ -1025,6 +1034,56 @@ module tb_data_plane_axis;
             build_plain_udp(16'd50124); inject(1);
             repeat (16) @(posedge clk); snap_all();
             check_eq("hash no false-positive",     flow_rx[7], 4);
+
+            // ---- per-port tables: an entry lives only on the ports it names ----
+            scenario = "rx_per_port";
+            // (slots 2, 3, 5, 6 were used by earlier scenarios: count from here)
+            snap_all();
+            for (int f = 0; f < FLOWS; f++) base[f] = flow_rx[f];
+            // the same header key again, on port 0 only, into another slot:
+            // port 1 keeps slot 7, port 0 gets slot 9
+            hash_wr_ports = 2'b01; prog_hash(hk, 2); hash_wr_ports = '1;
+            for (int s = 0; s < 3; s++) begin build_plain_udp(16'd50123); inject(0); end
+            for (int s = 0; s < 2; s++) begin build_plain_udp(16'd50123); inject(1); end
+            repeat (16) @(posedge clk); snap_all();
+            check_eq("same key, port 0 -> its own slot", (flow_rx[2] - base[2]), 3);
+            check_eq("same key, port 1 -> slot 7 as before", flow_rx[7], 6);
+            // a key written to port 0 only does not match on port 1
+            w[8]={16'd49152, 16'd50200};
+            hk={w[10],w[9],w[8],w[7],w[6],w[5],w[4],w[3],w[2],w[1],w[0]};
+            hash_wr_ports = 2'b01; prog_hash(hk, 3); hash_wr_ports = '1;
+            for (int s = 0; s < 2; s++) begin build_plain_udp(16'd50200); inject(1); end
+            repeat (16) @(posedge clk); snap_all();
+            check_eq("entry on port 0 only: port 1 frames do not match", (flow_rx[3] - base[3]), 0);
+            for (int s = 0; s < 2; s++) begin build_plain_udp(16'd50200); inject(0); end
+            repeat (16) @(posedge clk); snap_all();
+            check_eq("entry on port 0 only: port 0 frames match", (flow_rx[3] - base[3]), 2);
+            // one flow received on both ports: merged, and each port's share
+            w[8]={16'd49152, 16'd50300};
+            hk={w[10],w[9],w[8],w[7],w[6],w[5],w[4],w[3],w[2],w[1],w[0]};
+            prog_hash(hk, 5);
+            // slot 5 already holds frames from an earlier scenario: per-port bases
+            flow_rd_ports = 2'b01; snap_all(); b5p0 = flow_rx[5];
+            flow_rd_ports = 2'b10; snap_all(); b5p1 = flow_rx[5];
+            flow_rd_ports = '1;
+            for (int s = 0; s < 5; s++) begin build_plain_udp(16'd50300); inject(0); end
+            for (int s = 0; s < 2; s++) begin build_plain_udp(16'd50300); inject(1); end
+            repeat (16) @(posedge clk); snap_all();
+            check_eq("both ports: merged rx", (flow_rx[5] - base[5]), 7);
+            flow_rd_ports = 2'b01; snap_all();
+            check_eq("both ports: port 0 share", flow_rx[5] - b5p0, 5);
+            flow_rd_ports = 2'b10; snap_all();
+            check_eq("both ports: port 1 share", flow_rx[5] - b5p1, 2);
+            check_eq("port select leaves a one-port flow on its port", flow_rx[7], 6);
+            flow_rd_ports = '1;
+            // the flow-id map is per port as well
+            map_wr_ports = 2'b10; prog_map(33, 6); map_wr_ports = '1;
+            for (int s = 0; s < 2; s++) inject_test(0, 32'd33, 64'(s));
+            repeat (16) @(posedge clk); snap_all();
+            check_eq("map entry on port 1 only: port 0 frames do not match", (flow_rx[6] - base[6]), 0);
+            for (int s = 0; s < 2; s++) inject_test(1, 32'd33, 64'(s));
+            repeat (16) @(posedge clk); snap_all();
+            check_eq("map entry on port 1 only: port 1 frames match", (flow_rx[6] - base[6]), 2);
         end
 
         if (errors == 0) begin

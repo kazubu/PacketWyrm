@@ -320,7 +320,10 @@ function renderFlowStatsTable(fstats, rates, health) {
       el("td", { class: "num", text: fmtRate(rt.rx) }),
       el("td", { class: "num", text: rt.rxb != null ? fmtRate(rt.rxb).replace("/s", "bps") : "—" }),
       el("td", {}, [spark("frx:" + f.id, flowRxHist.get(f.id))]),   // rx bps history
-      errTd(f.lost), errTd(f.duplicate), errTd(f.out_of_order),
+      ...(f.noSeq
+        ? [0, 1, 2].map(() => el("td", { class: "num", text: "—",
+            title: "received on several ports: the sequence checks are per port and do not apply" }))
+        : [errTd(f.lost), errTd(f.duplicate), errTd(f.out_of_order)]),
       // latency fields are absent when read_ok/latency_valid is false -> show —
       // (title shows the raw tick count; the cell text is ns for readability)
       latTd(f, "min_latency"),
@@ -331,6 +334,22 @@ function renderFlowStatsTable(fstats, rates, health) {
     ]);
     if (f.lost > 0) row.style.background = "rgba(239,68,68,.08)";   // flag lossy flows
     t.append(row);
+    // each RX port's share of a flow received on several
+    (f.rx_ports || []).forEach(p => {
+      const pl = k => (f.latency_valid && p.sample_count > 0) ? fmtTime(p[k] * TICK_NS) : "—";
+      t.append(el("tr", { class: "sub" }, [
+        el("td", {}), el("td", {}), el("td", {}),
+        el("td", { class: "path muted", text: `↳ rx ${p.port}` }),
+        el("td", {}), el("td", {}), el("td", {}),
+        el("td", { class: "num", text: nfmt(p.rx_frames) }),
+        el("td", {}), el("td", {}), el("td", {}),
+        el("td", {}), el("td", {}), el("td", {}),
+        el("td", { class: "num", text: pl("min_latency") }),
+        el("td", { class: "num", text: pl("avg_latency") }),
+        el("td", {}),
+        el("td", { class: "num", text: pl("max_latency") }),
+      ]));
+    });
   });
   return t;
 }
@@ -379,6 +398,15 @@ export async function poll() {
       rpc({ rpc: "flow.stats" }), rpc({ rpc: "flows" }), rpc({ rpc: "stats" }),
       rpc({ rpc: "ports.stats" }), rpc({ rpc: "tap.stats" })]);
     if (cards.error) { setConn(false, cards.error); return; }
+    // A flow received on several ports: the RX checker's sequence state is per
+    // port, so its lost / dup / reorder counters do not describe the flow.
+    // Keep them out of the health verdicts, the totals and the event log.
+    (fstats.flows || []).forEach(f => {
+      if (f.seq_checks_valid === false) {
+        f.noSeq = true;
+        f.lost = 0; f.duplicate = 0; f.out_of_order = 0; f.seq_gap = 0;
+      }
+    });
 
     const now = Date.now();
     const dtF = intervalSec("flow", fstats.fpga_ts_lo, fstats.fpga_ts_hi, now);
