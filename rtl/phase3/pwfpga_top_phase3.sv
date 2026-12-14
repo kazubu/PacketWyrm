@@ -346,6 +346,7 @@ module pwfpga_top_phase3 #(
         .hash_wr_way_o       (hash_wr_way_w),
         .hash_wr_valid_o     (hash_wr_valid_w),
         .hash_wr_key_o       (hash_wr_key_w),
+        .hash_wr_mask_o      (hash_wr_mask_w),
         .hash_wr_lfid_o      (hash_wr_lfid_w),
         .stats_clear_o       (stats_clear_w),
         .dp_soft_rst_o       (dp_soft_rst_w),
@@ -472,6 +473,7 @@ module pwfpga_top_phase3 #(
     logic [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_w;
     logic                          hash_wr_valid_w;
     logic [351:0]                  hash_wr_key_w;
+    logic [351:0]                  hash_wr_mask_w;
     logic [$clog2(NUM_FLOWS)-1:0]  hash_wr_lfid_w;
     logic         stats_clear_w;
     logic         dp_soft_rst_w;
@@ -559,6 +561,7 @@ module pwfpga_top_phase3 #(
         .hash_wr_way_i     (hash_wr_way_w),
         .hash_wr_valid_i   (hash_wr_valid_w),
         .hash_wr_key_i     (hash_wr_key_w),
+        .hash_wr_mask_i    (hash_wr_mask_w),
         .hash_wr_lfid_i    (hash_wr_lfid_w),
         .flow_rd_addr_i    (flow_rd_addr_w),
         .flow_rx           (flow_rx_w),

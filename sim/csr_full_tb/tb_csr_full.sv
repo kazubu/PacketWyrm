@@ -137,6 +137,7 @@ module tb_csr_full;
     // Hash exact-table programming outputs (exercises the hash_acc_key write pipeline).
     logic                     hash_wr_en; logic [6:0] hash_wr_index;
     logic                     hash_wr_valid; logic [351:0] hash_wr_key;
+    logic [351:0]             hash_wr_mask;  logic [351:0] cap_hash_mask;
     logic [$clog2(NUM_FLOWS)-1:0] hash_wr_lfid;
     logic                     hash_wr_way;   // HASH_WAYS = 1: always 0
     logic                     cap_hash_way;
@@ -157,6 +158,7 @@ module tb_csr_full;
             hash_seen <= 1; cap_hash_idx <= hash_wr_index; cap_hash_valid <= hash_wr_valid;
             cap_hash_way <= hash_wr_way;
             cap_hash_key <= hash_wr_key; cap_hash_lfid <= hash_wr_lfid;
+            cap_hash_mask <= hash_wr_mask;
         end
     end
 
@@ -267,6 +269,7 @@ module tb_csr_full;
         .hash_wr_way_o       (hash_wr_way),
         .hash_wr_valid_o     (hash_wr_valid),
         .hash_wr_key_o       (hash_wr_key),
+        .hash_wr_mask_o      (hash_wr_mask),
         .hash_wr_lfid_o      (hash_wr_lfid),
         .stats_clear_o       (),
         .dp_soft_rst_o       (),
@@ -504,6 +507,38 @@ module tb_csr_full;
             check_eq("hash_wr_lfid",              cap_hash_lfid, 6);
             // the whole 352-bit key must reflect all 11 staged words (pipeline drained)
             check_eq("hash_wr_key all 11 words",  (cap_hash_key == exp_key) ? 1 : 0, 1);
+        end
+
+        // ---- per-entry mask (PW_CAP_HASH_EMASK): 11 words staged at 0x2F40 go
+        //      with the NEXT commit only; a commit without them takes the index
+        //      mask at 0x2F00 (what software from before the capability relies on) ----
+        scenario = "hash_entry_mask";
+        begin
+            logic [351:0] exp_gm, exp_em;
+            logic [19:0]  hbase;
+            hbase = 20'h8_0000 + 20'(5 * 64);
+            for (int w = 0; w < 11; w++) begin
+                axi_write(20'h2F00 + 20'(w*4), 32'hFFFF_0000 + 32'(w));
+                exp_gm[w*32 +: 32] = 32'hFFFF_0000 + 32'(w);
+            end
+            // no entry mask staged -> the index mask
+            axi_write(hbase + 20'h2C, 32'h8000_0001);
+            repeat (4) @(posedge clk);
+            check_eq("entry mask defaults to the index mask", (cap_hash_mask == exp_gm) ? 1 : 0, 1);
+            // staged -> used once
+            for (int w = 0; w < 11; w++) begin
+                axi_write(20'h2F40 + 20'(w*4), 32'h0F0F_1000 + 32'(w));
+                exp_em[w*32 +: 32] = 32'h0F0F_1000 + 32'(w);
+            end
+            for (int w = 0; w < 11; w++) axi_write(hbase + 20'(w*4), 32'hABCD_0000 + 32'(w));
+            axi_write(hbase + 20'h2C, 32'h8000_0002);
+            repeat (4) @(posedge clk);
+            check_eq("staged entry mask goes with the commit", (cap_hash_mask == exp_em) ? 1 : 0, 1);
+            check_eq("... and the key written after it is intact",
+                     (cap_hash_key[31:0] == 32'hABCD_0000 && cap_hash_key[351:320] == 32'hABCD_000A) ? 1 : 0, 1);
+            axi_write(hbase + 20'h2C, 32'h8000_0003);
+            repeat (4) @(posedge clk);
+            check_eq("the next commit is back on the index mask", (cap_hash_mask == exp_gm) ? 1 : 0, 1);
         end
 
         // ---- stats snapshot trigger ----

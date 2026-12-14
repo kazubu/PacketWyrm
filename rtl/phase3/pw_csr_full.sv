@@ -186,12 +186,13 @@ module pw_csr_full #(
     // staged over 6 words; the control word ({[31]valid,[lfw-1:0]lfid}) commits
     // the entry at its bucket index. seed is a persistent register.
     output logic [31:0]                   hash_seed_o,
-    output logic [351:0]                  hash_mask_o,   // global key mask (11 words)
+    output logic [351:0]                  hash_mask_o,   // index (hash) mask (11 words)
     output logic                          hash_wr_en_o,
     output logic [$clog2(HASH_DEPTH)-1:0] hash_wr_index_o,
     output logic [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_o,
     output logic                          hash_wr_valid_o,
     output logic [351:0]                  hash_wr_key_o,
+    output logic [351:0]                  hash_wr_mask_o,  // the entry's own mask
     output logic [$clog2(NUM_FLOWS)-1:0]  hash_wr_lfid_o,
 
     // Live latency-histogram read port into the data plane's BRAM
@@ -310,8 +311,13 @@ module pw_csr_full #(
     localparam logic [15:0] WIN_FC_RULE_END   = 16'h2600;
     // Hash exact table: 32 B/entry (key words @+0..+0x14, control @+0x18 commits)
     // indexed by the SW-computed bucket. seed reg just below the window.
-    localparam logic [15:0] WIN_HMASK_BASE    = 16'h2F00;  // 11 words: global key mask
+    localparam logic [15:0] WIN_HMASK_BASE    = 16'h2F00;  // 11 words: index (hash) mask
     localparam logic [15:0] WIN_HMASK_END     = 16'h2F30;
+    // 11 words: the mask of the NEXT entry committed (PW_CAP_HASH_EMASK). An
+    // entry committed without it takes the index mask, which is what software
+    // from before the capability expects (one mask for all).
+    localparam logic [15:0] WIN_HEMASK_BASE   = 16'h2F40;
+    localparam logic [15:0] WIN_HEMASK_END    = 16'h2F70;
     localparam logic [15:0] REG_HASH_SEED     = 16'h2FFC;
     localparam logic [19:0] WIN_HASH_BASE     = 20'h8_0000;  // HASH_DEPTH*HASH_WAYS x 64B
     localparam logic [19:0] WIN_HASH_END      = 20'hA_0000;
@@ -387,6 +393,8 @@ module pw_csr_full #(
     logic                  rule_acc_enable;
     logic [31:0]           rule_acc_lfid;
     logic [351:0]          hash_acc_key;       // 11 staged key words
+    logic [351:0]          hash_acc_emask;     // 11 staged entry-mask words
+    logic                  hash_emask_staged;  // ... written since the last commit
     // One-cycle write pipeline for hash_acc_key. The 352-bit register is wide and
     // its word-write was the dp_clk/axi_aclk-critical path (the AXI clock-converter
     // handshake fed s_axi_wdata straight into it). Latch the word + index off the
@@ -399,6 +407,7 @@ module pw_csr_full #(
     // commit guards this should the write side ever change).
     logic                  hk_wr_q;
     logic [3:0]            hk_word_q;
+    logic                  hk_emask_q;         // the word belongs to hash_acc_emask
     logic [31:0]           hk_data_q;
 
     // Snapshot trigger (write 1 to STATS_TRIGGER_ADDR latches the
@@ -440,6 +449,7 @@ module pw_csr_full #(
             hash_seed_o      <= '0;
             hash_mask_o      <= '0;
             hk_wr_q          <= 1'b0;
+            hash_emask_staged <= 1'b0;
         end else begin
             wr_en            <= 1'b0;
             map_wr_en_o      <= 1'b0;
@@ -447,7 +457,8 @@ module pw_csr_full #(
             lat_corr_wr_en_o <= 1'b0;   // pulse: set only on a lat-corr HI write below
             hk_wr_q          <= 1'b0;   // pulse: cleared each cycle, set on a hash word write below
             // Apply the pipelined hash-key word write (registered last cycle).
-            if (hk_wr_q) hash_acc_key[hk_word_q*32 +: 32] <= hk_data_q;
+            if (hk_wr_q && !hk_emask_q) hash_acc_key[hk_word_q*32 +: 32]   <= hk_data_q;
+            if (hk_wr_q &&  hk_emask_q) hash_acc_emask[hk_word_q*32 +: 32] <= hk_data_q;
             cmp_wr_en_o      <= 1'b0;
             udf_wr_en_o      <= 1'b0;
             rule_wr_en_o     <= 1'b0;
@@ -579,13 +590,24 @@ module pw_csr_full #(
                     automatic int mw = (awaddr_q - WIN_HMASK_BASE) >> 2;
                     if (mw < 11) hash_mask_o[mw*32 +: 32] <= s_axi_wdata;
                 end
+                if (awaddr_q >= WIN_HEMASK_BASE && awaddr_q < WIN_HEMASK_END) begin
+                    automatic int ew = (awaddr_q - WIN_HEMASK_BASE) >> 2;
+                    if (ew < 11) begin
+                        hk_wr_q    <= 1'b1;
+                        hk_emask_q <= 1'b1;
+                        hk_word_q  <= 4'(ew);
+                        hk_data_q  <= s_axi_wdata;
+                        hash_emask_staged <= 1'b1;
+                    end
+                end
                 if (awaddr_q >= WIN_HASH_BASE && awaddr_q < WIN_HASH_END) begin
                     automatic int sub = (awaddr_q - WIN_HASH_BASE) & 16'h3F;
                     if (sub <= 16'h28) begin
                         // pipeline the wide hash_acc_key write off the handshake (see decl)
-                        hk_wr_q   <= 1'b1;
-                        hk_word_q <= 4'((sub >> 2));
-                        hk_data_q <= s_axi_wdata;
+                        hk_wr_q    <= 1'b1;
+                        hk_emask_q <= 1'b0;
+                        hk_word_q  <= 4'((sub >> 2));
+                        hk_data_q  <= s_axi_wdata;
                     end else if (sub == 16'h2C) begin
                         hash_wr_en_o    <= 1'b1;
                         // slot = (addr-base)>>6 = bucket * HASH_WAYS + way
@@ -595,6 +617,8 @@ module pw_csr_full #(
                             : '0;
                         hash_wr_valid_o <= s_axi_wdata[31];
                         hash_wr_key_o   <= hash_acc_key;
+                        hash_wr_mask_o  <= hash_emask_staged ? hash_acc_emask : hash_mask_o;
+                        hash_emask_staged <= 1'b0;
                         hash_wr_lfid_o  <= s_axi_wdata[$clog2(NUM_FLOWS)-1:0];
                         // The commit reads hash_acc_key, which must already hold all 11
                         // staged words. The write FSM is single-outstanding (a B-handshake

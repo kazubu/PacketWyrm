@@ -11,11 +11,15 @@
 // bit-straddling): l3_dst (words 0..3, IPv4 dst in word0), l3_src (4..7),
 // {l4_src,l4_dst} (8), {vlan,ethertype} (9), {0,l3_proto} (10).
 //
-// A GLOBAL key mask (one per card, applied BEFORE hashing) selects which bits
-// participate: masked = word & mask. Masking out a field excludes it from the
-// key; masking out the bits a generator modifier randomizes lets the flow still
-// classify. (The mask must be global -- the lookup masks the frame key to find
-// the bucket before it can read any per-entry state.)
+// Two masks select which key bits participate:
+//   - every ENTRY carries its own mask, used in the verify: an entry hits when
+//     (frame_key ^ stored_key) & entry_mask == 0. Masking out a field excludes it
+//     from that flow's match; masking out the bits a generator modifier
+//     randomizes lets the flow still classify. Flows may differ in it.
+//   - one INDEX mask per card (mask_i) is applied before hashing: the lookup has
+//     to find the bucket before it can read any per-entry state, so the bucket
+//     can only depend on bits that EVERY entry keys on. SW sets it to the AND of
+//     the entry masks, and makes sure no two entries can match the same frame.
 //
 // Bucketed BRAM hash table (1 read + WAYS masked-key verifies, NOT a NUM_FLOWS-way
 // parallel match, so it routes):
@@ -29,21 +33,22 @@
 //   index = (k32 * (seed|1))[31:0] >> (32 - IDX_W)   (Dietzfelbinger multiply-
 //           shift; the seed changes the collision pattern, so SW can place the
 //           configured keys with at most WAYS per bucket)
-//   mem[way][index] = {valid, stored_key(11 words), local_flow_id}
-//   hit    = any way: valid && stored_key == masked_frame_key   (exact, no
-//            misclassify; SW stores the already-masked key, HW masks the frame
-//            key, and never stores one key in two ways)
+//   mem[way][index] = {valid, entry_mask(11 words), stored_key(11 words),
+//                      local_flow_id}
+//   hit    = any way: valid && ((stored_key ^ frame_key) & entry_mask) == 0
+//            (exact on the bits the entry keys on, no misclassify; SW stores
+//            key & entry_mask and never lets two entries match one frame)
 //
 // WAYS (entries per bucket, a power of two, default 1) is the knob for packing
 // more flows into the table later: every way is one more copy of the entry RAM
-// (the RAM is WIDTH-bound, ~5 RAMB36 per way) and one more 352-bit comparator,
+// (the RAM is WIDTH-bound, ~10 RAMB36 per way) and one more 352-bit comparator,
 // read at the same index in the same cycle, so the latency does not change. With
 // WAYS = 1 this is exactly the direct-indexed table.
 //
 // Latency is 4 clocks measured from the cycle key_i/key_valid_i are presented
 // to the cycle valid_o/local_flow_id_o are valid: cycle 0 captures the masked
 // key (mkey_q1 = assemble+mask), cycle 1 registers the XOR-fold (k32_q) and
-// carries the key (key_q1b), cycle 2 reads the BRAM at the multiply-shifted
+// carries the frame key (key_q1b), cycle 2 reads the BRAM at the multiply-shifted
 // index (rd_q) + holds the key (key_q), cycle 3 verifies + registers the result.
 // The two register stages split the dp_clk path
 // key->assemble->mask | ->fold | ->multiply->BRAM-address into three short hops
@@ -67,16 +72,17 @@ module pw_hash_classifier #(
     input  pw_match_key_t                key_i,
     input  wire                          key_valid_i,
     input  wire [31:0]                   seed_i,        // (seed|1) is the multiplier
-    input  wire [351:0]                  mask_i,        // global key mask (11 words)
+    input  wire [351:0]                  mask_i,        // index (hash) mask (11 words)
 
-    // Table programming: mem[wr_way][wr_index] = {wr_valid, wr_key, wr_lfid}.
-    // wr_key is the already-masked key; SW computes wr_index with the same hash
-    // and picks a free way of that bucket.
+    // Table programming: mem[wr_way][wr_index] = {wr_valid, wr_mask, wr_key,
+    // wr_lfid}. wr_key is the key already ANDed with wr_mask; SW computes
+    // wr_index with the same hash over key & mask_i and picks a free way.
     input  wire                          wr_en,
     input  wire [$clog2(DEPTH)-1:0]      wr_index,
     input  wire [((WAYS > 1) ? $clog2(WAYS) : 1)-1:0] wr_way,
     input  wire                          wr_valid,
     input  wire [351:0]                  wr_key,
+    input  wire [351:0]                  wr_mask,       // the entry's own mask
     input  wire [$clog2(NUM_FLOWS)-1:0]  wr_lfid,
 
     output logic                         valid_o,
@@ -86,7 +92,7 @@ module pw_hash_classifier #(
     localparam int LFW   = $clog2(NUM_FLOWS);
     localparam int KW    = 11;                 // key words
     localparam int KB    = KW * 32;            // 352
-    localparam int EW    = 1 + KB + LFW;        // {valid, key, lfid}
+    localparam int EW    = 1 + KB + KB + LFW;   // {valid, mask, key, lfid}
 
     // ---- assemble the 11 field-aligned key words from canonical fields ----
     function automatic logic [KB-1:0] assemble(input pw_match_key_t k);
@@ -159,14 +165,18 @@ module pw_hash_classifier #(
         return prod[31 -: IDX_W];
     endfunction
 
-    wire [KB-1:0] mkey_c = assemble(key_i) & mask_i;   // masked frame key (combinational)
+    wire [KB-1:0] rkey_c = assemble(key_i);            // frame key (combinational)
+    wire [KB-1:0] mkey_c = rkey_c & mask_i;            // ... under the index mask
 
     // ---- stage 1: register the masked key (assemble[is_ipv6 mux] + mask land
     // here). RESET-LESS pure data pipeline reg, gated downstream by kv1 (which IS
     // reset), so its reset value is don't-care; init '0 = GSR/power-up only. ----
+    // The whole key rides along (rkey_q1) for the per-entry verify, which may
+    // look at bits the index mask leaves out.
     logic [KB-1:0] mkey_q1 = '0;
+    logic [KB-1:0] rkey_q1 = '0;
     logic          kv1;
-    always_ff @(posedge clk) mkey_q1 <= mkey_c;
+    always_ff @(posedge clk) begin mkey_q1 <= mkey_c; rkey_q1 <= rkey_c; end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) kv1 <= 1'b0; else kv1 <= key_valid_i;
     end
@@ -185,7 +195,7 @@ module pw_hash_classifier #(
     logic [31:0]   k32_q  = '0;
     logic [KB-1:0] key_q1b = '0;
     logic          kv1b;
-    always_ff @(posedge clk) begin k32_q <= fold(mkey_q1); key_q1b <= mkey_q1; end
+    always_ff @(posedge clk) begin k32_q <= fold(mkey_q1); key_q1b <= rkey_q1; end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) kv1b <= 1'b0; else kv1b <= kv1;
     end
@@ -203,13 +213,13 @@ module pw_hash_classifier #(
             initial for (int i = 0; i < DEPTH; i++) mem[i] = '0;
             wire we = wr_en && ((WAYS == 1) || (int'(wr_way) == gw));
             always_ff @(posedge clk) begin
-                if (we) mem[wr_index] <= {wr_valid, wr_key, wr_lfid[LFW-1:0]};
+                if (we) mem[wr_index] <= {wr_valid, wr_mask, wr_key, wr_lfid[LFW-1:0]};
                 rd_q[gw] <= mem[rd_index];
             end
         end
     endgenerate
 
-    // ---- stage 2: hold the masked key + valid alongside the BRAM read ----
+    // ---- stage 2: hold the frame key + valid alongside the BRAM read ----
     logic [KB-1:0] key_q;
     logic          kv_q;
     always_ff @(posedge clk or negedge rst_n) begin
@@ -217,15 +227,17 @@ module pw_hash_classifier #(
         else        begin key_q <= key_q1b; kv_q <= kv1b; end
     end
 
-    // ---- stage 3: masked-key verify per way + register result. SW never stores
-    // one key in two ways, so at most one way hits and the lfids can be OR-ed. ----
+    // ---- stage 3: verify per way under the entry's own mask + register result.
+    // SW never lets two entries match one frame, so at most one way hits and the
+    // lfids can be OR-ed. ----
     logic           hit_c;
     logic [LFW-1:0] lfid_c;
     always_comb begin
         hit_c  = 1'b0;
         lfid_c = '0;
         for (int w = 0; w < WAYS; w++)
-            if (rd_q[w][EW-1] && (rd_q[w][EW-2 -: KB] == key_q)) begin
+            if (rd_q[w][EW-1] &&
+                (((rd_q[w][LFW +: KB] ^ key_q) & rd_q[w][LFW+KB +: KB]) == '0)) begin
                 hit_c  = 1'b1;
                 lfid_c = lfid_c | rd_q[w][LFW-1:0];
             end

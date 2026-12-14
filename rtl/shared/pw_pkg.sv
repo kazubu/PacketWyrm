@@ -35,6 +35,9 @@ package pw_pkg;
     // The flow row's token rate is Q8.24 bytes per cycle (it was Q16.16): one
     // unit is clock / 2^24 bytes per second.
     localparam logic [31:0] PW_CAP_RATE_Q24           = 32'h0000_0400;
+    // Every hash table entry carries its own key mask (staged at 0x2F40); the
+    // mask at 0x2F00 only selects the bits that pick the bucket.
+    localparam logic [31:0] PW_CAP_HASH_EMASK         = 32'h0000_0800;
 
     // Phase 1 advertises no optional features. Each phase OR's its
     // contribution into PW_CAPABILITIES via a build-time override.
@@ -49,7 +52,8 @@ package pw_pkg;
         PW_CAP_HAS_DMA       | PW_CAP_HAS_HISTOGRAM |
         PW_CAP_HAS_QINQ_PARSER | PW_CAP_HAS_MIRROR |
         PW_CAP_FLOW_TEMPLATE | PW_CAP_HASH_GEOM |
-        PW_CAP_WIDE_MAP | PW_CAP_RATE_Q24;            // = 0x0000_07AD
+        PW_CAP_WIDE_MAP | PW_CAP_RATE_Q24 |
+        PW_CAP_HASH_EMASK;                            // = 0x0000_0FAD
 
     // BAR0 register offsets (see docs/design/csr-map.md).
     localparam logic [11:0] PW_REG_DEVICE_ID      = 12'h000;

@@ -294,6 +294,7 @@ module tb_data_plane_axis;
         .hash_wr_way_i    (1'b0),
         .hash_wr_valid_i  (hash_wr_valid),
         .hash_wr_key_i    (hash_wr_key),
+        .hash_wr_mask_i   (hash_mask),
         .hash_wr_lfid_i   (hash_wr_lfid),
         .flow_rd_addr_i   (flow_rd_addr),
         .flow_rx          (dp_rx),
