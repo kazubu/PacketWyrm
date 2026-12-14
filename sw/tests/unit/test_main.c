@@ -1082,10 +1082,10 @@ static void test_header_classify_ipv6_prefix(void) {
     PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
     const struct pw_card_program *cp = &prog->per_card[0];
     PW_ASSERT_EQ(cp->n_hash_entries, 1);
-    PW_ASSERT_EQ(cp->hash_mask[0], 0u);            /* dst [31:0]  masked out */
-    PW_ASSERT_EQ(cp->hash_mask[1], 0u);            /* dst [63:32] masked out */
-    PW_ASSERT_EQ(cp->hash_mask[2], 0xFFFFFFFFu);   /* dst [95:64] kept */
-    PW_ASSERT_EQ(cp->hash_mask[3], 0xFFFFFFFFu);   /* dst [127:96] kept */
+    PW_ASSERT_EQ(cp->hash_port[1].mask[0], 0u);            /* dst [31:0]  masked out */
+    PW_ASSERT_EQ(cp->hash_port[1].mask[1], 0u);            /* dst [63:32] masked out */
+    PW_ASSERT_EQ(cp->hash_port[1].mask[2], 0xFFFFFFFFu);   /* dst [95:64] kept */
+    PW_ASSERT_EQ(cp->hash_port[1].mask[3], 0xFFFFFFFFu);   /* dst [127:96] kept */
     pw_program_free(prog);
     pw_config_free(cfg);
 }
@@ -1345,6 +1345,235 @@ static void test_background_and_match_mask(void) {
 /* A flow with `classify: header` is lowered to generic slice-classifier configs
  * + a rule (NOT a flow-id map entry), so it is classified by its header fields
  * with no dependency on the payload. */
+/* match: { vlan: 0, udp_src: 0, ipv4_src: 0 } takes those fields out of that
+ * flow's hash key (a routed path changes or strips the tag; a NAT rewrites the
+ * source) and leaves other flows' keys alone; they are refused on a classify:
+ * map flow, where they would do nothing. */
+static void test_header_classify_match_fields(void) {
+    const char *head =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n";
+    const char *flow_fmt =
+        "  - id: %d\n"
+        "%s"
+        "    tx_global_port: 0\n"
+        "    rx_global_port: 1\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\", vlan: 100 }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.%d\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50007 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "%s";
+    char yaml[2048]; int n;
+    struct pw_diag d = {0};
+
+    /* two header flows; one asks to ignore vlan, source port and source address */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "    classify: header\n", 2,
+                  "    match: { vlan: 0, udp_src: 0, ipv4_src: 0 }\n");
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 2, "    classify: header\n", 3, "");
+    struct pw_config *cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(cfg->flows[0].match_vlan_mask, 0);
+    PW_ASSERT_EQ(cfg->flows[0].match_udp_src_mask, 0);
+    PW_ASSERT_EQ(cfg->flows[0].match_ipv4_src_mask, 0u);
+    PW_ASSERT_EQ(cfg->flows[1].match_vlan_mask, 0x0FFF);          /* defaults: full */
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    const struct pw_card_program *cp = &prog->per_card[0];
+    PW_ASSERT_EQ(cp->n_hash_entries, 2);
+    /* the mask is the flow's own: flow 1 ignores the fields, flow 2 keys on them */
+    PW_ASSERT_EQ(cp->hash_entries[0].mask_word[0], 0xFFFFFFFFu);  /* dst address kept */
+    PW_ASSERT_EQ(cp->hash_entries[0].mask_word[4], 0u);           /* src address ignored */
+    PW_ASSERT_EQ(cp->hash_entries[0].mask_word[8], 0x0000FFFFu);  /* src port ignored, dst kept */
+    PW_ASSERT_EQ(cp->hash_entries[0].mask_word[9], 0x0000FFFFu);  /* vlan (and tag flags) ignored */
+    PW_ASSERT_EQ(cp->hash_entries[0].key_word[4], 0u);
+    PW_ASSERT_EQ(cp->hash_entries[0].key_word[8], 50007u);
+    PW_ASSERT_EQ(cp->hash_entries[0].key_word[9], 0x0800u);
+    for (int w = 0; w < 11; w++) PW_ASSERT_EQ(cp->hash_entries[1].mask_word[w], 0xFFFFFFFFu);
+    PW_ASSERT_EQ(cp->hash_entries[1].key_word[4], 0xC0000201u);
+    PW_ASSERT_EQ(cp->hash_entries[1].key_word[8], ((uint32_t)49152u << 16) | 50007u);
+    PW_ASSERT_EQ(cp->hash_entries[1].key_word[9], ((uint32_t)100u << 16) | 0x0800u);
+    /* both are received on local port 1: its index mask is what BOTH key on,
+     * and each entry's bucket is its key under that mask */
+    PW_ASSERT_EQ(cp->hash_entries[0].port, 1);
+    PW_ASSERT_EQ(cp->hash_port[1].mask[0], 0xFFFFFFFFu);
+    PW_ASSERT_EQ(cp->hash_port[1].mask[4], 0u);
+    PW_ASSERT_EQ(cp->hash_port[1].mask[8], 0x0000FFFFu);
+    PW_ASSERT_EQ(cp->hash_port[1].mask[9], 0x0000FFFFu);
+    PW_ASSERT_EQ(cp->hash_port[1].mask[10], 0xFFFFFFFFu);
+    PW_ASSERT(cp->hash_port[1].seed != 0);
+    PW_ASSERT_EQ(cp->hash_port[0].seed, 0u);                      /* nothing on port 0 */
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* flows that differ only in an ignored field cannot be told apart */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "    classify: header\n", 2,
+                  "    match: { ipv4_dst: 0 }\n");
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 2, "    classify: header\n", 3, "");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_OK);
+    prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "indistinguishable") != NULL);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* on a classify: map flow the new masks are refused */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "", 2, "    match: { vlan: 0 }\n");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "classify: header only") != NULL);
+    pw_config_free(cfg);
+
+    /* a vlan mask wider than 12 bits is a parse error */
+    n = snprintf(yaml, sizeof yaml, "%s", head);
+    n += snprintf(yaml + n, sizeof yaml - (size_t)n, flow_fmt, 1, "    classify: header\n", 2,
+                  "    match: { vlan: 0x1fff }\n");
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_E_PARSE);
+    pw_config_free(cfg);
+    (void)n;
+}
+
+/* RX classification is per port: the same header may be two flows when they are
+ * received on different ports, a flow on several ports has an entry in each
+ * port's table, and a map entry names its ports. */
+static void test_rx_per_port(void) {
+    const char *yaml =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 10 }, { local_port: 1, global_port: 11 } ]\n"
+        "flows:\n"
+        "  - id: 1\n"                       /* header, received on local port 1 */
+        "    classify: header\n"
+        "    tx_global_port: 10\n"
+        "    rx_global_port: 11\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50007 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "  - id: 2\n"                       /* the SAME header, received on local port 0 */
+        "    classify: header\n"
+        "    tx_global_port: 11\n"
+        "    rx_global_port: 10\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50007 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "  - id: 3\n"                       /* header, received on both ports */
+        "    classify: header\n"
+        "    tx_global_port: 10\n"
+        "    rx_global_ports: [11, 10]\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.9\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50009 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "  - id: 4\n"                       /* map, received on local port 1 */
+        "    tx_global_port: 10\n"
+        "    rx_global_port: 11\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.4\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50004 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n"
+        "  - id: 5\n"                       /* map, received on both ports */
+        "    tx_global_port: 10\n"
+        "    rx_global_ports: [10, 11]\n"
+        "    l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" }\n"
+        "    ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.5\" }\n"
+        "    udp:  { src_port: 49152, dst_port: 50005 }\n"
+        "    traffic: { frame_len: 512, rate_bps: 1000000000 }\n";
+    struct pw_config *cfg = pw_config_new();
+    struct pw_diag d = {0};
+    PW_ASSERT_EQ(pw_config_parse_string(yaml, strlen(yaml), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(cfg->flows[0].n_rx_ports, 1);
+    PW_ASSERT_EQ(cfg->flows[2].n_rx_ports, 2);
+    PW_ASSERT_EQ(cfg->flows[2].rx_global_port, 11);          /* the first listed */
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_OK);
+    struct pw_program *prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_OK);
+    const struct pw_card_program *cp = &prog->per_card[0];
+    /* flows 1, 2: one entry each; flow 3: one per port */
+    PW_ASSERT_EQ(cp->n_hash_entries, 4);
+    PW_ASSERT_EQ(cp->hash_entries[0].port, 1);
+    PW_ASSERT_EQ(cp->hash_entries[1].port, 0);
+    PW_ASSERT_EQ(cp->hash_entries[2].local_flow_id, cp->hash_entries[3].local_flow_id);
+    PW_ASSERT(cp->hash_entries[2].port != cp->hash_entries[3].port);
+    PW_ASSERT(memcmp(cp->hash_entries[0].key_word, cp->hash_entries[1].key_word,
+                     sizeof cp->hash_entries[0].key_word) == 0);
+    PW_ASSERT(cp->hash_port[0].seed != 0);
+    PW_ASSERT(cp->hash_port[1].seed != 0);
+    /* map entries name their ports */
+    PW_ASSERT_EQ(cp->n_map_entries, 2);
+    PW_ASSERT_EQ(cp->map_entries[0].ports, 0x2);
+    PW_ASSERT_EQ(cp->map_entries[1].ports, 0x3);
+    /* flow meta carries the ports for the statistics */
+    PW_ASSERT_EQ(prog->flow_meta[0].rx_port_mask, 0x2);
+    PW_ASSERT_EQ(prog->flow_meta[0].n_rx_ports, 1);
+    PW_ASSERT_EQ(prog->flow_meta[2].rx_port_mask, 0x3);
+    PW_ASSERT_EQ(prog->flow_meta[2].n_rx_ports, 2);
+    PW_ASSERT_EQ(prog->flow_meta[2].rx_global_ports[0], 11);
+    PW_ASSERT_EQ(prog->flow_meta[2].rx_local_ports[0], 1);
+    PW_ASSERT_EQ(prog->flow_meta[2].rx_global_ports[1], 10);
+
+    /* what reaches the card: entry words carry the port bits */
+    struct pw_card_backend b;
+    PW_ASSERT_EQ(pw_fake_backend_open("0000:07:00.0", &b), PW_OK);
+    PW_ASSERT_EQ(pw_program_card_tables(b.ops, b.ctx, cp), PW_OK);
+    b.ops->close(b.ctx);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* the same header twice on ONE port is still refused */
+    const char *dup =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - id: 0\n"
+        "    pci: \"0000:07:00.0\"\n"
+        "    ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ]\n"
+        "flows:\n"
+        "  - { id: 1, classify: header, tx_global_port: 0, rx_global_port: 1,\n"
+        "      l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" },\n"
+        "      ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }, udp: { src_port: 1, dst_port: 2 },\n"
+        "      traffic: { frame_len: 512, rate_bps: 1000000 } }\n"
+        "  - { id: 2, classify: header, tx_global_port: 0, rx_global_ports: [0, 1],\n"
+        "      l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" },\n"
+        "      ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }, udp: { src_port: 1, dst_port: 2 },\n"
+        "      traffic: { frame_len: 512, rate_bps: 1000000 } }\n";
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(dup, strlen(dup), cfg, &d), PW_OK);
+    PW_ASSERT_EQ(pw_config_validate(cfg, &d), PW_OK);
+    prog = pw_program_new();
+    PW_ASSERT_EQ(pw_flow_compile(cfg, prog, &d), PW_E_INVAL);
+    PW_ASSERT(strstr(d.message, "indistinguishable on local port 1") != NULL);
+    pw_program_free(prog);
+    pw_config_free(cfg);
+
+    /* rx_global_port and rx_global_ports together, or a port listed twice */
+    const char *both =
+        "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
+        "cards:\n"
+        "  - { id: 0, pci: \"0000:07:00.0\", ports: [ { local_port: 0, global_port: 0 }, { local_port: 1, global_port: 1 } ] }\n"
+        "flows:\n"
+        "  - { id: 1, tx_global_port: 0, rx_global_port: 1, rx_global_ports: [0, 1],\n"
+        "      l2: { src_mac: \"02:a5:02:00:00:01\", dst_mac: \"02:a5:02:00:00:02\" },\n"
+        "      ipv4: { src: \"192.0.2.1\", dst: \"192.0.2.2\" }, udp: { src_port: 1, dst_port: 2 },\n"
+        "      traffic: { frame_len: 512, rate_bps: 1000000 } }\n";
+    cfg = pw_config_new();
+    PW_ASSERT_EQ(pw_config_parse_string(both, strlen(both), cfg, &d), PW_E_INVAL);
+    pw_config_free(cfg);
+}
+
 static void test_header_classify_compiles(void) {
     const char *yaml =
         "system: { name: pw, mode: multi-card, default_speed: 10g }\n"
@@ -1375,9 +1604,9 @@ static void test_header_classify_compiles(void) {
     PW_ASSERT_EQ(prog->per_card[0].n_fc_rules, 0);
     PW_ASSERT_EQ(prog->per_card[0].n_hash_entries, 1);
     PW_ASSERT_EQ(prog->per_card[0].hash_entries[0].local_flow_id, 0);
-    PW_ASSERT(prog->per_card[0].hash_seed != 0);   /* a collision-free seed found */
+    PW_ASSERT(prog->per_card[0].hash_port[1].seed != 0);   /* a collision-free seed found */
     /* no modifiers / full match -> key mask is all-ones (key everything). */
-    PW_ASSERT_EQ(prog->per_card[0].hash_mask[0], 0xFFFFFFFFu);
+    PW_ASSERT_EQ(prog->per_card[0].hash_port[1].mask[0], 0xFFFFFFFFu);
     /* wide field-aligned key words: w0 = l3_dst (192.0.2.2), w4 = l3_src
      * (192.0.2.1), w8 = {l4_src 49152, l4_dst 50007}, w10 = proto 17. */
     PW_ASSERT_EQ(prog->per_card[0].hash_entries[0].key_word[0], 0xC0000202u);
@@ -1456,7 +1685,7 @@ static void test_header_classify_fold_is_crc32(void) {
     /* key = {dst c0000202, src c0000201, ports c000c351, 0800, proto 17}:
      * zlib crc32 = 0x654e971e; first seed 0x9e3779b2 ->
      * (crc * (seed|1)) >> (32 - log2 buckets). */
-    PW_ASSERT_EQ(cp->hash_seed, 0x9E3779B2u);
+    PW_ASSERT_EQ(cp->hash_port[1].seed, 0x9E3779B2u);
     PW_ASSERT_EQ(cp->hash_entries[0].index,
                  (uint16_t)((0x654E971Eu * 0x9E3779B3u) >> (32u - PWFPGA_HASH_LOG2_DEPTH)));
     PW_ASSERT_EQ(cp->hash_entries[0].way, 0u);
@@ -1638,10 +1867,11 @@ static void test_program_hash_geometry(void) {
     struct pw_card_backend b;
     PW_ASSERT_EQ(pw_fake_backend_open("0000:03:00.0", &b), PW_OK);
     struct pw_fc_hash_entry he = {0};
-    he.index = 5; he.way = 0; he.local_flow_id = 3; he.key_word[0] = 0xC0000202u;
+    he.index = 5; he.way = 0; he.port = 1; he.local_flow_id = 3; he.key_word[0] = 0xC0000202u;
+    for (int w = 0; w < 11; w++) he.mask_word[w] = 0xFFFFFFFFu;
     struct pw_card_program cp = {0};
-    cp.card_id = 0; cp.hash_entries = &he; cp.n_hash_entries = 1; cp.hash_seed = 0x9E3779B2u;
-    for (int w = 0; w < 11; w++) cp.hash_mask[w] = 0xFFFFFFFFu;
+    cp.card_id = 0; cp.hash_entries = &he; cp.n_hash_entries = 1; cp.hash_port[1].seed = 0x9E3779B2u;
+    for (int w = 0; w < 11; w++) cp.hash_port[1].mask[w] = 0xFFFFFFFFu;
 
     /* The stock fake reports HASH_GEOM + the expected geometry. */
     struct pw_diag d = {0};
@@ -1806,7 +2036,7 @@ static void test_frame_templates(void) {
     PW_ASSERT_EQ(prog->per_card[0].flow_rows[2].l2_ethertype, 0x88b5);
     /* Three header-classify flows -> three hash entries, collision-free. */
     PW_ASSERT_EQ(prog->per_card[0].n_hash_entries, 3);
-    PW_ASSERT(prog->per_card[0].hash_seed != 0);
+    PW_ASSERT(prog->per_card[0].hash_port[1].seed != 0);
     /* Hash keys: L4RAW keys on the full tuple (real L4 ports); L3RAW zeroes the
      * L4 word (no L4 header); L2RAW zeroes L3+L4, keying on {vlan,ethertype}. */
     const struct pw_fc_hash_entry *he = prog->per_card[0].hash_entries;
@@ -1962,10 +2192,12 @@ static void test_program_card_tables(void) {
     /* configured rules: WORD0+LFID+LIF (3); disabled tail rules: WORD0 (1). */
     PW_ASSERT_EQ(wc.fc_rule,
                  (uint32_t)cp->n_fc_rules * 3u + (PWFPGA_NUM_RULE - (uint32_t)cp->n_fc_rules));
-    /* One invalidation per entry slot + (if any) mask + seed + per-entry writes. */
+    /* One invalidation per entry slot + (if any) each port's index mask + seed
+     * + per entry: its mask, its key, the control word. */
+    struct pw_card_info fi; PW_ASSERT_EQ(b.ops->card_info(b.ctx, &fi), PW_OK);
     uint32_t exp_hash = PWFPGA_HASH_SLOTS + (cp->n_hash_entries
-        ? (uint32_t)(PWFPGA_HASH_KEY_WORDS + 1u +
-                     cp->n_hash_entries * (PWFPGA_HASH_KEY_WORDS + 1u))
+        ? (uint32_t)(fi.num_local_ports * (PWFPGA_HASH_KEY_WORDS + 1u) +
+                     cp->n_hash_entries * (2u * PWFPGA_HASH_KEY_WORDS + 1u))
         : 0u);
     PW_ASSERT_EQ(wc.hash, exp_hash);
 
@@ -3143,7 +3375,9 @@ int main(void) {
         { "reject_cross_card_forward", test_reject_cross_card_forward },
         { "flow_field_modifiers", test_flow_field_modifiers },
         { "background_and_match_mask", test_background_and_match_mask },
+        { "rx_per_port", test_rx_per_port },
         { "header_classify_compiles", test_header_classify_compiles },
+        { "header_classify_match_fields", test_header_classify_match_fields },
         { "header_classify_mask_collision", test_header_classify_mask_collision },
         { "header_classify_fold_collision", test_header_classify_fold_collision },
         { "header_classify_fold_is_crc32", test_header_classify_fold_is_crc32 },

@@ -17,6 +17,14 @@ struct pw_flow_meta {
                                           * sync (latency_method "gpio-corrected").
                                           * This flag now distinguishes the method,
                                           * not availability. */
+    uint8_t  rx_port_mask;               /* local ports of the RX card the flow is
+                                          * received on (bit p = local port p) */
+    uint8_t  n_rx_ports;                 /* how many; > 1: lost / duplicate /
+                                          * out-of-order are not meaningful (the
+                                          * checker's sequence state is per port) */
+    uint16_t rx_global_ports[4];         /* ... and their global numbers, in the
+                                          * order of rx_local_ports */
+    uint8_t  rx_local_ports[4];
     bool     rx_slot_valid;              /* true = this flow has a real RX checker
                                           * slot (rx_local_flow_id is meaningful).
                                           * FALSE for background (load) flows: they
@@ -33,6 +41,7 @@ struct pw_flow_meta {
 struct pw_flowid_map_entry {
     uint32_t flow_id;
     uint32_t local_flow_id;
+    uint8_t  ports;             /* local ports the entry is valid on (bit p) */
 };
 
 /* Unified field+UDF classifier programming (pw_field_classifier). A field
@@ -60,15 +69,28 @@ struct pw_fc_rule {
     uint8_t  priority;      /* lower wins */
 };
 
-/* Hash exact-table entry (pw_hash_classifier): a header-keyed TEST_RX flow.
- * key_word[] are the 11 CSR words of the masked key (what the HW folds + verifies);
- * index is the bucket the seed search placed it in (the same bucket the HW
- * computes) and way its entry within that bucket (< PWFPGA_HASH_WAYS). */
+/* Hash exact-table entry (pw_hash_classifier): a header-keyed TEST_RX flow on
+ * one port. mask_word[] is the flow's own key mask (1 = bit must match) and
+ * key_word[] the key under it -- the HW hits when (frame ^ key) & mask == 0.
+ * index is the bucket the seed search placed it in (the HW computes the same
+ * from the frame key under the port's index mask) and way its entry within
+ * that bucket (< PWFPGA_HASH_WAYS). A flow received on several ports has one
+ * entry per port. */
 struct pw_fc_hash_entry {
     uint16_t index;
     uint16_t way;
-    uint32_t key_word[11];      /* already masked (key & hash_mask) */
+    uint8_t  port;              /* local port whose table holds the entry */
+    uint32_t key_word[11];      /* key & mask_word */
+    uint32_t mask_word[11];
     uint32_t local_flow_id;
+};
+
+/* One port's hash table parameters: the seed the compiler found and the index
+ * mask (11 words) -- the bits every entry on the port keys on, which are the
+ * only ones that may pick the bucket. */
+struct pw_fc_hash_port {
+    uint32_t seed;
+    uint32_t mask[11];
 };
 
 struct pw_card_program {
@@ -87,11 +109,8 @@ struct pw_card_program {
     struct pw_fc_rule              *fc_rules;
     size_t                          n_fc_rules;
 
-    /* Hash exact table: header-keyed high-count TEST_RX flows. hash_seed is the
-     * collision-free seed the compiler found; hash_mask is the global key mask
-     * (11 words) -- keyed-field bits set, modifier-randomized/cleared bits 0. */
-    uint32_t                        hash_seed;
-    uint32_t                        hash_mask[11];
+    /* Hash exact tables, one per port: header-keyed high-count TEST_RX flows. */
+    struct pw_fc_hash_port          hash_port[4];
     struct pw_fc_hash_entry        *hash_entries;
     size_t                          n_hash_entries;
 };

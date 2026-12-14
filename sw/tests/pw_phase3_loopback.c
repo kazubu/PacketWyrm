@@ -76,10 +76,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("programmed %zu flow rows, %zu flow-id map entries, "
-           "%zu cmp/%zu udf/%zu rules, %zu hash entries (seed %08x); generator running\n",
+           "%zu cmp/%zu udf/%zu rules, %zu hash entries (seeds %08x %08x); generator running\n",
            cp->n_flow_rows, cp->n_map_entries,
            cp->n_fc_cmps, cp->n_fc_udfs, cp->n_fc_rules,
-           cp->n_hash_entries, cp->hash_seed);
+           cp->n_hash_entries, cp->hash_port[0].seed, cp->hash_port[1].seed);
 
     /* --- debug: write-path self-test on GLOBAL_CONTROL (0x100, RW) --- */
     if (o->write32 && o->read32) {
