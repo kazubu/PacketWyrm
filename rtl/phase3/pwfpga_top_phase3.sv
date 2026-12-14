@@ -196,6 +196,7 @@ module pwfpga_top_phase3 #(
     // The snapshot (in csr_full) drives flow_rd_addr_w; the merged record comes
     // back on these scalar nets 2 cycles later.
     logic [$clog2(NUM_FLOWS)-1:0] flow_rd_addr_w;
+    logic [NUM_PORTS-1:0]         flow_rd_ports_w;
     logic [63:0] flow_rx_w;
     logic [63:0] flow_lost_w;
     logic [63:0] flow_dup_w;
@@ -296,6 +297,7 @@ module pwfpga_top_phase3 #(
         .tx_frames_i         (tx_frames_w),
         .tx_bytes_i          (tx_bytes_w),
         .flow_rd_addr_o      (flow_rd_addr_w),
+        .flow_rd_ports_o     (flow_rd_ports_w),
         .flow_rx_i           (flow_rx_w),
         .flow_lost_i         (flow_lost_w),
         .flow_dup_i          (flow_dup_w),
@@ -317,6 +319,7 @@ module pwfpga_top_phase3 #(
         .flow_wr_addr_o      (flow_wr_addr_w),
         .flow_wr_data_o      (flow_wr_data_w),
         .map_wr_en_o         (map_wr_en_w),
+        .map_wr_ports_o      (map_wr_ports_w),
         .map_wr_addr_o       (map_wr_addr_w),
         .map_wr_valid_o      (map_wr_valid_w),
         .map_wr_lfid_o       (map_wr_lfid_w),
@@ -341,6 +344,7 @@ module pwfpga_top_phase3 #(
         .rule_wr_enable_o    (rule_wr_enable_w),
         .hash_seed_o         (hash_seed_w),
         .hash_mask_o         (hash_mask_w),
+        .hash_wr_ports_o     (hash_wr_ports_w),
         .hash_wr_en_o        (hash_wr_en_w),
         .hash_wr_index_o     (hash_wr_index_w),
         .hash_wr_way_o       (hash_wr_way_w),
@@ -443,6 +447,7 @@ module pwfpga_top_phase3 #(
     logic [ADDR_W-1:0] flow_wr_addr_w;
     logic [31:0]       flow_wr_data_w;
     logic                          map_wr_en_w;
+    logic [NUM_PORTS-1:0]          map_wr_ports_w;
     logic [7:0]                    map_wr_addr_w;   // MAP_DEPTH=256
     logic                          map_wr_valid_w;
     logic [$clog2(NUM_FLOWS)-1:0]  map_wr_lfid_w;
@@ -466,8 +471,9 @@ module pwfpga_top_phase3 #(
     logic [31:0]                   rule_wr_lif_w;
     logic [7:0]                    rule_wr_prio_w;
     logic                          rule_wr_enable_w;
-    logic [31:0]                   hash_seed_w;
-    logic [351:0]                  hash_mask_w;
+    logic [NUM_PORTS*32-1:0]       hash_seed_w;
+    logic [NUM_PORTS*352-1:0]      hash_mask_w;
+    logic [NUM_PORTS-1:0]          hash_wr_ports_w;
     logic                          hash_wr_en_w;
     logic [$clog2(HASH_DEPTH)-1:0] hash_wr_index_w;
     logic [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_w;
@@ -531,6 +537,7 @@ module pwfpga_top_phase3 #(
         .flow_wr_data_i    (flow_wr_data_w),
         // TEST_RX flow-id map programming (from the CSR map window via csr_full).
         .map_wr_en_i       (map_wr_en_w),
+        .map_wr_ports_i    (map_wr_ports_w),
         .map_wr_addr_i     (map_wr_addr_w),
         .map_wr_valid_i    (map_wr_valid_w),
         .map_wr_lfid_i     (map_wr_lfid_w),
@@ -556,6 +563,7 @@ module pwfpga_top_phase3 #(
         .rule_wr_enable_i  (rule_wr_enable_w),
         .hash_seed_i       (hash_seed_w),
         .hash_mask_i       (hash_mask_w),
+        .hash_wr_ports_i   (hash_wr_ports_w),
         .hash_wr_en_i      (hash_wr_en_w),
         .hash_wr_index_i   (hash_wr_index_w),
         .hash_wr_way_i     (hash_wr_way_w),
@@ -564,6 +572,7 @@ module pwfpga_top_phase3 #(
         .hash_wr_mask_i    (hash_wr_mask_w),
         .hash_wr_lfid_i    (hash_wr_lfid_w),
         .flow_rd_addr_i    (flow_rd_addr_w),
+        .flow_rd_ports_i   (flow_rd_ports_w),
         .flow_rx           (flow_rx_w),
         .flow_lost         (flow_lost_w),
         .flow_dup          (flow_dup_w),

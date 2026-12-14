@@ -207,6 +207,7 @@ module tb_wire_vectors;
         .last_unmatched_ctx_i (pl_zero),
         .last_unmatched_fid_i (pl_zero),
         .flow_rd_addr_o      (),                // flow stats not exercised here
+        .flow_rd_ports_o     (),
         .flow_rx_i           (64'd0),
         .flow_lost_i         (64'd0),
         .flow_dup_i          (64'd0),
@@ -228,6 +229,7 @@ module tb_wire_vectors;
         .flow_wr_addr_o      (fwaddr),
         .flow_wr_data_o      (fwdata),
         .map_wr_en_o         (),
+        .map_wr_ports_o      (),
         .map_wr_addr_o       (),
         .map_wr_valid_o      (),
         .map_wr_lfid_o       (),
@@ -252,6 +254,7 @@ module tb_wire_vectors;
         .rule_wr_enable_o    (),
         .hash_seed_o         (),
         .hash_mask_o         (),
+        .hash_wr_ports_o     (),
         .hash_wr_en_o        (),
         .hash_wr_index_o     (),
         .hash_wr_way_o       (),

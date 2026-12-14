@@ -129,6 +129,9 @@ module pw_csr_full #(
     // Per-flow stats are BRAM-backed in the data plane; the snapshot walks
     // them via flow_rd_addr_o (out to the data plane) and these scalar inputs.
     output logic [$clog2(NUM_FLOWS)-1:0] flow_rd_addr_o,
+    // Ports whose RX records the snapshot reads (all by default): lets the host
+    // see one port's share of a flow that is received on several.
+    output logic [NUM_PORTS-1:0]         flow_rd_ports_o,
     input  wire [63:0]       flow_rx_i,
     input  wire [63:0]       flow_lost_i,
     input  wire [63:0]       flow_dup_i,
@@ -158,6 +161,7 @@ module pw_csr_full #(
     output logic [$clog2(MAP_DEPTH)-1:0]  map_wr_addr_o,
     output logic                          map_wr_valid_o,
     output logic [$clog2(NUM_FLOWS)-1:0]  map_wr_lfid_o,
+    output logic [NUM_PORTS-1:0]          map_wr_ports_o,  // ports the entry is written to
 
     // Unified field+UDF classifier programming (pw_field_classifier). Each entry
     // is written field-by-field; the entry commits (a *_wr_en pulse) on the last
@@ -185,8 +189,10 @@ module pw_csr_full #(
     // Hash exact-table programming (pw_hash_classifier). The 168-bit key is
     // staged over 6 words; the control word ({[31]valid,[lfw-1:0]lfid}) commits
     // the entry at its bucket index. seed is a persistent register.
-    output logic [31:0]                   hash_seed_o,
-    output logic [351:0]                  hash_mask_o,   // index (hash) mask (11 words)
+    // One seed and one index mask per port (port p at [p*32 +: 32] / [p*352 +: 352]).
+    output logic [NUM_PORTS*32-1:0]       hash_seed_o,
+    output logic [NUM_PORTS*352-1:0]      hash_mask_o,   // index (hash) mask (11 words)
+    output logic [NUM_PORTS-1:0]          hash_wr_ports_o, // ports the entry is written to
     output logic                          hash_wr_en_o,
     output logic [$clog2(HASH_DEPTH)-1:0] hash_wr_index_o,
     output logic [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_o,
@@ -262,6 +268,9 @@ module pw_csr_full #(
     localparam logic [15:0] REG_TIMESTAMP_LOW  = 16'h0108;
     localparam logic [15:0] REG_TIMESTAMP_HIGH = 16'h010C;
     localparam logic [15:0] REG_ERROR_STATUS   = 16'h0110;
+    // RW (PW_CAP_RX_PER_PORT): [NUM_PORTS-1:0] ports whose RX records the
+    // statistics snapshot merges. All ones after reset; 0 is taken as all ones.
+    localparam logic [15:0] REG_STATS_PORTS    = 16'h0114;
     localparam logic [15:0] REG_SYSMON_TEMP    = 16'h0124;   // R: [15:0] on-chip temp ADC code (meas in [15:4])
     localparam logic [15:0] REG_SYSMON_SUPPLY  = 16'h0128;   // R: [15:0] VCCINT code, [31:16] VCCAUX code
     localparam logic [15:0] REG_REBOOT         = 16'h0120;   // write magic -> ICAP IPROG
@@ -318,6 +327,10 @@ module pw_csr_full #(
     // from before the capability expects (one mask for all).
     localparam logic [15:0] WIN_HEMASK_BASE   = 16'h2F40;
     localparam logic [15:0] WIN_HEMASK_END    = 16'h2F70;
+    // Per-port index mask + seed (PW_CAP_RX_PER_PORT): 64 B per port, mask words
+    // @+0..+0x28, seed @+0x2C. A write to 0x2F00.. / 0x2FFC sets every port.
+    localparam logic [15:0] WIN_HPORT_BASE    = 16'h2C00;
+    localparam logic [15:0] WIN_HPORT_END     = 16'h2D00;
     localparam logic [15:0] REG_HASH_SEED     = 16'h2FFC;
     localparam logic [19:0] WIN_HASH_BASE     = 20'h8_0000;  // HASH_DEPTH*HASH_WAYS x 64B
     localparam logic [19:0] WIN_HASH_END      = 20'hA_0000;
@@ -450,6 +463,7 @@ module pw_csr_full #(
             hash_mask_o      <= '0;
             hk_wr_q          <= 1'b0;
             hash_emask_staged <= 1'b0;
+            flow_rd_ports_o  <= '1;
         end else begin
             wr_en            <= 1'b0;
             map_wr_en_o      <= 1'b0;
@@ -518,8 +532,12 @@ module pw_csr_full #(
                 if (awaddr_q == PUNT_POP_ADDR && s_axi_wdata[0])
                     punt_pop_o <= 1'b1;
                 // TEST_RX flow-id map window: entry[flow_id] at base + flow_id*4.
+                // [27:24] names the ports (0 = all, as before PW_CAP_RX_PER_PORT).
+                if (awaddr_q == REG_STATS_PORTS)
+                    flow_rd_ports_o <= (s_axi_wdata[NUM_PORTS-1:0] == '0) ? '1 : s_axi_wdata[NUM_PORTS-1:0];
                 if (awaddr_q >= WIN_FIDMAP_BASE && awaddr_q < WIN_FIDMAP_END) begin
                     map_wr_en_o    <= 1'b1;
+                    map_wr_ports_o <= (s_axi_wdata[24 +: NUM_PORTS] == '0) ? '1 : s_axi_wdata[24 +: NUM_PORTS];
                     map_wr_addr_o  <= ($clog2(MAP_DEPTH))'((awaddr_q - WIN_FIDMAP_BASE) >> 2);
                     map_wr_valid_o <= s_axi_wdata[31];
                     map_wr_lfid_o  <= s_axi_wdata[$clog2(NUM_FLOWS)-1:0];
@@ -585,10 +603,20 @@ module pw_csr_full #(
                 // Hash exact table: global key mask (11 words), seed register,
                 // per-bucket entry (key staged over 11 words @+0..+0x28; control
                 // word @+0x2C commits at the bucket index = (addr-base)>>6).
-                if (awaddr_q == REG_HASH_SEED) hash_seed_o <= s_axi_wdata;
+                if (awaddr_q == REG_HASH_SEED)
+                    for (int p = 0; p < NUM_PORTS; p++) hash_seed_o[p*32 +: 32] <= s_axi_wdata;
                 if (awaddr_q >= WIN_HMASK_BASE && awaddr_q < WIN_HMASK_END) begin
                     automatic int mw = (awaddr_q - WIN_HMASK_BASE) >> 2;
-                    if (mw < 11) hash_mask_o[mw*32 +: 32] <= s_axi_wdata;
+                    if (mw < 11)
+                        for (int p = 0; p < NUM_PORTS; p++) hash_mask_o[p*352 + mw*32 +: 32] <= s_axi_wdata;
+                end
+                if (awaddr_q >= WIN_HPORT_BASE && awaddr_q < WIN_HPORT_END) begin
+                    automatic int hp = (awaddr_q - WIN_HPORT_BASE) >> 6;
+                    automatic int hw = ((awaddr_q - WIN_HPORT_BASE) & 16'h3F) >> 2;
+                    for (int p = 0; p < NUM_PORTS; p++) if (p == hp) begin
+                        if (hw < 11)  hash_mask_o[p*352 + hw*32 +: 32] <= s_axi_wdata;
+                        if (hw == 11) hash_seed_o[p*32 +: 32]          <= s_axi_wdata;
+                    end
                 end
                 if (awaddr_q >= WIN_HEMASK_BASE && awaddr_q < WIN_HEMASK_END) begin
                     automatic int ew = (awaddr_q - WIN_HEMASK_BASE) >> 2;
@@ -617,7 +645,10 @@ module pw_csr_full #(
                             : '0;
                         hash_wr_valid_o <= s_axi_wdata[31];
                         hash_wr_key_o   <= hash_acc_key;
-                        hash_wr_mask_o  <= hash_emask_staged ? hash_acc_emask : hash_mask_o;
+                        // (no entry mask staged: the index mask, the same on every
+                        // port for software that does not stage one)
+                        hash_wr_mask_o  <= hash_emask_staged ? hash_acc_emask : hash_mask_o[351:0];
+                        hash_wr_ports_o <= (s_axi_wdata[24 +: NUM_PORTS] == '0) ? '1 : s_axi_wdata[24 +: NUM_PORTS];
                         hash_emask_staged <= 1'b0;
                         hash_wr_lfid_o  <= s_axi_wdata[$clog2(NUM_FLOWS)-1:0];
                         // The commit reads hash_acc_key, which must already hold all 11
@@ -879,6 +910,7 @@ module pw_csr_full #(
                             REG_GPIO_SYNC_STATUS:  s_axi_rdata <= {26'h0, gpio_sync_gpio_in_i};
                             REG_SFP_I2C:           s_axi_rdata <= {12'h0, sfp_i2c_in_i, 12'h0, sfp_i2c_drive_low_q};
                             REG_ERROR_STATUS:   s_axi_rdata <= error_status_q;
+                            REG_STATS_PORTS:    s_axi_rdata <= 32'(flow_rd_ports_o);
                             default: begin
                                 s_axi_rdata <= 32'h0;
                                 // Don't SLVERR on the table windows; their

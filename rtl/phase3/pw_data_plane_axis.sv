@@ -155,6 +155,7 @@ module pw_data_plane_axis #(
     // directly indexes the checker slot, replacing per-flow classifier rules so
     // the classifier stays small. Programmed before traffic, like the tables.
     input  wire                              map_wr_en_i,
+    input  wire [PW_PORTS-1:0]               map_wr_ports_i,   // ports the entry is written to
     input  wire [$clog2(MAP_DEPTH)-1:0]      map_wr_addr_i,
     input  wire                              map_wr_valid_i,
     input  wire [$clog2(PW_NUM_FLOWS)-1:0]   map_wr_lfid_i,
@@ -187,8 +188,10 @@ module pw_data_plane_axis #(
     // Hash exact-table programming (pw_hash_classifier): header-keyed TEST_RX
     // flows, scaling payload-agnostic classification to NUM_FLOWS. SW computes
     // the bucket with the same hash (seed) and writes {valid, key, lfid}.
-    input  wire [31:0]                       hash_seed_i,
-    input  wire [351:0]                      hash_mask_i,   // index (hash) mask (11 words)
+    // one seed / index mask per port (port p at [p*32 +: 32] / [p*352 +: 352])
+    input  wire [PW_PORTS*32-1:0]            hash_seed_i,
+    input  wire [PW_PORTS*352-1:0]           hash_mask_i,   // index (hash) mask (11 words)
+    input  wire [PW_PORTS-1:0]               hash_wr_ports_i,  // ports the entry is written to
     input  wire                              hash_wr_en_i,
     input  wire [$clog2(HASH_DEPTH)-1:0]     hash_wr_index_i,
     input  wire [((HASH_WAYS > 1) ? $clog2(HASH_WAYS) : 1)-1:0] hash_wr_way_i,
@@ -201,6 +204,7 @@ module pw_data_plane_axis #(
     // one flow at a time. Drive flow_rd_addr_i; the merged (across ports)
     // record is valid 2 cycles later. pw_stats_snapshot walks 0..NUM_FLOWS-1.
     input  wire [$clog2(PW_NUM_FLOWS)-1:0] flow_rd_addr_i,
+    input  wire [PW_PORTS-1:0]             flow_rd_ports_i,   // ports whose RX records are merged
     output logic [63:0]           flow_rx,
     output logic [63:0]           flow_lost,
     output logic [63:0]           flow_dup,
@@ -425,9 +429,9 @@ module pw_data_plane_axis #(
             logic [$clog2(PW_NUM_FLOWS)-1:0] hcl;
             pw_hash_classifier #(.NUM_FLOWS(PW_NUM_FLOWS), .DEPTH(HASH_DEPTH), .WAYS(HASH_WAYS)) u_hclass (
                 .clk(clk), .rst_n(rst_n),
-                .key_i(rx_key[gp]), .key_valid_i(rx_kv[gp]), .seed_i(hash_seed_i),
-                .mask_i(hash_mask_i),
-                .wr_en(hash_wr_en_i), .wr_index(hash_wr_index_i), .wr_way(hash_wr_way_i), .wr_valid(hash_wr_valid_i),
+                .key_i(rx_key[gp]), .key_valid_i(rx_kv[gp]), .seed_i(hash_seed_i[gp*32 +: 32]),
+                .mask_i(hash_mask_i[gp*352 +: 352]),
+                .wr_en(hash_wr_en_i && hash_wr_ports_i[gp]), .wr_index(hash_wr_index_i), .wr_way(hash_wr_way_i), .wr_valid(hash_wr_valid_i),
                 .wr_key(hash_wr_key_i), .wr_mask(hash_wr_mask_i), .wr_lfid(hash_wr_lfid_i),
                 .valid_o(hcv), .local_flow_id_o(hcl)
             );
@@ -442,7 +446,7 @@ module pw_data_plane_axis #(
             logic [$clog2(PW_NUM_FLOWS)-1:0] ml1, ml2, ml3, ml4;
             pw_flowid_map #(.NUM_FLOWS(PW_NUM_FLOWS), .MAP_DEPTH(MAP_DEPTH)) u_fmap (
                 .clk(clk), .rst_n(rst_n),
-                .wr_en(map_wr_en_i), .wr_addr(map_wr_addr_i),
+                .wr_en(map_wr_en_i && map_wr_ports_i[gp]), .wr_addr(map_wr_addr_i),
                 .wr_valid(map_wr_valid_i), .wr_lfid(map_wr_lfid_i),
                 .flowid_i(rx_key[gp].test_flow_id), .is_test_i(rx_key[gp].is_test),
                 .lookup_en_i(rx_kv[gp]), .valid_o(mv1), .local_flow_id_o(ml1)
@@ -769,14 +773,17 @@ module pw_data_plane_axis #(
             mn={64{1'b1}}; mx='0; jmn={32{1'b1}}; jmx='0; txacc='0;
             rxb='0; txbacc='0;
             for (int p = 0; p < PW_PORTS; p++) begin
-                rx   += prx[p];   lost += plost[p]; dup += pdup[p]; ooo += pooo[p];
-                sum  += psuml[p]; samp += psamp[p]; jsum += pjsum[p];
-                rxb  += prxb[p];                         // per-flow rx_bytes
-                lseq |= plseq[p];                        // one active port per flow
-                if (pminl[p] < mn) mn = pminl[p];
-                if (pmaxl[p] > mx) mx = pmaxl[p];
-                if (pjmin[p][31:0] < jmn) jmn = pjmin[p][31:0];
-                if (pjmax[p][31:0] > jmx) jmx = pjmax[p][31:0];
+                // RX side: only the ports the host asked for (all by default)
+                if (flow_rd_ports_i[p]) begin
+                    rx   += prx[p];   lost += plost[p]; dup += pdup[p]; ooo += pooo[p];
+                    sum  += psuml[p]; samp += psamp[p]; jsum += pjsum[p];
+                    rxb  += prxb[p];                         // per-flow rx_bytes
+                    lseq |= plseq[p];                        // one active port per flow
+                    if (pminl[p] < mn) mn = pminl[p];
+                    if (pmaxl[p] > mx) mx = pmaxl[p];
+                    if (pjmin[p][31:0] < jmn) jmn = pjmin[p][31:0];
+                    if (pjmax[p][31:0] > jmx) jmx = pjmax[p][31:0];
+                end
                 txacc  += gen_tx_count[p];
                 txbacc += gen_tx_bytes[p];   // per-flow tx_bytes
             end
